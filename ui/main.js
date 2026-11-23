@@ -165,7 +165,7 @@ const btnCloseDensityCalibration = document.getElementById('btn-close-density-ca
 const filmstripContainer = document.getElementById('filmstrip-container');
 const previewViewport = document.getElementById('preview-viewport');
 const canvasWrapper = document.getElementById('canvas-wrapper');
-const previewCanvas = document.getElementById('preview-canvas');
+let previewCanvas = document.getElementById('preview-canvas');
 const dummyPusher = document.getElementById('dummy-pusher');
 const zoomHud = document.getElementById('zoom-hud');
 const zoomHudValue = document.getElementById('zoom-hud-value');
@@ -420,6 +420,9 @@ let hasProcessedActiveImage = false;
 // inverted image. Keep the visual processing state separate from that metadata
 // so a newly opened negative remains untouched until Auto Invert is clicked.
 let autoInvertAppliedActiveImage = false;
+// A complete Roll whose current frame has not been inverted deliberately keeps
+// the embedded negative thumbnail instead of exposing the staging proxy.
+let activeFrameKeepsRollAnchorNegative = false;
 
 let current_geom = NexFilmGeometry.normalizeGeometryState({});
 let isCropMode = false;
@@ -1235,6 +1238,7 @@ function resetWorkingLibrary() {
     activeProxyIsFull = false;
     hasProcessedActiveImage = false;
     autoInvertAppliedActiveImage = false;
+    activeFrameKeepsRollAnchorNegative = false;
     proxyPixels = null;
     proxyWidth = 0;
     proxyHeight = 0;
@@ -1975,7 +1979,13 @@ let thumbnailPersistTimeout = null;
 let pendingThumbnailPersist = null;
 
 function captureActiveCanvasThumbnail() {
-    if (!activeId || !previewCanvas || !activeProxyIsFull || !proxyHasAnalyzedBase || !gl) return false;
+    if (!webGLContextAvailable()
+        || !activeId
+        || !previewCanvas
+        || !activeProxyIsFull
+        || !proxyHasAnalyzedBase) {
+        return false;
+    }
     const persistId = activeId;
     const generation = developOperationRevision;
     try {
@@ -2004,8 +2014,15 @@ function captureActiveCanvasThumbnail() {
             gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, thumbnailReadback);
             captureError = gl.getError();
         } finally {
-            gl.bindFramebuffer(gl.FRAMEBUFFER, previousFramebuffer);
-            gl.viewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
+            if (gl && !gl.isContextLost() && previousViewport) {
+                gl.bindFramebuffer(gl.FRAMEBUFFER, previousFramebuffer);
+                gl.viewport(
+                    previousViewport[0],
+                    previousViewport[1],
+                    previousViewport[2],
+                    previousViewport[3]
+                );
+            }
         }
         if (captureError !== gl.NO_ERROR || !thumbnailPixelsAreUsable(thumbnailReadback)) {
             console.debug('Discarded an invalid thumbnail framebuffer readback', captureError);
@@ -2431,20 +2448,34 @@ function updateAutoInvertAvailability() {
 const proxyAnalyzedBaseIds = new Set();
 let webGLInitialized = false;
 let renderRequested = false;
+let webGLContextLost = false;
+let webGLRestoreWatchdog = null;
+let webGLRebuildAttempts = 0;
+let webGLRestoreAttempts = 0;
+let webGLRecoveryInFlight = false;
+let webGLContextEpoch = 0;
 
-function initWebGL() {
+function initWebGL({ quiet = false } = {}) {
+    bindPreviewCanvasWebGLEvents();
+    bindPreviewCanvasInteractions();
     gl = previewCanvas.getContext('webgl2', {
+        antialias: false,
+        alpha: false,
         preserveDrawingBuffer: false,
         powerPreference: 'high-performance'
     });
     if (!gl) {
-        showToast("WebGL2 is not supported by your browser.", "error");
-        return;
+        previewCanvas.dataset.webglState = 'failed';
+        if (!quiet) showToast("WebGL2 is not supported by your browser.", "error");
+        return false;
     }
-    // The WebGL context is alpha-capable (the default), so any frame a shader
-    // accidentally leaves transparent would show whatever sits behind the
-    // canvas. Pin the element to the same near-black the staging placeholder
-    // uses so a transparent frame can never read as a blank white page.
+    if (gl.isContextLost()) {
+        previewCanvas.dataset.webglState = 'lost';
+        return false;
+    }
+    // Keep a near-black backing surface behind the opaque drawing buffer. That
+    // removes any possibility of a transparent frame exposing the page while
+    // the compositor is replacing a lost GPU surface.
     previewCanvas.style.backgroundColor = '#050506';
 
     const vsSource = `#version 300 es
@@ -2977,9 +3008,15 @@ function initWebGL() {
         gl.shaderSource(shader, source);
         gl.compileShader(shader);
         if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            if (gl.isContextLost()) {
+                gl.deleteShader(shader);
+                return null;
+            }
             const info = gl.getShaderInfoLog(shader) || "Unknown GLSL compilation error";
-            console.error("Shader compilation error:", info);
-            showToast("Shader error: " + info.substring(0, 160), "error");
+            if (!quiet) {
+                console.error("Shader compilation error:", info);
+                showToast("Shader error: " + info.substring(0, 160), "error");
+            }
             gl.deleteShader(shader);
             return null;
         }
@@ -2988,23 +3025,25 @@ function initWebGL() {
 
     const vs = createShader(gl, gl.VERTEX_SHADER, vsSource);
     const fs = createShader(gl, gl.FRAGMENT_SHADER, fsSource);
-    if (!vs || !fs) return;
+    if (!vs || !fs) return false;
 
     shaderProgram = gl.createProgram();
     if (!shaderProgram) {
-        showToast("WebGL shader program could not be created.", "error");
-        return;
+        if (!quiet) showToast("WebGL shader program could not be created.", "error");
+        return false;
     }
     gl.attachShader(shaderProgram, vs);
     gl.attachShader(shaderProgram, fs);
     gl.linkProgram(shaderProgram);
     if (!gl.getProgramParameter(shaderProgram, gl.LINK_STATUS)) {
         const info = gl.getProgramInfoLog(shaderProgram) || "Unknown WebGL link error";
-        console.error("Shader link error:", info);
-        showToast("Shader link error: " + info.substring(0, 160), "error");
+        if (!quiet) {
+            console.error("Shader link error:", info);
+            showToast("Shader link error: " + info.substring(0, 160), "error");
+        }
         gl.deleteProgram(shaderProgram);
         shaderProgram = null;
-        return;
+        return false;
     }
 
     const posLoc = gl.getAttribLocation(shaderProgram, "a_position");
@@ -3115,6 +3154,333 @@ function initWebGL() {
     initDetailStagePrograms(createShader);
 
     webGLInitialized = true;
+    webGLContextLost = false;
+    previewCanvas.dataset.webglState = 'ready';
+    return true;
+}
+
+const WEBGL_RECOVERY_WATCHDOG_MS = 3000;
+// One replacement plus two backoff retries.
+const WEBGL_MAX_REBUILD_ATTEMPTS = 3;
+const WEBGL_MAX_RESTORE_RETRIES = 2;
+
+function bindPreviewCanvasWebGLEvents() {
+    if (!previewCanvas || previewCanvas.dataset.webglEventsBound === 'true') return;
+    previewCanvas.dataset.webglEventsBound = 'true';
+    previewCanvas.addEventListener('webglcontextlost', onWebGLContextLost, false);
+    previewCanvas.addEventListener('webglcontextrestored', onWebGLContextRestored, false);
+}
+
+function webGLContextAvailable() {
+    return Boolean(gl) && webGLInitialized && !webGLContextLost && !gl.isContextLost();
+}
+
+function activeWebGLFrameUsesPlaceholder() {
+    return !activeId
+        || missingFileId === activeId
+        || activeFrameKeepsRollAnchorNegative;
+}
+
+function revealPreviewCanvasIfReady(
+    targetId = activeId,
+    token = currentImageRequestToken
+) {
+    if (!targetId || targetId !== activeId) return false;
+    if (token !== currentImageRequestToken) return false;
+    if (!webGLContextAvailable() || activeWebGLFrameUsesPlaceholder()) return false;
+    previewCanvas.style.display = 'block';
+    hideThumbnailPlaceholder();
+    hideWebGLRecoveryNotice();
+    if (previewCanvas.dataset.webglState !== 'ready') {
+        previewCanvas.dataset.webglState = 'ready';
+        webGLRebuildAttempts = 0;
+        webGLRestoreAttempts = 0;
+    }
+    return true;
+}
+
+function hideWebGLRecoveryNotice() {
+    const notice = document.getElementById('webgl-recovery-ui');
+    if (!notice) return;
+    notice.classList.remove('is-visible');
+    notice.setAttribute('aria-hidden', 'true');
+    notice.dataset.state = 'hidden';
+}
+
+function showWebGLRecoveryNotice(state) {
+    const notice = document.getElementById('webgl-recovery-ui');
+    if (!notice) return;
+    const failed = state === 'failed';
+    const title = document.getElementById('webgl-recovery-title');
+    const message = document.getElementById('webgl-recovery-message');
+    const titleKey = failed ? 'develop.webglUnavailableTitle' : 'develop.webglRecoveringTitle';
+    const messageKey = failed ? 'develop.webglUnavailableMessage' : 'develop.webglRecoveringMessage';
+    if (title) {
+        title.dataset.i18n = titleKey;
+        title.textContent = i18nText(titleKey);
+    }
+    if (message) {
+        message.dataset.i18n = messageKey;
+        message.textContent = i18nText(messageKey);
+    }
+    notice.dataset.state = state;
+    notice.classList.add('is-visible');
+    notice.setAttribute('aria-hidden', 'false');
+}
+
+function clearWebGLRestoreWatchdog() {
+    if (webGLRestoreWatchdog !== null) {
+        window.clearTimeout(webGLRestoreWatchdog);
+        webGLRestoreWatchdog = null;
+    }
+}
+
+function failWebGLRecovery(reason) {
+    clearWebGLRestoreWatchdog();
+    webGLContextLost = true;
+    webGLInitialized = false;
+    if (previewCanvas) {
+        previewCanvas.dataset.webglState = 'failed';
+        previewCanvas.style.display = 'none';
+    }
+    showWebGLRecoveryNotice('failed');
+    console.error('WebGL preview recovery failed', reason);
+}
+
+function onWebGLContextLost(event) {
+    if (event.target !== previewCanvas) return;
+    event.preventDefault();
+    clearWebGLRestoreWatchdog();
+    webGLContextEpoch += 1;
+    webGLContextLost = true;
+    webGLInitialized = false;
+    renderRequested = false;
+    webGLRestoreAttempts = 0;
+    previewCanvas.dataset.webglState = 'lost';
+    // Hiding the canvas is what removes Chromium's white "Sad Canvas" surface
+    // from the viewport. The thumbnail keeps the current frame visible until
+    // the replacement context can draw again.
+    previewCanvas.style.display = 'none';
+    const fallback = activeId ? getThumbnailSrc(activeId) : null;
+    if (!activeWebGLFrameUsesPlaceholder() && fallback) {
+        showThumbnailPlaceholder(fallback, {
+            rendered: autoInvertAppliedActiveImage && proxyHasAnalyzedBase,
+        });
+    }
+    showWebGLRecoveryNotice('recovering');
+    console.warn('WebGL context lost; preview recovery started', {
+        stage: 'webgl_context_lost',
+        imageId: activeId,
+        proxyLongEdge: Math.max(proxyWidth, proxyHeight),
+    });
+    webGLRestoreWatchdog = window.setTimeout(() => {
+        webGLRestoreWatchdog = null;
+        void rebuildPreviewCanvasAfterContextLoss('restore_timeout');
+    }, WEBGL_RECOVERY_WATCHDOG_MS);
+}
+
+function onWebGLContextRestored(event) {
+    if (event.target !== previewCanvas) return;
+    clearWebGLRestoreWatchdog();
+    webGLContextEpoch += 1;
+    webGLContextLost = false;
+    webGLInitialized = false;
+    discardWebGLResourcesForRestore();
+    const initialized = initWebGL({ quiet: true });
+    if (!initialized) {
+        webGLContextLost = true;
+        if (webGLRebuildAttempts < WEBGL_MAX_REBUILD_ATTEMPTS) {
+            scheduleWebGLRebuild(700 * (webGLRebuildAttempts + 1), 'restore_init_failed');
+        } else {
+            failWebGLRecovery('context restored but WebGL could not be initialized');
+        }
+        return;
+    }
+    previewCanvas.dataset.webglState = 'restored';
+    console.info('WebGL context restored; rebuilding preview resources', {
+        stage: 'webgl_context_restored',
+        imageId: activeId,
+    });
+    void restorePreviewAfterWebGLRestore();
+}
+
+function scheduleWebGLRebuild(delayMs, reason) {
+    clearWebGLRestoreWatchdog();
+    webGLRestoreWatchdog = window.setTimeout(() => {
+        webGLRestoreWatchdog = null;
+        void rebuildPreviewCanvasAfterContextLoss(reason);
+    }, delayMs);
+}
+
+function scheduleWebGLRestoreRetry(delayMs) {
+    clearWebGLRestoreWatchdog();
+    webGLRestoreWatchdog = window.setTimeout(() => {
+        webGLRestoreWatchdog = null;
+        void restorePreviewAfterWebGLRestore();
+    }, delayMs);
+}
+
+async function rebuildPreviewCanvasAfterContextLoss(reason) {
+    if (!webGLContextLost || webGLRecoveryInFlight) return;
+    if (webGLRebuildAttempts >= WEBGL_MAX_REBUILD_ATTEMPTS) {
+        failWebGLRecovery(reason);
+        return;
+    }
+    webGLRebuildAttempts += 1;
+    webGLRecoveryInFlight = true;
+    try {
+        const previousCanvas = previewCanvas;
+        const replacement = previousCanvas.cloneNode(false);
+        replacement.removeAttribute('data-webgl-events-bound');
+        replacement.removeAttribute('data-webgl-interactions-bound');
+        replacement.dataset.webglRebuildAttempt = String(webGLRebuildAttempts);
+        previousCanvas.replaceWith(replacement);
+        previewCanvas = replacement;
+        discardWebGLResourcesForRestore();
+        previewCanvas.style.display = 'none';
+        previewCanvas.style.backgroundColor = '#050506';
+        bindPreviewCanvasWebGLEvents();
+        bindPreviewCanvasInteractions();
+        webGLContextLost = false;
+        const initialized = initWebGL({ quiet: true });
+        if (!initialized) {
+            webGLContextLost = true;
+            if (webGLRebuildAttempts < WEBGL_MAX_REBUILD_ATTEMPTS) {
+                scheduleWebGLRebuild(800 * webGLRebuildAttempts, `${reason}_retry`);
+            } else {
+                failWebGLRecovery(reason);
+            }
+            return;
+        }
+        console.info('WebGL canvas rebuilt after context loss', {
+            stage: 'webgl_canvas_rebuilt',
+            attempt: webGLRebuildAttempts,
+            reason,
+        });
+        previewCanvas.dataset.webglState = 'rebuilt';
+        await restorePreviewAfterWebGLRestore();
+    } finally {
+        webGLRecoveryInFlight = false;
+    }
+}
+
+async function restorePreviewAfterWebGLRestore() {
+    if (!webGLContextAvailable()) return;
+    const targetId = activeId;
+    const token = currentImageRequestToken;
+    const finishPlaceholderRecovery = () => {
+        hideWebGLRecoveryNotice();
+        previewCanvas.dataset.webglState = 'ready';
+        webGLRebuildAttempts = 0;
+        webGLRestoreAttempts = 0;
+        return true;
+    };
+    const exitForChangedFrame = () => {
+        if (!webGLContextAvailable()) return false;
+        return activeWebGLFrameUsesPlaceholder() ? finishPlaceholderRecovery() : false;
+    };
+    if (!targetId || missingFileId === targetId || activeFrameKeepsRollAnchorNegative) {
+        return finishPlaceholderRecovery();
+    }
+
+    let restored = false;
+    if (activeProxyIsFull && proxyPixels && proxyWidth > 0 && proxyHeight > 0) {
+        try {
+            if (tex) {
+                gl.deleteTexture(tex);
+                tex = null;
+            }
+            tex = createPreviewTextureFromPixels(proxyPixels, proxyWidth, proxyHeight);
+            proxyTextureRevision += 1;
+            updateCanvasTransform(proxyWidth, proxyHeight);
+            restored = true;
+        } catch (error) {
+            console.warn('Could not re-upload the retained proxy after context restore', error);
+        }
+    }
+
+    if (!restored) {
+        const pendingPrepare = proxyPreparePromises.get(targetId)?.promise;
+        if (pendingPrepare) {
+            try {
+                await pendingPrepare;
+            } catch (error) {
+                console.debug('Proxy preparation waiting for WebGL recovery failed', error);
+            }
+            if (token !== currentImageRequestToken || targetId !== activeId) {
+                return exitForChangedFrame();
+            }
+            if (activeWebGLFrameUsesPlaceholder()) return finishPlaceholderRecovery();
+        }
+        const pendingDisplay = proxyDisplayPromises.get(targetId);
+        if (pendingDisplay) {
+            try {
+                restored = Boolean(await pendingDisplay);
+            } catch (error) {
+                console.debug('Proxy display waiting for WebGL recovery failed', error);
+            }
+            if (token !== currentImageRequestToken || targetId !== activeId) {
+                return exitForChangedFrame();
+            }
+            if (activeWebGLFrameUsesPlaceholder()) return finishPlaceholderRecovery();
+        }
+    }
+
+    if (!restored && webGLContextAvailable()) {
+        try {
+            await ensureProxyPrepared(targetId);
+        } catch (error) {
+            console.debug('Proxy preparation during WebGL recovery failed', error);
+        }
+        if (token !== currentImageRequestToken || targetId !== activeId) {
+            return exitForChangedFrame();
+        }
+        if (!webGLContextAvailable()) return false;
+        if (activeWebGLFrameUsesPlaceholder()) return finishPlaceholderRecovery();
+        try {
+            restored = await loadProxyImage(token, current_geom);
+        } catch (error) {
+            console.warn('Could not reload the proxy after context restore', error);
+        }
+    }
+    if (!webGLContextAvailable()) return;
+    if (token !== currentImageRequestToken || targetId !== activeId) {
+        return exitForChangedFrame();
+    }
+    if (activeWebGLFrameUsesPlaceholder()) return finishPlaceholderRecovery();
+    if (!restored) {
+        if (webGLRestoreAttempts < WEBGL_MAX_RESTORE_RETRIES) {
+            webGLRestoreAttempts += 1;
+            scheduleWebGLRestoreRetry(700 * webGLRestoreAttempts);
+        } else {
+            failWebGLRecovery('preview proxy could not be restored');
+        }
+        return false;
+    }
+
+    const params = saveCurrentState();
+    if (params?.lut_path) {
+        try {
+            await restoreLutForImage(params);
+        } catch (error) {
+            console.warn('Could not restore the LUT after WebGL recovery', error);
+        }
+    }
+    if (!webGLContextAvailable()) return false;
+    if (token !== currentImageRequestToken || targetId !== activeId) {
+        return exitForChangedFrame();
+    }
+    if (activeWebGLFrameUsesPlaceholder()) return finishPlaceholderRecovery();
+    if (proxyWidth > 0 && proxyHeight > 0) updateCanvasTransform(proxyWidth, proxyHeight);
+    renderWebGL();
+    if (!revealPreviewCanvasIfReady(targetId, token)) {
+        return activeWebGLFrameUsesPlaceholder() ? finishPlaceholderRecovery() : false;
+    }
+    hideWebGLRecoveryNotice();
+    previewCanvas.dataset.webglState = 'ready';
+    webGLRebuildAttempts = 0;
+    webGLRestoreAttempts = 0;
+    return true;
 }
 
 // ==========================================
@@ -3151,9 +3517,11 @@ let detailFloatSupported = false;
 const DETAIL_TARGET_SCOPES = ['preview', 'preview-reduced', 'thumbnail', 'thumbnail-reduced'];
 const detailTargets = {};
 const detailTargetSizes = {};
+const detailIdleFrameCounts = {};
 for (const scope of DETAIL_TARGET_SCOPES) {
     detailTargets[scope] = new Map();
     detailTargetSizes[scope] = '';
+    detailIdleFrameCounts[scope] = 0;
 }
 
 function detailShaders() {
@@ -3386,14 +3754,26 @@ function createQuadVao(program) {
 }
 
 function releaseDetailTargets(scope) {
-    for (const target of detailTargets[scope].values()) {
-        gl.deleteTexture(target.texture);
-        gl.deleteFramebuffer(target.framebuffer);
+    const targets = detailTargets[scope];
+    if (targets) {
+        if (gl && !gl.isContextLost()) {
+            for (const target of targets.values()) {
+                gl.deleteTexture(target.texture);
+                gl.deleteFramebuffer(target.framebuffer);
+            }
+        }
+        targets.clear();
     }
     detailTargets[scope] = new Map();
     detailTargetSizes[scope] = '';
+    detailIdleFrameCounts[scope] = 0;
     // The cached passes of that scope just lost their textures.
     detailStageCache.delete(scope);
+}
+
+function releasePreviewDetailTargets() {
+    releaseDetailTargets('preview');
+    releaseDetailTargets('preview-reduced');
 }
 
 function detailTargetSet(scope, width, height) {
@@ -3404,6 +3784,7 @@ function detailTargetSet(scope, width, height) {
 }
 
 function ensureDetailTarget(scope, name, width, height) {
+    if (!webGLContextAvailable()) return null;
     const set = detailTargetSet(scope, width, height);
     let target = set.get(name);
     if (!target) {
@@ -3478,7 +3859,7 @@ function gaussianKernelRadius(sigma) {
 }
 
 function runDetailProgram(entry, framebuffer, width, height, uniforms) {
-    if (!entry || !entry.program || !entry.vao) return false;
+    if (!webGLContextAvailable() || !entry || !entry.program || !entry.vao) return false;
     gl.useProgram(entry.program);
     gl.bindVertexArray(entry.vao);
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
@@ -3503,6 +3884,7 @@ function blurDetailSource({
     let current = source;
     for (const [suffix, step] of [['h', [1 / width, 0]], ['v', [0, 1 / height]]]) {
         const target = ensureDetailTarget(scope, `${targetName}-${suffix}`, width, height);
+        if (!target) return null;
         const ok = runDetailProgram(detailStageEntry('blur'), target.framebuffer, width, height, (program) => {
             gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, current.texture);
@@ -3581,29 +3963,8 @@ function renderDetailBlurs(scopes, baseTarget, width, height, settings, previewM
     let transmissionTarget = null;
     if (settings.clarity !== 0 || settings.dehaze !== 0) {
         const reduced = ensureDetailTarget(scopes.reduced, 'reduced', reducedWidth, reducedHeight);
-        runDetailProgram(detailStageEntry('downscale'), reduced.framebuffer, reducedWidth, reducedHeight, (program) => {
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, baseTarget.texture);
-            gl.uniform1i(gl.getUniformLocation(program, 'u_source'), 0);
-            gl.uniform2f(
-                gl.getUniformLocation(program, 'u_source_texel'), 1 / width, 1 / height
-            );
-            gl.uniform1f(gl.getUniformLocation(program, 'u_offset'), 1 / scale);
-            gl.uniform1i(gl.getUniformLocation(program, 'u_mode'), 0);
-        });
-        if (settings.clarity !== 0) {
-            clarityTarget = blurDetailSource({
-                scope: scopes.reduced,
-                source: reduced,
-                width: reducedWidth,
-                height: reducedHeight,
-                sigma: settings.claritySigma,
-                targetName: 'clarity',
-            });
-        }
-        if (settings.dehaze !== 0) {
-            const darkTarget = ensureDetailTarget(scopes.reduced, 'dark', reducedWidth, reducedHeight);
-            runDetailProgram(detailStageEntry('downscale'), darkTarget.framebuffer, reducedWidth, reducedHeight, (program) => {
+        if (reduced) {
+            runDetailProgram(detailStageEntry('downscale'), reduced.framebuffer, reducedWidth, reducedHeight, (program) => {
                 gl.activeTexture(gl.TEXTURE0);
                 gl.bindTexture(gl.TEXTURE_2D, baseTarget.texture);
                 gl.uniform1i(gl.getUniformLocation(program, 'u_source'), 0);
@@ -3611,28 +3972,53 @@ function renderDetailBlurs(scopes, baseTarget, width, height, settings, previewM
                     gl.getUniformLocation(program, 'u_source_texel'), 1 / width, 1 / height
                 );
                 gl.uniform1f(gl.getUniformLocation(program, 'u_offset'), 1 / scale);
-                gl.uniform1i(gl.getUniformLocation(program, 'u_mode'), 1);
+                gl.uniform1i(gl.getUniformLocation(program, 'u_mode'), 0);
             });
-            const windowed = blurDetailSource({
-                scope: scopes.reduced,
-                source: darkTarget,
-                width: reducedWidth,
-                height: reducedHeight,
-                sigma: 1,
-                radius: settings.dehazeRadius,
-                mode: 1,
-                targetName: 'dark-window',
-            });
-            transmissionTarget = blurDetailSource({
-                scope: scopes.reduced,
-                source: windowed || darkTarget,
-                width: reducedWidth,
-                height: reducedHeight,
-                sigma: 1,
-                radius: settings.dehazeSoften,
-                mode: 2,
-                targetName: 'transmission',
-            });
+            if (settings.clarity !== 0) {
+                clarityTarget = blurDetailSource({
+                    scope: scopes.reduced,
+                    source: reduced,
+                    width: reducedWidth,
+                    height: reducedHeight,
+                    sigma: settings.claritySigma,
+                    targetName: 'clarity',
+                });
+            }
+        }
+        if (reduced && settings.dehaze !== 0) {
+            const darkTarget = ensureDetailTarget(scopes.reduced, 'dark', reducedWidth, reducedHeight);
+            if (darkTarget) {
+                runDetailProgram(detailStageEntry('downscale'), darkTarget.framebuffer, reducedWidth, reducedHeight, (program) => {
+                    gl.activeTexture(gl.TEXTURE0);
+                    gl.bindTexture(gl.TEXTURE_2D, baseTarget.texture);
+                    gl.uniform1i(gl.getUniformLocation(program, 'u_source'), 0);
+                    gl.uniform2f(
+                        gl.getUniformLocation(program, 'u_source_texel'), 1 / width, 1 / height
+                    );
+                    gl.uniform1f(gl.getUniformLocation(program, 'u_offset'), 1 / scale);
+                    gl.uniform1i(gl.getUniformLocation(program, 'u_mode'), 1);
+                });
+                const windowed = blurDetailSource({
+                    scope: scopes.reduced,
+                    source: darkTarget,
+                    width: reducedWidth,
+                    height: reducedHeight,
+                    sigma: 1,
+                    radius: settings.dehazeRadius,
+                    mode: 1,
+                    targetName: 'dark-window',
+                });
+                transmissionTarget = blurDetailSource({
+                    scope: scopes.reduced,
+                    source: windowed || darkTarget,
+                    width: reducedWidth,
+                    height: reducedHeight,
+                    sigma: 1,
+                    radius: settings.dehazeSoften,
+                    mode: 2,
+                    targetName: 'transmission',
+                });
+            }
         }
     }
 
@@ -3718,7 +4104,7 @@ let currentLutPath = null;
 let currentWorkingColorspace = 'linear-srgb';
 
 function releaseLutTexture() {
-    if (gl && lutTex) gl.deleteTexture(lutTex);
+    if (gl && !gl.isContextLost() && lutTex) gl.deleteTexture(lutTex);
     lutTex = null;
     hasLUT = false;
     is1DLUT = false;
@@ -3785,6 +4171,7 @@ async function initBuiltins() {
 initBuiltins();
 
 async function applyLUT(lutData, sourcePath = null, quiet = false) {
+    if (!webGLContextAvailable()) return;
     const size = lutData.size;
     is1DLUT = lutData.is_1d;
     const data = new Float32Array(new Uint8Array(lutData.data).buffer);
@@ -4261,7 +4648,7 @@ function migrateRetiredSprocketTargetColor() {
 }
 
 function requestRender() {
-    if (!webGLInitialized || renderRequested) return;
+    if (!webGLContextAvailable() || renderRequested) return;
     renderRequested = true;
     requestAnimationFrame(renderWebGL);
 }
@@ -4504,14 +4891,21 @@ function detailStageSignature(width, height, settings, previewMode) {
 function renderDevelopFrame(
     scope, framebuffer, width, height, cropRect, scopeWarning, previewMode = 0
 ) {
+    if (!webGLContextAvailable()) return;
     const settings = currentDetailSettings(width, height);
     if ((!settings.active && previewMode === 0) || !detailPrograms?.combine) {
         detailStageCache.delete(scope);
+        detailIdleFrameCounts[scope] = (detailIdleFrameCounts[scope] || 0) + 1;
+        if (scope === 'preview' && detailIdleFrameCounts[scope] >= 8) {
+            releasePreviewDetailTargets();
+        }
         applyDevelopUniforms({ cropRect, scopeWarning, alphaGuard: false });
         drawDevelopBase(framebuffer, width, height);
         return;
     }
+    detailIdleFrameCounts[scope] = 0;
     const baseTarget = ensureDetailTarget(scope, 'base', width, height);
+    if (!baseTarget) return;
     applyDevelopUniforms({ cropRect, scopeWarning, alphaGuard: true });
     const signature = detailStageSignature(width, height, settings, previewMode);
     const cached = detailStageCache.get(scope);
@@ -4540,7 +4934,7 @@ function renderDevelopFrame(
 
 function renderWebGL() {
     renderRequested = false;
-    if (!gl || !activeId) return;
+    if (!webGLContextAvailable() || !activeId) return;
     if (!activeProxyIsFull || !proxyPixels || proxyWidth <= 0 || proxyHeight <= 0) return;
     // A bound texture without a committed domain cannot be interpreted: show
     // nothing rather than guessing a decoder for pixels the parse has not
@@ -4681,8 +5075,41 @@ function addToCache(id, arrayBuffer, geom = current_geom) {
     proxyCache.set(id, { arrayBuffer, geomKey: getProxyGeomKey(geom), lastUsed: Date.now() });
 }
 
-async function loadProxyImage(token = null, loadedGeom = current_geom) {
-    if (!activeId || !webGLInitialized) return;
+function createPreviewTextureFromPixels(pixels, width, height) {
+    if (!webGLContextAvailable()) throw new Error('WEBGL_CONTEXT_LOST');
+    const texture = gl.createTexture();
+    if (!texture) throw new Error('Could not allocate the preview texture.');
+    try {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texImage2D(
+            gl.TEXTURE_2D,
+            0,
+            gl.RGBA16UI,
+            width,
+            height,
+            0,
+            gl.RGBA_INTEGER,
+            gl.UNSIGNED_SHORT,
+            pixels
+        );
+        const textureError = gl.getError();
+        if (textureError !== gl.NO_ERROR) {
+            throw new Error(`Preview texture upload failed (WebGL ${textureError}).`);
+        }
+        return texture;
+    } catch (error) {
+        if (gl) gl.deleteTexture(texture);
+        throw error;
+    }
+}
+
+async function loadProxyImage(token = null, loadedGeom = current_geom, options = {}) {
+    if (!activeId || !webGLContextAvailable()) return false;
     
     const requestedId = activeId;
     const requestedGeom = JSON.parse(JSON.stringify(loadedGeom));
@@ -4747,7 +5174,8 @@ async function loadProxyImage(token = null, loadedGeom = current_geom) {
         if (loadingMask) loadingMask.classList.add('hidden');
     }
 
-    if (!arrayBuffer) return;
+    if (!arrayBuffer) return false;
+    if (!webGLContextAvailable()) return false;
 
     try {
         const dataView = new DataView(arrayBuffer, byteOffset);
@@ -4800,25 +5228,23 @@ async function loadProxyImage(token = null, loadedGeom = current_geom) {
             headerLength = 64;
         }
         const pixels = new Uint16Array(arrayBuffer, byteOffset + headerLength, width * height * 4);
-        const nextTexture = gl.createTexture();
-        if (!nextTexture) throw new Error('Could not allocate the preview texture.');
-        try {
-            gl.getError();
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, nextTexture);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16UI, width, height, 0, gl.RGBA_INTEGER, gl.UNSIGNED_SHORT, pixels);
-            const textureError = gl.getError();
-            if (textureError !== gl.NO_ERROR) {
-                throw new Error(`Preview texture upload failed (WebGL ${textureError}).`);
-            }
-        } catch (error) {
-            gl.deleteTexture(nextTexture);
-            throw error;
+        const wasShowingAnalyzedPositive = autoInvertAppliedActiveImage && proxyHasAnalyzedBase;
+        if (options.isResolutionUpgrade === true
+            && wasShowingAnalyzedPositive
+            && !baseAnalyzed) {
+            console.warn('Resolution upgrade rejected: backend downgraded analysed base state', {
+                stage: 'preview_resolution_upgrade_rejected',
+                imageId: requestedId,
+                width,
+                height,
+                previousProxyLongEdge: Math.max(proxyWidth, proxyHeight),
+            });
+            readyProxyIds.add(requestedId);
+            if (loadingMask) loadingMask.classList.add('hidden');
+            return false;
         }
+        if (!webGLContextAvailable()) return false;
+        const nextTexture = createPreviewTextureFromPixels(pixels, width, height);
         if ((token !== null && token !== currentImageRequestToken) || requestedId !== activeId) {
             gl.deleteTexture(nextTexture);
             return false;
@@ -4864,6 +5290,7 @@ async function loadProxyImage(token = null, loadedGeom = current_geom) {
 
         return true;
     } catch(e) {
+        if (webGLContextLost || !gl || gl.isContextLost()) return false;
         console.error("Error parsing proxy buffer:", e);
         throw new Error(`Proxy buffer parse failed: ${diagnosticErrorText(e)}`, { cause: e });
     }
@@ -5351,7 +5778,7 @@ function buildCurveLutPixels() {
 }
 
 function ensureCurveLutTexture() {
-    if (!gl) return;
+    if (!webGLContextAvailable()) return;
     if (NexFilmToneCurve.curvesAreIdentity(curvePoints)) {
         hasCurveLut = false;
         return;
@@ -6640,6 +7067,7 @@ async function updateFilterSidebar() {
 }
 
 function ensureThumbnailCaptureTarget(width, height) {
+    if (!webGLContextAvailable()) return false;
     const previousActiveTexture = gl.getParameter(gl.ACTIVE_TEXTURE);
     if (!thumbnailFbo) thumbnailFbo = gl.createFramebuffer();
     if (!thumbnailFboTex) {
@@ -7440,9 +7868,14 @@ function publishThumbnailUpdate(id, thumbnail, { rendered = true } = {}) {
 async function selectImage(id, { force = false } = {}) {
     if (activeId === id && !force) return;
     const myToken = ++currentImageRequestToken;
+    activeFrameKeepsRollAnchorNegative = false;
     calibrationRevision++;
     calibrationDragState = null;
     clearDevelopSamplingTools();
+    // Detail render targets are sized to the outgoing frame. Keeping several
+    // full-resolution HDR sets alive across a frame switch creates avoidable
+    // VRAM pressure on the same GPU that just replaced the preview texture.
+    releasePreviewDetailTargets();
     if (activeId) {
         try {
             await flushPendingBackendSync();
@@ -7530,6 +7963,7 @@ async function selectImage(id, { force = false } = {}) {
                 canvasWrapper.style.width = '100%';
                 canvasWrapper.style.height = '100%';
                 activeId = id;
+                activeFrameKeepsRollAnchorNegative = false;
                 btnDeleteDevelopImage.disabled = getImageDeletionTargets([activeId]).length === 0;
                 renderLibraryAndFilmstrip();
                 return;
@@ -7541,7 +7975,6 @@ async function selectImage(id, { force = false } = {}) {
 
         document.getElementById('missing-file-ui').classList.add('hidden');
         document.getElementById('missing-file-ui').classList.remove('flex');
-        document.getElementById('preview-canvas').style.display = 'block';
 
         activeId = id;
         btnDeleteDevelopImage.disabled = getImageDeletionTargets([activeId]).length === 0;
@@ -7638,6 +8071,7 @@ async function selectImage(id, { force = false } = {}) {
         const keepRollAnchorNegative = pipelineHasCompleteRollAnchors(currentPipelineState)
             && !showsRenderedPreview
             && !autoInvertAppliedActiveImage;
+        activeFrameKeepsRollAnchorNegative = keepRollAnchorNegative;
         const proxyPromise = keepRollAnchorNegative
             ? ensureProxyPrepared(id)
             : ensureProxyDisplayed(id, { persistThumbnail: showsRenderedPreview });
@@ -9277,7 +9711,9 @@ async function refreshActivePreviewResolution() {
 
             proxyCache.delete(targetId);
             readyProxyIds.delete(targetId);
-            const loaded = await loadProxyImage(token, current_geom);
+            const loaded = await loadProxyImage(token, current_geom, {
+                isResolutionUpgrade: true,
+            });
             if (loaded && token === currentImageRequestToken && targetId === activeId) {
                 requestRender();
             }
@@ -9380,10 +9816,11 @@ function ensureProxyDisplayed(id, options = {}) {
 }
 
 async function reloadDevelopProxy(geomSnapshot = current_geom, options = {}) {
-    if (!activeId) return;
+    if (!activeId || !webGLContextAvailable()) return false;
     const targetId = activeId;
     const snapshot = JSON.parse(JSON.stringify(geomSnapshot));
     const token = currentImageRequestToken;
+    const contextEpoch = webGLContextEpoch;
     const loadingUI = document.getElementById('loading-proxy-ui');
     const showLoading = options.showLoading !== false;
     if (loadingUI && showLoading) {
@@ -9398,18 +9835,24 @@ async function reloadDevelopProxy(geomSnapshot = current_geom, options = {}) {
         if (token !== currentImageRequestToken) return;
         const loadedFullProxy = await loadProxyImage(token, snapshot);
         if (token !== currentImageRequestToken || targetId !== activeId) return false;
+        if (webGLContextEpoch !== contextEpoch || !webGLContextAvailable()) return false;
         if (!loadedFullProxy) {
+            if (!webGLContextAvailable() || webGLContextLost) return false;
             throw new Error("RAW processing is not ready yet.");
         }
 
         if (options.reveal !== false) {
-            previewCanvas.style.display = 'block';
-            hideThumbnailPlaceholder();
+            revealPreviewCanvasIfReady(targetId, token);
         }
         hasProcessedActiveImage = true;
         if (options.persistThumbnail !== false) requestThumbnailSync();
         return true;
     } catch (e) {
+        if (webGLContextEpoch !== contextEpoch
+            || webGLContextLost
+            || !webGLContextAvailable()) {
+            return false;
+        }
         if (token !== currentImageRequestToken || targetId !== activeId) return false;
         console.error(e);
         const detail = diagnosticErrorText(e);
@@ -9502,6 +9945,7 @@ async function refreshRollFilmstripThumbnails(rollId) {
                 if (item.id === activeId && item.rendered_thumbnail_base64) {
                     autoInvertAppliedActiveImage = true;
                     proxyHasAnalyzedBase = true;
+                    activeFrameKeepsRollAnchorNegative = false;
                     showThumbnailPlaceholder(getThumbnailSrc(item.id), { rendered: true });
                     previewCanvas.style.display = 'none';
                 }
@@ -9551,6 +9995,7 @@ async function syncActiveFrameAfterRollInvert(rollId) {
     showPipelineWarnings(currentPipelineState, activeId);
     autoInvertAppliedActiveImage = true;
     proxyHasAnalyzedBase = true;
+    activeFrameKeepsRollAnchorNegative = false;
     const activeItem = findKnownItem(activeId);
     if (activeItem?.rendered_thumbnail_base64) {
         showThumbnailPlaceholder(getThumbnailSrc(activeId), { rendered: true });
@@ -9748,8 +10193,8 @@ async function runAutoInvert() {
         await new Promise(resolve => requestAnimationFrame(resolve));
         const colored = await doAutoColor(targetId, generation);
         if (!colored) return;
-        previewCanvas.style.display = 'block';
-        hideThumbnailPlaceholder();
+        activeFrameKeepsRollAnchorNegative = false;
+        revealPreviewCanvasIfReady(targetId, token);
         requestThumbnailSync();
     } catch (error) {
         if (!String(error).includes('STALE_DEVELOPMENT_OPERATION')) {
@@ -10122,6 +10567,7 @@ btnResetColor.addEventListener('click', async () => {
         currentPipelineContract = currentPipelineState.contract || 'legacy_v1';
         const retainedBase = currentPipelineState.density_anchors?.d_min_base?.density;
         autoInvertAppliedActiveImage = false;
+        activeFrameKeepsRollAnchorNegative = false;
         if (retainedBase) {
             proxyAnalyzedBaseIds.add(targetId);
             // Reset keeps calibration metadata, but the image must remain a
@@ -10678,6 +11124,7 @@ btnPasteSettings.addEventListener('click', async () => {
             currentBaseDensity = appliedDensity.map(value => Number(value) || 0);
             autoInvertAppliedActiveImage = true;
             proxyHasAnalyzedBase = true;
+            activeFrameKeepsRollAnchorNegative = false;
             proxyAnalyzedBaseIds.add(targetId);
             updateAutoInvertAvailability();
             if (applied && applied.measured_on_frame === false) {
@@ -10718,7 +11165,13 @@ btnWbEyedropper.addEventListener('click', () => {
     }
 });
 
-previewCanvas.addEventListener('click', (e) => {
+function bindPreviewCanvasInteractions() {
+    if (!previewCanvas || previewCanvas.dataset.webglInteractionsBound === 'true') return;
+    previewCanvas.dataset.webglInteractionsBound = 'true';
+    previewCanvas.addEventListener('click', handlePreviewCanvasClick);
+}
+
+function handlePreviewCanvasClick(e) {
     if (!isEyedropperActive || !proxyPixels || !activeId) return;
     
     const rect = previewCanvas.getBoundingClientRect();
@@ -10791,7 +11244,7 @@ previewCanvas.addEventListener('click', (e) => {
         setEyedropperActive(false);
         showToast("White Balance updated.", "success");
     }
-});
+}
 
 // Contact sheet preview and high-quality export.
 const CONTACT_SHEET_PREVIEW_WIDTH = 1800;
@@ -11529,7 +11982,6 @@ document.getElementById('btn-locate-file').addEventListener('click', async () =>
         if (newPath) {
             document.getElementById('missing-file-ui').classList.add('hidden');
             document.getElementById('missing-file-ui').classList.remove('flex');
-            document.getElementById('preview-canvas').style.display = 'block';
             let id = missingFileId;
             const relocatedItem = findKnownItem(id);
             if (relocatedItem) {
@@ -12100,18 +12552,20 @@ document.getElementById('menu-about')?.addEventListener('click', async () => {
     showToast(version ? `NexFilm Engine v${version}` : 'NexFilm Engine', 'info');
 });
 
-function cleanupWebGLResources() {
-    if (!gl) return;
-    releaseLutTexture();
-    if (tex) gl.deleteTexture(tex);
-    if (fboTex) gl.deleteTexture(fboTex);
-    if (thumbnailFboTex) gl.deleteTexture(thumbnailFboTex);
-    if (fbo) gl.deleteFramebuffer(fbo);
-    if (thumbnailFbo) gl.deleteFramebuffer(thumbnailFbo);
-    if (posBuffer) gl.deleteBuffer(posBuffer);
-    if (texBuffer) gl.deleteBuffer(texBuffer);
-    if (vao) gl.deleteVertexArray(vao);
-    if (shaderProgram) gl.deleteProgram(shaderProgram);
+function deleteDetailStageProgramsAndVaos() {
+    if (gl && !gl.isContextLost()) {
+        for (const program of Object.values(detailPrograms || {})) {
+            if (program) gl.deleteProgram(program);
+        }
+        for (const detailVao of Object.values(detailVaos || {})) {
+            if (detailVao) gl.deleteVertexArray(detailVao);
+        }
+    }
+    detailPrograms = null;
+    detailVaos = null;
+}
+
+function resetWebGLObjectReferences({ clearProxyData = false, clearContext = false } = {}) {
     tex = null;
     fboTex = null;
     thumbnailFboTex = null;
@@ -12125,10 +12579,62 @@ function cleanupWebGLResources() {
     texBuffer = null;
     vao = null;
     shaderProgram = null;
-    proxyPixels = null;
-    proxyCache.clear();
-    readyProxyIds.clear();
+    emptyTexture2d = null;
+    emptyTexture3d = null;
+    curveLutTexture = null;
+    curveLutDirty = true;
+    hasCurveLut = false;
+    lutTex = null;
+    hasLUT = false;
+    is1DLUT = false;
+    detailPrograms = null;
+    detailVaos = null;
+    detailStageCache.clear();
+    for (const scope of DETAIL_TARGET_SCOPES) {
+        detailTargets[scope] = new Map();
+        detailTargetSizes[scope] = '';
+        detailIdleFrameCounts[scope] = 0;
+    }
+    if (clearProxyData) {
+        proxyPixels = null;
+        proxyCache.clear();
+        readyProxyIds.clear();
+    }
+    if (clearContext) gl = null;
     webGLInitialized = false;
+}
+
+function discardWebGLResourcesForRestore() {
+    // The browser already invalidated every object owned by the old context.
+    // Drop our references without issuing delete calls against dead handles.
+    resetWebGLObjectReferences();
+}
+
+function cleanupWebGLResources() {
+    clearWebGLRestoreWatchdog();
+    if (gl && !gl.isContextLost()) {
+        releaseLutTexture();
+        if (curveLutTexture) gl.deleteTexture(curveLutTexture);
+        if (emptyTexture2d) gl.deleteTexture(emptyTexture2d);
+        if (emptyTexture3d) gl.deleteTexture(emptyTexture3d);
+        for (const scope of DETAIL_TARGET_SCOPES) releaseDetailTargets(scope);
+        deleteDetailStageProgramsAndVaos();
+        if (tex) gl.deleteTexture(tex);
+        if (fboTex) gl.deleteTexture(fboTex);
+        if (thumbnailFboTex) gl.deleteTexture(thumbnailFboTex);
+        if (fbo) gl.deleteFramebuffer(fbo);
+        if (thumbnailFbo) gl.deleteFramebuffer(thumbnailFbo);
+        if (posBuffer) gl.deleteBuffer(posBuffer);
+        if (texBuffer) gl.deleteBuffer(texBuffer);
+        if (vao) gl.deleteVertexArray(vao);
+        if (shaderProgram) gl.deleteProgram(shaderProgram);
+    }
+    resetWebGLObjectReferences({ clearProxyData: true, clearContext: true });
+    webGLContextLost = false;
+    webGLRecoveryInFlight = false;
+    webGLRebuildAttempts = 0;
+    webGLRestoreAttempts = 0;
+    if (previewCanvas) previewCanvas.dataset.webglState = 'idle';
 }
 
 window.addEventListener('pagehide', cleanupWebGLResources, { once: true });

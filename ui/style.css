@@ -3569,3 +3569,54 @@ body[data-theme="light"] .scope-channel-tabs { background: rgba(42, 42, 44, .72)
     .calibration-form-field-wide { grid-column: auto; }
     .calibration-profile-dialog { width: min(100%, calc(100vw - 24px)); }
 }
+
+/* Recoverable WebGL context-loss notice. It lives outside #canvas-wrapper so
+   zoom and pan cannot scale or clip the message. */
+#webgl-recovery-ui {
+    position: absolute;
+    inset: 0;
+    z-index: 60;
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 28px;
+    background: rgba(18, 18, 20, 0.88);
+    color: #f0f0f1;
+    text-align: center;
+    pointer-events: none;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+}
+#webgl-recovery-ui.is-visible { display: flex; }
+#webgl-recovery-ui svg {
+    width: 40px;
+    height: 40px;
+    margin-bottom: 16px;
+    color: #fb923c;
+}
+#webgl-recovery-title {
+    margin-bottom: 8px;
+    color: #f0f0f1;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    line-height: 1.5;
+    text-align: center;
+    text-transform: uppercase;
+}
+#webgl-recovery-message {
+    max-width: 24rem;
+    padding: 0 20px;
+    color: #d4d4d8;
+    font-size: 11px;
+    line-height: 1.75;
+    text-align: center;
+}
+body[data-theme="light"] #webgl-recovery-ui {
+    background: rgba(246, 246, 244, 0.90);
+    color: #181819;
+}
+body[data-theme="light"] #webgl-recovery-ui svg { color: #c2410c; }
+body[data-theme="light"] #webgl-recovery-title { color: #181819; }
+body[data-theme="light"] #webgl-recovery-message { color: #52525b; }
