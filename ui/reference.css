@@ -973,7 +973,8 @@ body[data-theme] #view-history.history-detail > div:last-child {
 }
 .roll-card-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 22px; }
 .roll-view-action { color: var(--ui-brand); font-size: 14px; font-weight: 700; }
-#view-history .roll-edit-action { margin: 0; padding: 4px 0 !important; background: transparent !important; color: var(--ui-muted) !important; }
+#view-history .roll-edit-action,
+#view-history .roll-relocate-action { margin: 0; padding: 4px 0 !important; background: transparent !important; color: var(--ui-muted) !important; border: 0; cursor: pointer; }
 
 @media (max-width: 980px) {
     #library-rolls-grid { grid-template-columns: minmax(0, 1fr); }

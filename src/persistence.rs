@@ -1295,6 +1295,70 @@ pub fn relocate_roll_image(
     transaction.commit()
 }
 
+/// Rebinds persisted frame rows and the Roll snapshot in one transaction.
+///
+/// `image_states` is keyed by `(roll_id, file_path)`, so a direct sequence of
+/// updates fails when paths are swapped or renamed across each other. Every
+/// row is therefore moved to a unique temporary path first and only then to its
+/// final path. Rows missing from the database (archive frames that were never
+/// opened in Develop) are left absent; the Roll snapshot still records their
+/// new paths.
+pub fn relocate_roll_paths(
+    connection: &mut Connection,
+    roll_id: &str,
+    mappings: &[(String, String)],
+    updated_rolls: &[Roll],
+) -> rusqlite::Result<usize> {
+    let transaction = connection.transaction()?;
+    let timestamp = now_timestamp();
+    let stored_paths: Vec<(String, i64)> = {
+        let mut statement = transaction
+            .prepare("SELECT file_path, updated_at FROM image_states WHERE roll_id = ?1")?;
+        let rows = statement.query_map([roll_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut staged = Vec::with_capacity(mappings.len());
+    for (old_path, new_path) in mappings {
+        let normalized_old = crate::app_state::normalize_frame_path(old_path);
+        let actual_path = stored_paths
+            .iter()
+            .find(|(stored, _)| stored == old_path)
+            .or_else(|| {
+                stored_paths
+                    .iter()
+                    .filter(|(stored, _)| {
+                        crate::app_state::normalize_frame_path(stored) == normalized_old
+                    })
+                    .max_by_key(|(_, updated_at)| *updated_at)
+            })
+            .map(|(stored, _)| stored.as_str());
+        let Some(actual_path) = actual_path else {
+            continue;
+        };
+        let sentinel = format!("__nexfilm_reloc_{}__", uuid::Uuid::new_v4());
+        let updated = transaction.execute(
+            "UPDATE image_states SET file_path = ?1, updated_at = ?2
+             WHERE roll_id = ?3 AND file_path = ?4",
+            rusqlite::params![sentinel, timestamp, roll_id, actual_path],
+        )?;
+        if updated > 0 {
+            staged.push((sentinel, new_path.as_str()));
+        }
+    }
+
+    let mut relocated_rows = 0;
+    for (sentinel, new_path) in staged {
+        relocated_rows += transaction.execute(
+            "UPDATE image_states SET file_path = ?1, updated_at = ?2
+             WHERE roll_id = ?3 AND file_path = ?4",
+            rusqlite::params![new_path, timestamp, roll_id, sentinel],
+        )?;
+    }
+    replace_rolls(&transaction, updated_rolls)?;
+    transaction.commit()?;
+    Ok(relocated_rows)
+}
+
 pub fn write_rolls_compatibility_mirror(rolls: &[Roll]) -> Result<(), String> {
     let json = serde_json::to_string_pretty(rolls)
         .map_err(|error| format!("Failed to serialize rolls: {error}"))?;
@@ -2229,6 +2293,130 @@ mod tests {
 
         assert!(row_exists(&connection, "roll-a", "old.dng").unwrap());
         assert_eq!(load_rolls(&connection).unwrap()[0], original);
+    }
+
+    #[test]
+    fn relocation_swaps_paths_without_a_primary_key_conflict() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        init_schema(&connection).unwrap();
+        let original = sample_roll("roll-a", &["first.dng", "second.dng"]);
+        save_rolls(&mut connection, std::slice::from_ref(&original)).unwrap();
+        for path in ["first.dng", "second.dng"] {
+            connection
+                .execute(
+                    "INSERT INTO image_states (roll_id, file_path) VALUES (?1, ?2)",
+                    rusqlite::params!["roll-a", path],
+                )
+                .unwrap();
+        }
+        let updated = sample_roll("roll-a", &["second.dng", "first.dng"]);
+        let mappings = vec![
+            ("first.dng".to_string(), "second.dng".to_string()),
+            ("second.dng".to_string(), "first.dng".to_string()),
+        ];
+
+        let relocated = relocate_roll_paths(&mut connection, "roll-a", &mappings, &[updated])
+            .expect("crossing rename must not violate the primary key");
+
+        assert_eq!(relocated, 2);
+        assert!(row_exists(&connection, "roll-a", "first.dng").unwrap());
+        assert!(row_exists(&connection, "roll-a", "second.dng").unwrap());
+        assert_eq!(load_rolls(&connection).unwrap()[0].image_paths.len(), 2);
+    }
+
+    #[test]
+    fn relocation_updates_archive_metadata_without_a_persisted_frame_row() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        init_schema(&connection).unwrap();
+        let original = sample_roll("roll-a", &["missing.dng", "present.dng"]);
+        save_rolls(&mut connection, std::slice::from_ref(&original)).unwrap();
+        connection
+            .execute(
+                "INSERT INTO image_states (roll_id, file_path) VALUES (?1, ?2)",
+                rusqlite::params!["roll-a", "present.dng"],
+            )
+            .unwrap();
+        let updated = sample_roll("roll-a", &["new/missing.dng", "present.dng"]);
+        let mappings = vec![("missing.dng".to_string(), "new/missing.dng".to_string())];
+
+        let relocated =
+            relocate_roll_paths(&mut connection, "roll-a", &mappings, &[updated.clone()]).unwrap();
+
+        assert_eq!(relocated, 0, "an archive frame has no image_states row");
+        assert_eq!(load_rolls(&connection).unwrap()[0], updated);
+    }
+
+    #[test]
+    fn relocation_matches_stored_paths_case_insensitively() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        init_schema(&connection).unwrap();
+        let original = sample_roll("roll-a", &["frame.dng"]);
+        save_rolls(&mut connection, std::slice::from_ref(&original)).unwrap();
+        connection
+            .execute(
+                "INSERT INTO image_states (roll_id, file_path) VALUES (?1, ?2)",
+                rusqlite::params!["roll-a", "FRAME.DNG"],
+            )
+            .unwrap();
+        let updated = sample_roll("roll-a", &["moved/new.dng"]);
+        let mappings = vec![("frame.dng".to_string(), "moved/new.dng".to_string())];
+
+        let relocated =
+            relocate_roll_paths(&mut connection, "roll-a", &mappings, &[updated]).unwrap();
+
+        assert_eq!(relocated, 1);
+        assert!(row_exists(&connection, "roll-a", "moved/new.dng").unwrap());
+        assert!(!row_exists(&connection, "roll-a", "FRAME.DNG").unwrap());
+    }
+
+    #[test]
+    fn relocation_prefers_the_exact_row_or_the_latest_case_variant() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        init_schema(&connection).unwrap();
+        let original = sample_roll("roll-a", &["FRAME.DNG"]);
+        save_rolls(&mut connection, std::slice::from_ref(&original)).unwrap();
+        for (path, updated_at) in [("FRAME.DNG", 10), ("frame.DNG", 20)] {
+            connection
+                .execute(
+                    "INSERT INTO image_states (roll_id, file_path, updated_at)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params!["roll-a", path, updated_at],
+                )
+                .unwrap();
+        }
+        let exact = sample_roll("roll-a", &["exact.dng"]);
+        let relocated = relocate_roll_paths(
+            &mut connection,
+            "roll-a",
+            &[("FRAME.DNG".to_string(), "exact.dng".to_string())],
+            &[exact],
+        )
+        .unwrap();
+        assert_eq!(relocated, 1);
+        assert!(row_exists(&connection, "roll-a", "exact.dng").unwrap());
+        assert!(row_exists(&connection, "roll-a", "frame.DNG").unwrap());
+
+        for (path, updated_at) in [("MISSING-CASE.DNG", 30), ("Missing-Case.DNG", 40)] {
+            connection
+                .execute(
+                    "INSERT INTO image_states (roll_id, file_path, updated_at)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params!["roll-a", path, updated_at],
+                )
+                .unwrap();
+        }
+        let latest = sample_roll("roll-a", &["latest.dng"]);
+        let relocated = relocate_roll_paths(
+            &mut connection,
+            "roll-a",
+            &[("missing-case.dng".to_string(), "latest.dng".to_string())],
+            &[latest],
+        )
+        .unwrap();
+        assert_eq!(relocated, 1);
+        assert!(row_exists(&connection, "roll-a", "latest.dng").unwrap());
+        assert!(row_exists(&connection, "roll-a", "MISSING-CASE.DNG").unwrap());
+        assert!(!row_exists(&connection, "roll-a", "Missing-Case.DNG").unwrap());
     }
 
     /// Manual RAW_DECODE_VERSION bump verification against a real library.

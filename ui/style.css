@@ -290,6 +290,109 @@ body > header > div:last-child button:hover { background: var(--control) !import
     color: var(--muted) !important;
     background: transparent !important;
 }
+.roll-card-secondary-actions {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+}
+.roll-relocate-action {
+    padding: 4px 0 !important;
+    border: 0;
+    background: transparent !important;
+    color: var(--muted) !important;
+    cursor: pointer;
+}
+.roll-relocate-action:hover { color: var(--text) !important; }
+#view-history .history-frame-relocate-btn {
+    position: absolute;
+    right: 6px;
+    bottom: 26px;
+    padding: 3px 6px;
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--panel) 88%, transparent);
+    color: var(--text);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .14s ease, background .14s ease;
+}
+.library-item:hover .history-frame-relocate-btn,
+.library-item:focus-within .history-frame-relocate-btn {
+    opacity: 1;
+    pointer-events: auto;
+}
+.history-frame-relocate-btn:hover { background: var(--control-hover); }
+
+.relocate-roll-folder {
+    margin: 0 0 14px;
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+.relocate-roll-stats {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+}
+.relocate-roll-stat {
+    min-width: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: var(--panel-raised);
+}
+.relocate-roll-stat-label {
+    color: var(--muted);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+}
+.relocate-roll-stat-value {
+    margin-top: 3px;
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 16px;
+}
+.relocate-roll-empty {
+    margin: 0 0 12px;
+    padding: 8px 10px;
+    border: 1px solid color-mix(in srgb, var(--danger) 55%, var(--line));
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--danger) 12%, var(--panel-raised));
+    color: var(--text);
+    font-size: 11px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+.relocate-roll-details {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    color: var(--muted);
+    font-size: 11px;
+}
+.relocate-roll-detail-section { min-width: 0; }
+.relocate-roll-detail-heading {
+    color: var(--text);
+    font-weight: 700;
+}
+.relocate-roll-detail-heading.is-warning {
+    color: color-mix(in srgb, var(--accent) 82%, var(--text));
+}
+.relocate-roll-detail-heading.is-danger { color: var(--danger); }
+.relocate-roll-detail-row {
+    margin-top: 4px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
 
 #toast-container {
     top: 102px;
@@ -355,6 +458,7 @@ body > header > div:last-child button:hover { background: var(--control) !import
 #btn-delete-rolls:disabled,
 #btn-promote-roll:disabled,
 #btn-edit-roll:disabled,
+#btn-relocate-roll-folder:disabled,
 #btn-delete-roll-images:disabled,
 #btn-delete-develop-image:disabled,
 #btn-delete-library-images:disabled {

@@ -1,6 +1,5 @@
 const childProcess = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -47,7 +46,8 @@ const chromeCandidates = [
 const browser = chromeCandidates.find((candidate) => candidate && fs.existsSync(candidate));
 if (!browser) throw new Error('Chrome or Edge was not found');
 
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexfilm-shader-'));
+fs.mkdirSync(path.join(root, 'target'), { recursive: true });
+const tempDir = fs.mkdtempSync(path.join(root, 'target', 'verify-webgl-shaders-'));
 const htmlPath = path.join(tempDir, 'verify.html');
 const scriptData = JSON.stringify(programs).replaceAll('<', '\\u003c');
 const html = `<!doctype html><meta charset="utf-8"><canvas id="c" width="8" height="8"></canvas>

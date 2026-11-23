@@ -1127,6 +1127,8 @@ mod non_macos {
         fn libraw_set_output_color(data: *mut LibRawData, value: c_int);
         fn libraw_set_gamma(data: *mut LibRawData, index: c_int, value: f32);
         fn libraw_get_rgb_cam(data: *mut LibRawData, row: c_int, column: c_int) -> f32;
+        fn libraw_get_iwidth(data: *mut LibRawData) -> c_int;
+        fn libraw_get_iheight(data: *mut LibRawData) -> c_int;
         fn nexfilm_raw_mosaic_info(
             data: *mut LibRawData,
             output: *mut NexFilmRawMosaicInfo,
@@ -1222,6 +1224,20 @@ mod non_macos {
         }
         open_file(processor.0, path.as_ref())?;
         mosaic_from_processor(&processor)
+    }
+
+    pub(crate) fn raw_dimensions<P: AsRef<Path>>(path: P) -> Result<(u32, u32), String> {
+        let processor = Processor(unsafe { libraw_init(0) });
+        if processor.0.is_null() {
+            return Err("Failed to initialize LibRaw".to_string());
+        }
+        open_file(processor.0, path.as_ref())?;
+        let width = unsafe { libraw_get_iwidth(processor.0) };
+        let height = unsafe { libraw_get_iheight(processor.0) };
+        if width <= 0 || height <= 0 {
+            return Err("LibRaw returned empty image dimensions".to_string());
+        }
+        Ok((width as u32, height as u32))
     }
 
     /// Unpack one already-opened file and copy its CFA buffer.
@@ -1447,7 +1463,8 @@ mod non_macos {
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use non_macos::{
     libraw_decode_raw_mosaic, libraw_extract_camera_rgb_with_policy,
-    libraw_read_raw_container_source, read_white_balance, DecodeOptions, ImageFormat, RawProcessor,
+    libraw_read_raw_container_source, raw_dimensions, read_white_balance, DecodeOptions,
+    ImageFormat, RawProcessor,
 };
 
 #[cfg(target_os = "macos")]
@@ -1654,6 +1671,22 @@ mod macos {
             };
             RawError { code, message }
         }
+    }
+
+    /// Read the image dimensions LibRaw resolves during open, without unpacking
+    /// the mosaic. Used to decide whether a Develop proxy can stay half-size.
+    pub(crate) fn raw_dimensions<P: AsRef<Path>>(path: P) -> Result<(u32, u32)> {
+        let mut processor = RawProcessor::new()?;
+        processor.open_file(path)?;
+        let width = unsafe { ffi::libraw_get_iwidth(processor.data) };
+        let height = unsafe { ffi::libraw_get_iheight(processor.data) };
+        if width <= 0 || height <= 0 {
+            return Err(RawError {
+                code: -1,
+                message: "LibRaw returned empty image dimensions".to_string(),
+            });
+        }
+        Ok((width as u32, height as u32))
     }
 
     /// Multipliers LibRaw resolved while opening the file; see the non-macOS
@@ -1930,7 +1963,8 @@ mod macos {
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use macos::{
     libraw_decode_raw_mosaic, libraw_extract_camera_rgb_with_policy,
-    libraw_read_raw_container_source, read_white_balance, DecodeOptions, ImageFormat, RawProcessor,
+    libraw_read_raw_container_source, raw_dimensions, read_white_balance, DecodeOptions,
+    ImageFormat, RawProcessor,
 };
 
 // ---------------------------------------------------------------------------

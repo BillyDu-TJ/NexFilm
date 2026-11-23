@@ -54,7 +54,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard};
@@ -78,7 +78,7 @@ const LUT_CONTROL_SCALE: f32 = 0.5;
 const FALLBACK_THUMB: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mM8c+bMfwAIGwK9t856VAAAAABJRU5ErkJggg==";
 const IMPORT_PREVIEW_LONG_EDGE: u32 = 1024;
 const PROXY_LONG_EDGE: f32 = 2560.0;
-const MAX_PREVIEW_PROXY_LONG_EDGE: u32 = 4096;
+const MAX_PREVIEW_PROXY_LONG_EDGE: u32 = 8192;
 // The WebGL proxy is a compact transport cache, not the domain-typed f32 buffer.
 // Preserve a useful signed ProPhoto range instead of clipping it to display RGB.
 const PROPHOTO_TRANSPORT_MIN: f32 = -1.0;
@@ -5497,11 +5497,73 @@ fn preview_proxy_target_long_edge(requested: Option<u32>) -> u32 {
         .clamp(PROXY_LONG_EDGE as u32, MAX_PREVIEW_PROXY_LONG_EDGE)
 }
 
-fn preview_proxy_decode_mode(target_long_edge: u32) -> DecodeMode {
+fn preview_proxy_half_size_is_enough(
+    target_long_edge: u32,
+    full_size_long_edge: Option<u32>,
+) -> bool {
     if target_long_edge > PROXY_LONG_EDGE as u32 {
-        DecodeMode::ExportFull
-    } else {
+        return false;
+    }
+    match full_size_long_edge {
+        Some(long_edge) if long_edge > 0 => long_edge.div_ceil(2) >= PROXY_LONG_EDGE as u32,
+        _ => true,
+    }
+}
+
+fn preview_proxy_decode_mode(path: &str, target_long_edge: u32) -> DecodeMode {
+    let full_size_long_edge = is_raw_extension(path)
+        .then(|| crate::raw_backend::raw_dimensions(path).ok())
+        .flatten()
+        .map(|(width, height)| width.max(height));
+    if preview_proxy_half_size_is_enough(target_long_edge, full_size_long_edge) {
         DecodeMode::DevelopProxy
+    } else {
+        DecodeMode::ExportFull
+    }
+}
+
+#[cfg(test)]
+mod preview_proxy_policy_tests {
+    use super::*;
+
+    #[test]
+    fn preview_proxy_clamps_to_the_phase_three_ceiling() {
+        assert_eq!(preview_proxy_target_long_edge(None), 2560);
+        assert_eq!(preview_proxy_target_long_edge(Some(4096)), 4096);
+        assert_eq!(preview_proxy_target_long_edge(Some(8192)), 8192);
+        assert_eq!(preview_proxy_target_long_edge(Some(9000)), 8192);
+    }
+
+    #[test]
+    fn small_sensors_decode_full_size_when_half_size_is_below_the_base_proxy() {
+        assert!(!preview_proxy_half_size_is_enough(2560, Some(5118)));
+        assert!(preview_proxy_half_size_is_enough(2560, Some(5119)));
+        assert!(preview_proxy_half_size_is_enough(2560, Some(6000)));
+        assert!(!preview_proxy_half_size_is_enough(4096, Some(6000)));
+        assert!(preview_proxy_half_size_is_enough(2560, None));
+    }
+
+    #[test]
+    fn raw_dimensions_reads_the_fixture_header_without_unpacking() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test_picture")
+            .join("DSC00416.ARW");
+        if !path.exists() {
+            return;
+        }
+        let path = path.to_string_lossy().to_string();
+        assert_eq!(
+            crate::raw_backend::raw_dimensions(&path).unwrap(),
+            (7028, 4688)
+        );
+        assert_eq!(
+            preview_proxy_decode_mode(&path, 2560),
+            DecodeMode::DevelopProxy
+        );
+        assert_eq!(
+            preview_proxy_decode_mode(&path, 8192),
+            DecodeMode::ExportFull
+        );
     }
 }
 
@@ -6615,7 +6677,7 @@ fn fit_linear_transmission_long_edge(
             &estimate,
             (width as f32 * ratio).max(1.0) as u32,
             (height as f32 * ratio).max(1.0) as u32,
-            image::imageops::FilterType::Triangle,
+            image::imageops::FilterType::CatmullRom,
         );
     }
     estimate
@@ -9746,6 +9808,494 @@ mod history_contract_tests {
         assert_eq!(rolls.len(), 1);
         assert_eq!(rolls[0].roll_id, "roll-b");
     }
+
+    struct RelocationTestDir {
+        path: PathBuf,
+    }
+
+    impl RelocationTestDir {
+        fn new(label: &str) -> Self {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!(
+                    "phase4-relocation-{label}-{}",
+                    uuid::Uuid::new_v4()
+                ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn write(&self, relative: &str) -> String {
+            let path = self.path.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, b"fixture").unwrap();
+            path.to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for RelocationTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn relocation_test_anchor(
+        roll_id: &str,
+        path: &str,
+        source: DensityAnchorSource,
+    ) -> DensityAnchor {
+        DensityAnchor {
+            density: [0.1; 3],
+            source,
+            scope: DensityAnchorScope::Roll,
+            confidence: DensityAnchorConfidence::UserSampled,
+            reference_id: Some(format!("{roll_id}:{path}:0.5000:0.5000")),
+            provenance: Default::default(),
+        }
+    }
+
+    fn apply_relocation_for_test(
+        state: &EngineState,
+        roll_id: &str,
+        mappings: Vec<(String, String)>,
+        connection: &mut rusqlite::Connection,
+    ) -> Result<RelocateApplyResult, String> {
+        let mut seen_old_paths = HashSet::new();
+        for (old_path, _) in &mappings {
+            if !seen_old_paths.insert(normalize_path(old_path)) {
+                return Err(format!(
+                    "Duplicate source path in relocation mapping: {old_path}"
+                ));
+            }
+        }
+        let mappings: Vec<(String, String)> = mappings
+            .into_iter()
+            .filter(|(old_path, new_path)| normalize_path(old_path) != normalize_path(new_path))
+            .collect();
+        if mappings.is_empty() {
+            let roll = read_lock(&state.rolls)
+                .iter()
+                .find(|roll| roll.roll_id == roll_id)
+                .cloned()
+                .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
+            return Ok(RelocateApplyResult {
+                updated_roll: roll,
+                relocated_count: 0,
+                state_updated_count: 0,
+                persisted_row_count: 0,
+            });
+        }
+        let mut rolls = read_lock(&state.rolls).clone();
+        let (roll_index, mapping_by_old) = prepare_relocation_roll(&mut rolls, roll_id, &mappings)?;
+        let updated_roll = rolls[roll_index].clone();
+        let all_rolls = rolls.clone();
+        let persisted_row_count =
+            persistence::relocate_roll_paths(connection, roll_id, &mappings, &all_rolls)
+                .map_err(|error| format!("Failed to relocate persisted frames: {error}"))?;
+        *write_lock(&state.rolls) = rolls;
+        let state_updated_count =
+            invalidate_relocated_state_caches(state, roll_id, &mapping_by_old);
+        Ok(RelocateApplyResult {
+            updated_roll,
+            relocated_count: mappings.len(),
+            state_updated_count,
+            persisted_row_count,
+        })
+    }
+
+    fn relocation_test_roll(roll_id: &str, image_paths: Vec<String>) -> Roll {
+        Roll {
+            roll_id: roll_id.into(),
+            date: String::new(),
+            format: "135".into(),
+            film_stock: String::new(),
+            camera: String::new(),
+            notes: String::new(),
+            image_paths,
+            density_anchors: Default::default(),
+            calibration_profile_id: None,
+            scanner_profile_id: None,
+        }
+    }
+
+    #[test]
+    fn relocation_preview_prefers_root_and_falls_back_to_subdirectories() {
+        let dir = RelocationTestDir::new("preview");
+        let direct_frame = dir.write("frame.dng");
+        dir.write("nested/frame.dng");
+        let nested_lead = dir.write("a/b/c/d/lead.dng");
+        dir.write("a/b/c/d/e/too-deep.dng");
+        let unchanged = dir.write("unchanged.dng");
+        dir.write(".hidden/secret.dng");
+        let roll = relocation_test_roll(
+            "roll-a",
+            vec![
+                "old/frame.dng".into(),
+                "old/lead.dng".into(),
+                "old/too-deep.dng".into(),
+                "old/secret.dng".into(),
+                unchanged,
+            ],
+        );
+
+        let preview = build_relocate_roll_preview(&roll, &dir.path);
+
+        assert_eq!(preview.matched.len(), 2, "{preview:?}");
+        assert_eq!(preview.unchanged_count, 1);
+        assert_eq!(
+            preview.unmatched,
+            vec!["old/too-deep.dng", "old/secret.dng"]
+        );
+        assert!(preview.ambiguous.is_empty());
+        let frame = preview
+            .matched
+            .iter()
+            .find(|entry| entry.old_path == "old/frame.dng")
+            .unwrap();
+        assert_eq!(frame.new_path, direct_frame);
+        assert!(!frame.via_subdirectory);
+        let lead = preview
+            .matched
+            .iter()
+            .find(|entry| entry.old_path == "old/lead.dng")
+            .unwrap();
+        assert_eq!(normalize_path(&lead.new_path), normalize_path(&nested_lead));
+        assert!(lead.via_subdirectory);
+    }
+
+    #[test]
+    fn relocation_preview_reports_ambiguous_unchanged_and_conflicts() {
+        let dir = RelocationTestDir::new("conflicts");
+        dir.write("dup.dng");
+        dir.write("one/same.dng");
+        dir.write("two/same.dng");
+        let occupied = dir.write("occupied.dng");
+        let roll = relocation_test_roll(
+            "roll-a",
+            vec![
+                "old/same.dng".into(),
+                "old/dup.dng".into(),
+                "old2/dup.dng".into(),
+                "old/occupied.dng".into(),
+                occupied,
+            ],
+        );
+
+        let preview = build_relocate_roll_preview(&roll, &dir.path);
+
+        assert_eq!(preview.unchanged_count, 1);
+        assert_eq!(preview.ambiguous.len(), 1);
+        assert_eq!(preview.ambiguous[0].old_path, "old/same.dng");
+        assert_eq!(preview.ambiguous[0].candidates.len(), 2);
+        assert_eq!(
+            preview
+                .conflicts
+                .iter()
+                .filter(|entry| entry.reason == "duplicate_target")
+                .count(),
+            2
+        );
+        assert_eq!(
+            preview
+                .conflicts
+                .iter()
+                .filter(|entry| entry.reason == "target_in_use")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn relocation_rewrites_single_and_multi_frame_aggregate_references() {
+        let old_base = "C:\\old\\base.dng".to_string();
+        let old_full = "C:\\old\\full.dng".to_string();
+        let new_base = "D:\\archive\\base.dng".to_string();
+        let new_full = "D:\\archive\\full.dng".to_string();
+        let base_samples = vec![
+            relocation_test_anchor("roll-a", &old_base, DensityAnchorSource::SampledFilmBase),
+            relocation_test_anchor("roll-a", &old_full, DensityAnchorSource::SampledFilmBase),
+        ];
+        let full_samples = vec![relocation_test_anchor(
+            "roll-a",
+            &old_full,
+            DensityAnchorSource::SampledFullExposure,
+        )];
+        let expected_base_samples = vec![
+            relocation_test_anchor("roll-a", &new_base, DensityAnchorSource::SampledFilmBase),
+            relocation_test_anchor("roll-a", &new_full, DensityAnchorSource::SampledFilmBase),
+        ];
+        let expected_full_samples = vec![relocation_test_anchor(
+            "roll-a",
+            &new_full,
+            DensityAnchorSource::SampledFullExposure,
+        )];
+        let mut anchors = DensityAnchors {
+            d_min_base: Some(DensityAnchor {
+                reference_id: Some(aggregate_reference_id("roll-a", "base", &base_samples)),
+                ..base_samples[0].clone()
+            }),
+            d_max_full_exposure: Some(DensityAnchor {
+                reference_id: Some(aggregate_reference_id("roll-a", "full", &full_samples)),
+                ..full_samples[0].clone()
+            }),
+            retained_records: vec![
+                DensityAnchor {
+                    reference_id: Some(old_base.clone()),
+                    ..base_samples[0].clone()
+                },
+                DensityAnchor {
+                    reference_id: Some(format!("roll-a:{old_full}:0.5000:0.5000")),
+                    ..base_samples[1].clone()
+                },
+            ],
+            sampled_frame_paths: vec![old_base.clone(), old_full.clone()],
+            ..Default::default()
+        };
+        let mappings = HashMap::from([
+            (normalize_path(&old_base), new_base.clone()),
+            (normalize_path(&old_full), new_full.clone()),
+        ]);
+
+        remap_density_anchor_paths(&mut anchors, &mappings);
+
+        assert_eq!(
+            anchors.sampled_frame_paths,
+            vec![new_base.clone(), new_full.clone()]
+        );
+        assert_eq!(
+            anchors.d_min_base.as_ref().unwrap().reference_id,
+            Some(aggregate_reference_id(
+                "roll-a",
+                "base",
+                &expected_base_samples
+            ))
+        );
+        assert_eq!(
+            anchors.d_max_full_exposure.as_ref().unwrap().reference_id,
+            Some(aggregate_reference_id(
+                "roll-a",
+                "full",
+                &expected_full_samples,
+            ))
+        );
+        assert_eq!(
+            anchors.retained_records[0].reference_id.as_deref(),
+            Some(new_base.as_str())
+        );
+        let expected_single = format!("roll-a:{new_full}:0.5000:0.5000");
+        assert_eq!(
+            anchors.retained_records[1].reference_id.as_deref(),
+            Some(expected_single.as_str())
+        );
+        let sampled = sampled_frame_paths_from_anchors(&anchors);
+        assert!(sampled.contains(&new_base));
+        assert!(sampled.contains(&new_full));
+    }
+
+    #[test]
+    fn relocation_rewrites_aggregate_references_and_invalidates_frame_caches() {
+        let dir = RelocationTestDir::new("apply");
+        let old_path = "C:\\old\\frame.dng".to_string();
+        let archive_old_path = "D:\\old\\archive.dng".to_string();
+        let new_path = dir.write("relocated/frame.dng");
+        let archive_new_path = dir.write("relocated/archive.dng");
+        let base_samples = vec![
+            relocation_test_anchor("roll-a", &old_path, DensityAnchorSource::SampledFilmBase),
+            relocation_test_anchor(
+                "roll-a",
+                &archive_old_path,
+                DensityAnchorSource::SampledFilmBase,
+            ),
+        ];
+        let full_samples = vec![relocation_test_anchor(
+            "roll-a",
+            &old_path,
+            DensityAnchorSource::SampledFullExposure,
+        )];
+        let mut roll =
+            relocation_test_roll("roll-a", vec![old_path.clone(), archive_old_path.clone()]);
+        roll.density_anchors = DensityAnchors {
+            d_min_base: Some(DensityAnchor {
+                reference_id: Some(aggregate_reference_id("roll-a", "base", &base_samples)),
+                ..base_samples[0].clone()
+            }),
+            d_max_full_exposure: Some(DensityAnchor {
+                reference_id: Some(aggregate_reference_id("roll-a", "full", &full_samples)),
+                ..full_samples[0].clone()
+            }),
+            sampled_frame_paths: vec![old_path.clone(), archive_old_path.clone()],
+            ..Default::default()
+        };
+
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        persistence::save_rolls(&mut connection, std::slice::from_ref(&roll)).unwrap();
+        connection
+            .execute(
+                "INSERT INTO image_states (roll_id, file_path) VALUES (?1, ?2)",
+                rusqlite::params!["roll-a", old_path],
+            )
+            .unwrap();
+
+        let state = EngineState::new();
+        *write_lock(&state.rolls) = vec![roll];
+        insert_history_item(&state, "frame-1", "roll-a", &old_path, None);
+        {
+            let item_arc = state.items.get("frame-1").unwrap().clone();
+            let mut item = write_lock(&item_arc);
+            item.original_proxy = Some(ImageBuffer::from_pixel(1, 1, Rgb([1, 2, 3])));
+            item.proxy_image = Some(ImageBuffer::from_pixel(1, 1, Rgb([1, 2, 3])));
+            item.prophoto_estimate_proxy =
+                Some(ImageBuffer::from_pixel(1, 1, Rgb([0.1, 0.2, 0.3])));
+            item.relative_transmission_proxy =
+                Some(ImageBuffer::from_pixel(1, 1, Rgb([0.1, 0.2, 0.3])));
+            item.relative_transmission_quality = Some(crate::raw_backend::QualityMask::new(1));
+            item.pristine_proxy = Some(ImageBuffer::from_pixel(1, 1, Rgb([0.1, 0.2, 0.3])));
+            item.runtime_pipeline_key = Some("stale-key".into());
+        }
+        state.film_border_cache.insert(
+            format!("roll-a::{}", normalize_path(&old_path)),
+            crate::film_border::FilmBorderDetection::fallback(),
+        );
+        state.film_border_cache.insert(
+            format!("roll-a::{}", normalize_path(&new_path)),
+            crate::film_border::FilmBorderDetection::fallback(),
+        );
+        {
+            let mut order = write_lock(&state.proxy_loaded_order);
+            order.push_back("frame-1".to_string());
+            order.push_back("frame-2".to_string());
+        }
+
+        let result = apply_relocation_for_test(
+            &state,
+            "roll-a",
+            vec![
+                (old_path.clone(), new_path.clone()),
+                (archive_old_path, archive_new_path.clone()),
+            ],
+            &mut connection,
+        )
+        .unwrap();
+
+        assert_eq!(result.persisted_row_count, 1);
+        assert_eq!(result.state_updated_count, 1);
+        assert_eq!(result.relocated_count, 2);
+        assert!(persistence::row_exists(&connection, "roll-a", &new_path).unwrap());
+        assert!(!persistence::row_exists(&connection, "roll-a", &old_path).unwrap());
+        assert!(!persistence::row_exists(&connection, "roll-a", &archive_new_path).unwrap());
+        {
+            let item_arc = state.items.get("frame-1").unwrap().clone();
+            let item = read_lock(&item_arc);
+            assert_eq!(item.file_path, new_path);
+            assert!(item.original_proxy.is_none());
+            assert!(item.proxy_image.is_none());
+            assert!(item.prophoto_estimate_proxy.is_none());
+            assert!(item.relative_transmission_proxy.is_none());
+            assert!(item.relative_transmission_quality.is_none());
+            assert!(item.pristine_proxy.is_none());
+            assert!(item.runtime_pipeline_key.is_none());
+        }
+        assert_eq!(
+            read_lock(&state.proxy_loaded_order)
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["frame-2".to_string()]
+        );
+        assert!(state
+            .film_border_cache
+            .get(&format!("roll-a::{}", normalize_path(&old_path)))
+            .is_none());
+        assert!(state
+            .film_border_cache
+            .get(&format!("roll-a::{}", normalize_path(&new_path)))
+            .is_none());
+        let updated_roll = read_lock(&state.rolls)[0].clone();
+        assert_eq!(
+            updated_roll.image_paths,
+            vec![new_path.clone(), archive_new_path.clone()]
+        );
+        assert_eq!(
+            updated_roll.density_anchors.sampled_frame_paths,
+            vec![new_path.clone(), archive_new_path.clone()]
+        );
+        let sampled = sampled_frame_paths_from_anchors(&updated_roll.density_anchors);
+        assert!(sampled.contains(&new_path));
+        assert!(sampled.contains(&archive_new_path));
+    }
+
+    #[test]
+    fn relocation_rejects_duplicate_normalized_source_paths() {
+        let dir = RelocationTestDir::new("duplicate-old");
+        let old_path = "C:\\old\\frame.dng".to_string();
+        let first_new = dir.write("one/frame.dng");
+        let second_new = dir.write("two/frame.dng");
+        let roll = relocation_test_roll("roll-a", vec![old_path.clone()]);
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        persistence::save_rolls(&mut connection, std::slice::from_ref(&roll)).unwrap();
+        connection
+            .execute(
+                "INSERT INTO image_states (roll_id, file_path) VALUES (?1, ?2)",
+                rusqlite::params!["roll-a", old_path],
+            )
+            .unwrap();
+        let state = EngineState::new();
+        *write_lock(&state.rolls) = vec![roll];
+
+        let result = apply_relocation_for_test(
+            &state,
+            "roll-a",
+            vec![
+                (old_path.clone(), first_new),
+                ("C:\\OLD\\FRAME.DNG".to_string(), second_new),
+            ],
+            &mut connection,
+        );
+
+        assert!(result.unwrap_err().contains("Duplicate source path"));
+        assert_eq!(
+            read_lock(&state.rolls)[0].image_paths,
+            vec![old_path.clone()]
+        );
+        assert!(persistence::row_exists(&connection, "roll-a", &old_path).unwrap());
+    }
+
+    #[test]
+    fn same_path_recovery_clears_cached_pixels() {
+        let old_path = "C:\\restored\\frame.dng".to_string();
+        let state = EngineState::new();
+        insert_history_item(&state, "frame-1", "roll-a", &old_path, None);
+        {
+            let item_arc = state.items.get("frame-1").unwrap().clone();
+            let mut item = write_lock(&item_arc);
+            item.proxy_image = Some(ImageBuffer::from_pixel(1, 1, Rgb([1, 2, 3])));
+            item.runtime_pipeline_key = Some("stale-key".into());
+        }
+        state.film_border_cache.insert(
+            format!("roll-a::{}", normalize_path(&old_path)),
+            crate::film_border::FilmBorderDetection::fallback(),
+        );
+        write_lock(&state.proxy_loaded_order).push_back("frame-1".to_string());
+        let mapping = HashMap::from([(normalize_path(&old_path), old_path.clone())]);
+
+        let updated = invalidate_relocated_state_caches(&state, "roll-a", &mapping);
+
+        assert_eq!(updated, 1);
+        let item_arc = state.items.get("frame-1").unwrap().clone();
+        let item = read_lock(&item_arc);
+        assert_eq!(item.file_path, old_path);
+        assert!(item.proxy_image.is_none());
+        assert!(item.runtime_pipeline_key.is_none());
+        assert!(state
+            .film_border_cache
+            .get(&format!("roll-a::{}", normalize_path(&item.file_path)))
+            .is_none());
+        assert!(read_lock(&state.proxy_loaded_order).is_empty());
+    }
 }
 
 #[tauri::command]
@@ -10150,7 +10700,7 @@ pub async fn prepare_proxy(
     let resolved_input_domain = input_domain.clone();
     let prepared =
         tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let decode_mode = preview_proxy_decode_mode(target_long_edge);
+            let decode_mode = preview_proxy_decode_mode(&decode_path, target_long_edge);
             if contract == ProcessingContract::CaptureCorrectedV11 {
                 let capture_attempt = capture_profile
                     .as_ref()
@@ -10189,7 +10739,7 @@ pub async fn prepare_proxy(
                                 &estimate,
                                 (width as f32 * ratio).max(1.0) as u32,
                                 (height as f32 * ratio).max(1.0) as u32,
-                                FilterType::Triangle,
+                                FilterType::CatmullRom,
                             );
                         }
                         return Ok(PreparedProxy {
@@ -10276,7 +10826,7 @@ pub async fn prepare_proxy(
                         &estimate,
                         (width as f32 * ratio).max(1.0) as u32,
                         (height as f32 * ratio).max(1.0) as u32,
-                        FilterType::Triangle,
+                        FilterType::CatmullRom,
                     );
                 }
                 return Ok(PreparedProxy {
@@ -18792,6 +19342,637 @@ pub async fn append_to_roll(
     .await
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct RelocateMapping {
+    pub old_path: String,
+    pub new_path: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RelocateMatchedFrame {
+    pub old_path: String,
+    pub new_path: String,
+    pub via_subdirectory: bool,
+    pub source_was_missing: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RelocateAmbiguousFrame {
+    pub old_path: String,
+    pub candidates: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RelocatePathConflict {
+    pub old_path: String,
+    pub new_path: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RelocateRollPreview {
+    pub cancelled: bool,
+    pub folder: String,
+    pub total_frames: usize,
+    pub matched: Vec<RelocateMatchedFrame>,
+    pub unchanged_count: usize,
+    pub unmatched: Vec<String>,
+    pub ambiguous: Vec<RelocateAmbiguousFrame>,
+    pub conflicts: Vec<RelocatePathConflict>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RelocateApplyResult {
+    pub updated_roll: Roll,
+    pub relocated_count: usize,
+    pub state_updated_count: usize,
+    pub persisted_row_count: usize,
+}
+
+fn relocation_file_name(path: &str) -> Option<String> {
+    path.rsplit(|character| character == '/' || character == '\\')
+        .find(|part| !part.is_empty())
+        .map(str::to_lowercase)
+}
+
+#[cfg(windows)]
+fn relocation_is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn relocation_is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn relocation_entry_is_skipped(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    metadata.file_type().is_symlink() || relocation_is_reparse_point(&metadata)
+}
+
+fn collect_relocation_root_files(root: &Path, candidates: &mut HashMap<String, Vec<PathBuf>>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if relocation_entry_is_skipped(&path) {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        candidates.entry(name).or_default().push(path);
+    }
+}
+
+fn collect_relocation_subdirectory_files(
+    root: &Path,
+    max_depth: usize,
+    candidates: &mut HashMap<String, Vec<PathBuf>>,
+) {
+    fn visit(
+        directory: &Path,
+        depth: usize,
+        max_depth: usize,
+        candidates: &mut HashMap<String, Vec<PathBuf>>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if relocation_entry_is_skipped(&path) {
+                continue;
+            }
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_dir() {
+                if depth >= max_depth || entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                visit(&path, depth + 1, max_depth, candidates);
+            } else if metadata.is_file() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                candidates.entry(name).or_default().push(path);
+            }
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if relocation_entry_is_skipped(&path) {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        visit(&path, 1, max_depth, candidates);
+    }
+}
+
+fn record_relocation_candidates(
+    old_path: &str,
+    candidates: &[PathBuf],
+    via_subdirectory: bool,
+    matched: &mut Vec<RelocateMatchedFrame>,
+    unchanged_count: &mut usize,
+    ambiguous: &mut Vec<RelocateAmbiguousFrame>,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    if candidates.len() > 1 {
+        ambiguous.push(RelocateAmbiguousFrame {
+            old_path: old_path.to_string(),
+            candidates: candidates
+                .iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .collect(),
+        });
+        return;
+    }
+    let new_path = candidates[0].to_string_lossy().to_string();
+    if normalize_path(&new_path) == normalize_path(old_path) {
+        *unchanged_count += 1;
+        return;
+    }
+    matched.push(RelocateMatchedFrame {
+        old_path: old_path.to_string(),
+        new_path,
+        via_subdirectory,
+        source_was_missing: !Path::new(old_path).is_file(),
+    });
+}
+
+fn build_relocate_roll_preview(roll: &Roll, folder: &Path) -> RelocateRollPreview {
+    let mut direct = HashMap::new();
+    collect_relocation_root_files(folder, &mut direct);
+
+    let mut matched = Vec::new();
+    let mut unchanged_count = 0;
+    let mut unmatched = Vec::new();
+    let mut ambiguous = Vec::new();
+    let mut pending = Vec::new();
+    for old_path in &roll.image_paths {
+        let Some(file_name) = relocation_file_name(old_path) else {
+            unmatched.push(old_path.clone());
+            continue;
+        };
+        let Some(candidates) = direct.get(&file_name) else {
+            pending.push(old_path.clone());
+            continue;
+        };
+        record_relocation_candidates(
+            old_path,
+            candidates,
+            false,
+            &mut matched,
+            &mut unchanged_count,
+            &mut ambiguous,
+        );
+    }
+
+    if !pending.is_empty() {
+        let mut nested = HashMap::new();
+        collect_relocation_subdirectory_files(folder, 4, &mut nested);
+        for old_path in pending {
+            let Some(file_name) = relocation_file_name(&old_path) else {
+                unmatched.push(old_path);
+                continue;
+            };
+            let Some(candidates) = nested.get(&file_name) else {
+                unmatched.push(old_path);
+                continue;
+            };
+            record_relocation_candidates(
+                &old_path,
+                candidates,
+                true,
+                &mut matched,
+                &mut unchanged_count,
+                &mut ambiguous,
+            );
+        }
+    }
+
+    let mapping_old_paths: HashSet<String> = matched
+        .iter()
+        .map(|entry| normalize_path(&entry.old_path))
+        .collect();
+    let mut target_counts: HashMap<String, usize> = HashMap::new();
+    for entry in &matched {
+        *target_counts
+            .entry(normalize_path(&entry.new_path))
+            .or_default() += 1;
+    }
+    let occupied_paths: HashSet<String> = roll
+        .image_paths
+        .iter()
+        .map(|path| normalize_path(path))
+        .filter(|path| !mapping_old_paths.contains(path))
+        .collect();
+    let mut conflicts = Vec::new();
+    let mut accepted = Vec::with_capacity(matched.len());
+    for entry in matched {
+        let target = normalize_path(&entry.new_path);
+        if target_counts.get(&target).copied().unwrap_or_default() > 1 {
+            conflicts.push(RelocatePathConflict {
+                old_path: entry.old_path,
+                new_path: entry.new_path,
+                reason: "duplicate_target".to_string(),
+            });
+        } else if occupied_paths.contains(&target) {
+            conflicts.push(RelocatePathConflict {
+                old_path: entry.old_path,
+                new_path: entry.new_path,
+                reason: "target_in_use".to_string(),
+            });
+        } else {
+            accepted.push(entry);
+        }
+    }
+
+    RelocateRollPreview {
+        cancelled: false,
+        folder: folder.to_string_lossy().to_string(),
+        total_frames: roll.image_paths.len(),
+        matched: accepted,
+        unchanged_count,
+        unmatched,
+        ambiguous,
+        conflicts,
+    }
+}
+
+fn remap_reference_id_paths(reference_id: &str, mappings: &HashMap<String, String>) -> String {
+    if let Some(new_path) = mappings.get(&normalize_path(reference_id)) {
+        return new_path.clone();
+    }
+    if let Some((roll_id, aggregate)) = reference_id.split_once(":aggregate:") {
+        let mut fields = aggregate.splitn(3, ':');
+        let Some(kind) = fields.next() else {
+            return reference_id.to_string();
+        };
+        let Some(count) = fields.next() else {
+            return reference_id.to_string();
+        };
+        let Some(sampled_paths) = fields.next() else {
+            return reference_id.to_string();
+        };
+        let remapped = sampled_paths
+            .split(SAMPLED_FRAME_SEPARATOR)
+            .map(|path| {
+                mappings
+                    .get(&normalize_path(path))
+                    .cloned()
+                    .unwrap_or_else(|| path.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(&SAMPLED_FRAME_SEPARATOR.to_string());
+        return format!("{roll_id}:aggregate:{kind}:{count}:{remapped}");
+    }
+    let mut suffix = reference_id.rsplitn(3, ':');
+    let Some(y) = suffix.next() else {
+        return reference_id.to_string();
+    };
+    let Some(x) = suffix.next() else {
+        return reference_id.to_string();
+    };
+    let Some(roll_and_path) = suffix.next() else {
+        return reference_id.to_string();
+    };
+    let Some((roll_id, path)) = roll_and_path.split_once(':') else {
+        return reference_id.to_string();
+    };
+    match mappings.get(&normalize_path(path)) {
+        Some(new_path) => format!("{roll_id}:{new_path}:{x}:{y}"),
+        None => reference_id.to_string(),
+    }
+}
+
+fn remap_density_anchor_paths(anchors: &mut DensityAnchors, mappings: &HashMap<String, String>) {
+    if mappings.is_empty() {
+        return;
+    }
+    anchors.sampled_frame_paths = anchors
+        .sampled_frame_paths
+        .iter()
+        .map(|path| {
+            mappings
+                .get(&normalize_path(path))
+                .cloned()
+                .unwrap_or_else(|| path.clone())
+        })
+        .collect();
+    let remap_anchor = |anchor: &mut Option<DensityAnchor>| {
+        if let Some(anchor) = anchor {
+            if let Some(reference_id) = anchor.reference_id.as_deref() {
+                anchor.reference_id = Some(remap_reference_id_paths(reference_id, mappings));
+            }
+        }
+    };
+    remap_anchor(&mut anchors.d_min_base);
+    remap_anchor(&mut anchors.d_max_full_exposure);
+    for anchor in &mut anchors.retained_records {
+        if let Some(reference_id) = anchor.reference_id.as_deref() {
+            anchor.reference_id = Some(remap_reference_id_paths(reference_id, mappings));
+        }
+    }
+}
+
+fn prepare_relocation_roll(
+    rolls: &mut [Roll],
+    roll_id: &str,
+    mappings: &[(String, String)],
+) -> Result<(usize, HashMap<String, String>), String> {
+    let roll_index = rolls
+        .iter()
+        .position(|roll| roll.roll_id == roll_id)
+        .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
+    let mut mapping_by_old = HashMap::with_capacity(mappings.len());
+    for (old_path, new_path) in mappings {
+        if mapping_by_old
+            .insert(normalize_path(old_path), new_path.clone())
+            .is_some()
+        {
+            return Err(format!(
+                "Duplicate source path in relocation mapping: {old_path}"
+            ));
+        }
+    }
+
+    let roll = &mut rolls[roll_index];
+    for (old_path, new_path) in mappings {
+        if !roll
+            .image_paths
+            .iter()
+            .any(|path| normalize_path(path) == normalize_path(old_path))
+        {
+            return Err(format!(
+                "Frame is not registered in roll {roll_id}: {old_path}"
+            ));
+        }
+        if !Path::new(new_path).is_file() {
+            return Err(format!("Selected source file is unreadable: {new_path}"));
+        }
+    }
+    let mut unique_targets = HashSet::new();
+    for (_, new_path) in mappings {
+        if !unique_targets.insert(normalize_path(new_path)) {
+            return Err(format!(
+                "Multiple frames resolve to the same file: {new_path}"
+            ));
+        }
+    }
+
+    let mut next_paths = Vec::with_capacity(roll.image_paths.len());
+    for path in &roll.image_paths {
+        next_paths.push(
+            mapping_by_old
+                .get(&normalize_path(path))
+                .cloned()
+                .unwrap_or_else(|| path.clone()),
+        );
+    }
+    let mut final_paths = HashSet::new();
+    for path in &next_paths {
+        if !final_paths.insert(normalize_path(path)) {
+            return Err(format!(
+                "Relocation would duplicate a frame path in this roll: {path}"
+            ));
+        }
+    }
+    roll.image_paths = next_paths;
+    remap_density_anchor_paths(&mut roll.density_anchors, &mapping_by_old);
+    Ok((roll_index, mapping_by_old))
+}
+
+fn invalidate_relocated_state_caches(
+    state: &EngineState,
+    roll_id: &str,
+    mapping_by_old: &HashMap<String, String>,
+) -> usize {
+    let mut relocated_ids = HashSet::new();
+    let mut state_updated_count = 0;
+    for entry in state.items.iter() {
+        let mut item = write_lock(entry.value());
+        if item.roll_id != roll_id {
+            continue;
+        }
+        let Some(new_path) = mapping_by_old.get(&normalize_path(&item.file_path)) else {
+            continue;
+        };
+        item.file_path = new_path.clone();
+        item.original_proxy = None;
+        item.proxy_image = None;
+        item.prophoto_estimate_proxy = None;
+        item.relative_transmission_proxy = None;
+        item.relative_transmission_quality = None;
+        item.pristine_proxy = None;
+        item.runtime_pipeline_key = None;
+        relocated_ids.insert(item.id.clone());
+        state_updated_count += 1;
+    }
+    if !relocated_ids.is_empty() {
+        write_lock(&state.proxy_loaded_order).retain(|id| !relocated_ids.contains(id));
+    }
+    for (old_path, new_path) in mapping_by_old {
+        state
+            .film_border_cache
+            .remove(&format!("{roll_id}::{old_path}"));
+        state
+            .film_border_cache
+            .remove(&format!("{roll_id}::{}", normalize_path(new_path)));
+    }
+    state_updated_count
+}
+
+async fn apply_relocation_mappings(
+    state: &EngineState,
+    roll_id: &str,
+    mappings: Vec<(String, String)>,
+) -> Result<RelocateApplyResult, String> {
+    if IMPORT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
+        return Err("Cannot relocate source files while an import is running".to_string());
+    }
+    let mut seen_old_paths = HashSet::new();
+    for (old_path, _) in &mappings {
+        if !seen_old_paths.insert(normalize_path(old_path)) {
+            return Err(format!(
+                "Duplicate source path in relocation mapping: {old_path}"
+            ));
+        }
+    }
+    let mappings: Vec<(String, String)> = mappings
+        .into_iter()
+        .filter(|(old_path, new_path)| normalize_path(old_path) != normalize_path(new_path))
+        .collect();
+    if mappings.is_empty() {
+        let roll = read_lock(&state.rolls)
+            .iter()
+            .find(|roll| roll.roll_id == roll_id)
+            .cloned()
+            .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
+        return Ok(RelocateApplyResult {
+            updated_roll: roll,
+            relocated_count: 0,
+            state_updated_count: 0,
+            persisted_row_count: 0,
+        });
+    }
+
+    let _mutation = state.roll_mutation.lock().await;
+    let mut rolls = read_lock(&state.rolls).clone();
+    let (roll_index, mapping_by_old) = prepare_relocation_roll(&mut rolls, roll_id, &mappings)?;
+
+    let updated_roll = rolls[roll_index].clone();
+    let all_rolls = rolls.clone();
+    let db_roll_id = roll_id.to_string();
+    let db_mappings = mappings.clone();
+    let persisted_row_count = tokio::task::spawn_blocking(move || {
+        let mut connection = persistence::open_connection()
+            .map_err(|error| format!("Failed to open state database: {error}"))?;
+        let relocated = persistence::relocate_roll_paths(
+            &mut connection,
+            &db_roll_id,
+            &db_mappings,
+            &all_rolls,
+        )
+        .map_err(|error| format!("Failed to relocate persisted frames: {error}"))?;
+        update_rolls_compatibility_mirror(&all_rolls);
+        Ok::<usize, String>(relocated)
+    })
+    .await
+    .map_err(|error| format!("File relocation worker failed: {error}"))??;
+
+    *write_lock(&state.rolls) = rolls;
+    let state_updated_count = invalidate_relocated_state_caches(state, roll_id, &mapping_by_old);
+
+    Ok(RelocateApplyResult {
+        updated_roll,
+        relocated_count: mappings.len(),
+        state_updated_count,
+        persisted_row_count,
+    })
+}
+
+#[tauri::command]
+pub async fn preview_relocate_roll_folder(
+    roll_id: String,
+    state: State<'_, EngineState>,
+) -> Result<RelocateRollPreview, String> {
+    let roll = read_lock(&state.rolls)
+        .iter()
+        .find(|roll| roll.roll_id == roll_id)
+        .cloned()
+        .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
+    let folder = tokio::task::spawn_blocking(|| {
+        FileDialog::new()
+            .set_title("Relocate Roll Sources")
+            .pick_folder()
+    })
+    .await
+    .map_err(|error| format!("Dialog error: {error:?}"))?;
+    let Some(folder) = folder else {
+        return Ok(RelocateRollPreview {
+            cancelled: true,
+            folder: String::new(),
+            total_frames: roll.image_paths.len(),
+            matched: Vec::new(),
+            unchanged_count: 0,
+            unmatched: Vec::new(),
+            ambiguous: Vec::new(),
+            conflicts: Vec::new(),
+        });
+    };
+    let preview = tokio::task::spawn_blocking(move || build_relocate_roll_preview(&roll, &folder))
+        .await
+        .map_err(|error| format!("Folder scan worker failed: {error}"))?;
+    Ok(preview)
+}
+
+#[tauri::command]
+pub async fn apply_relocate_roll_folder(
+    roll_id: String,
+    mappings: Vec<RelocateMapping>,
+    state: State<'_, EngineState>,
+) -> Result<RelocateApplyResult, String> {
+    apply_relocation_mappings(
+        state.inner(),
+        &roll_id,
+        mappings
+            .into_iter()
+            .map(|mapping| (mapping.old_path, mapping.new_path))
+            .collect(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn relocate_roll_file(
+    roll_id: String,
+    old_path: String,
+    state: State<'_, EngineState>,
+) -> Result<Option<String>, String> {
+    if IMPORT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
+        return Err("Cannot relocate source files while an import is running".to_string());
+    }
+    {
+        let rolls = read_lock(&state.rolls);
+        let roll = rolls
+            .iter()
+            .find(|roll| roll.roll_id == roll_id)
+            .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
+        if !roll
+            .image_paths
+            .iter()
+            .any(|path| normalize_path(path) == normalize_path(&old_path))
+        {
+            return Err(format!(
+                "Frame is not registered in roll {roll_id}: {old_path}"
+            ));
+        }
+    }
+    let file_path = tokio::task::spawn_blocking(|| {
+        FileDialog::new()
+            .set_title("Relocate Source File")
+            .pick_file()
+    })
+    .await
+    .map_err(|error| format!("Dialog error: {error:?}"))?;
+    let Some(path) = file_path else {
+        return Ok(None);
+    };
+    let new_path = path.to_string_lossy().to_string();
+    if normalize_path(&new_path) == normalize_path(&old_path) {
+        if !Path::new(&new_path).is_file() {
+            return Err(format!("Selected source file is unreadable: {new_path}"));
+        }
+        let _mutation = state.roll_mutation.lock().await;
+        let mapping = HashMap::from([(normalize_path(&old_path), new_path.clone())]);
+        invalidate_relocated_state_caches(state.inner(), &roll_id, &mapping);
+        return Ok(Some(new_path));
+    }
+    apply_relocation_mappings(state.inner(), &roll_id, vec![(old_path, new_path.clone())]).await?;
+    Ok(Some(new_path))
+}
+
 #[tauri::command]
 pub async fn locate_missing_file(
     id: String,
@@ -18816,15 +19997,15 @@ pub async fn locate_missing_file(
             let item = item_arc.read().map_err(|error| error.to_string())?;
             (item.file_path.clone(), item.roll_id.clone(), item.is_loose)
         };
-        let _mutation = state.roll_mutation.lock().await;
-        {
-            let item = read_lock(&item_arc);
-            if item.file_path != old_path || item.roll_id != roll_id {
-                return Err("Image changed while it was being relocated".to_string());
-            }
-        }
 
         if is_loose {
+            let _mutation = state.roll_mutation.lock().await;
+            {
+                let item = read_lock(&item_arc);
+                if item.file_path != old_path || item.roll_id != roll_id {
+                    return Err("Image changed while it was being relocated".to_string());
+                }
+            }
             let db_roll_id = roll_id.clone();
             let db_old_path = old_path.clone();
             let db_new_path = new_path.clone();
@@ -18845,48 +20026,13 @@ pub async fn locate_missing_file(
             })
             .await
             .map_err(|error| format!("File relocation worker failed: {error}"))??;
-            write_lock(&item_arc).file_path = new_path.clone();
+            let mapping = HashMap::from([(normalize_path(&old_path), new_path.clone())]);
+            invalidate_relocated_state_caches(state.inner(), &roll_id, &mapping);
             return Ok(new_path);
         }
 
-        let updated_rolls = {
-            let mut updated = read_lock(&state.rolls).clone();
-            let roll = updated
-                .iter_mut()
-                .find(|roll| roll.roll_id == roll_id)
-                .ok_or_else(|| format!("Owning roll not found: {roll_id}"))?;
-            let position = roll
-                .image_paths
-                .iter()
-                .position(|path| normalize_path(path) == normalize_path(&old_path))
-                .ok_or_else(|| format!("Image is not registered in roll {roll_id}"))?;
-            roll.image_paths[position] = new_path.clone();
-
-            let db_roll_id = roll_id.clone();
-            let db_old_path = old_path.clone();
-            let db_new_path = new_path.clone();
-            let db_rolls = updated.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut connection = persistence::open_connection()
-                    .map_err(|error| format!("Failed to open state database: {error}"))?;
-                persistence::relocate_roll_image(
-                    &mut connection,
-                    &db_roll_id,
-                    &db_old_path,
-                    &db_new_path,
-                    &db_rolls,
-                )
-                .map_err(|error| format!("Failed to relocate image state: {error}"))?;
-                update_rolls_compatibility_mirror(&db_rolls);
-                Ok::<_, String>(())
-            })
-            .await
-            .map_err(|error| format!("File relocation worker failed: {error}"))??;
-            write_lock(&item_arc).file_path = new_path.clone();
-            *write_lock(&state.rolls) = updated.clone();
-            updated
-        };
-        let _ = updated_rolls;
+        apply_relocation_mappings(state.inner(), &roll_id, vec![(old_path, new_path.clone())])
+            .await?;
         Ok(new_path)
     } else {
         Err("Cancelled".into())

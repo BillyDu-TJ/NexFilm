@@ -89,10 +89,28 @@
         const baseLongEdge = Math.max(1, finite(options?.baseLongEdge) || currentLongEdge);
         const maxLongEdge = Math.max(baseLongEdge, finite(options?.maxLongEdge) || baseLongEdge);
         const step = Math.max(1, finite(options?.step) || 1024);
+        const requestedTiers = Array.isArray(options?.tiers)
+            ? Array.from(new Set(
+                options.tiers
+                    .map(value => Math.round(finite(value)))
+                    .filter(value => value > 0)
+                    .map(value => Math.min(maxLongEdge, value))
+            )).sort((left, right) => left - right)
+            : [];
         const requiredLongEdge = sourceLongEdge * displayLongEdge * pixelRatio / renderedLongEdge;
 
         if (requiredLongEdge <= currentLongEdge * 1.1 || requiredLongEdge <= attemptedLongEdge) {
             return null;
+        }
+
+        if (requestedTiers.length > 0) {
+            const eligible = requestedTiers.filter(value =>
+                value > currentLongEdge && value > attemptedLongEdge
+            );
+            if (eligible.length === 0) return null;
+            const tier = eligible.find(value => value >= requiredLongEdge)
+                ?? eligible[eligible.length - 1];
+            return tier > currentLongEdge ? tier : null;
         }
 
         const bucketed = Math.ceil(requiredLongEdge / step) * step;
@@ -103,6 +121,29 @@
         const minimumUpgrade = Math.min(maxLongEdge, baseLongEdge + step);
         const target = Math.min(maxLongEdge, Math.max(minimumUpgrade, bucketed));
         return target > currentLongEdge ? target : null;
+    }
+
+    function getPreviewRenderTargetSize(options) {
+        const sourceWidth = Math.max(1, finite(options?.sourceWidth) || 1);
+        const sourceHeight = Math.max(1, finite(options?.sourceHeight) || 1);
+        const sourceLongEdge = Math.max(sourceWidth, sourceHeight);
+        const pixelRatio = Math.min(2, Math.max(1, finite(options?.pixelRatio) || 1));
+        const cssWidth = Math.max(1, finite(options?.cssWidth) || sourceWidth);
+        const cssHeight = Math.max(1, finite(options?.cssHeight) || sourceHeight);
+        const maxLongEdge = Math.max(
+            1,
+            finite(options?.maxLongEdge) || sourceLongEdge
+        );
+        const scale = Math.min(
+            1,
+            maxLongEdge / sourceLongEdge,
+            (cssWidth * pixelRatio) / sourceWidth,
+            (cssHeight * pixelRatio) / sourceHeight
+        );
+        return {
+            width: Math.max(1, Math.round(sourceWidth * scale)),
+            height: Math.max(1, Math.round(sourceHeight * scale)),
+        };
     }
 
     function selectFilmAreaBatchTargets(options) {
@@ -355,6 +396,7 @@
         getCanvasCompositeTransform,
         formatZoomPercent,
         getPreviewProxyTarget,
+        getPreviewRenderTargetSize,
         selectFilmAreaBatchTargets,
         getNormalizedCropAspect,
         fitCropRectToAspect,

@@ -393,4 +393,109 @@ assert.match(
     'The crosshair must be limited to active sampling inside the calibration modal',
 );
 
+// Phase 4: source relocation must refresh from the backend, clear a restored
+// missing frame, and keep the history controls on compiled/themeable classes.
+const confirmRelocateSource = main.slice(
+    main.indexOf('async function confirmRelocateRoll()'),
+    main.indexOf('async function relocateHistoryFrame('),
+);
+const historyRelocateSource = main.slice(
+    main.indexOf('async function relocateHistoryFrame('),
+    main.indexOf("btnRelocateRollFolder?.addEventListener"),
+);
+assert.ok(
+    confirmRelocateSource.includes('await renderLibraryAndFilmstrip(false);'),
+    'Roll relocation must force a backend refresh after applying the move',
+);
+assert.ok(
+    historyRelocateSource.includes('await renderLibraryAndFilmstrip(false);'),
+    'Single-frame relocation must force a backend refresh after applying the move',
+);
+assert.match(
+    main,
+    /if \(missingFileId === id\) missingFileId = null;/,
+    'A successful state switch must clear the missing-file sentinel',
+);
+assert.match(
+    main,
+    /const activeFrameMissing = skipSave\s*\|\|\s*\(Boolean\(activeId\) && missingFileId === activeId\);/,
+    'Selecting a missing frame must be recognized before saving old state',
+);
+assert.match(
+    main,
+    /if \(!activeFrameMissing\) saveCurrentState\(\);/,
+    'A missing frame must not overwrite its saved parameters with disabled controls',
+);
+assert.match(
+    main,
+    /async function selectImage\(id, \{ force = false, skipSave = false \} = \{\}\)/,
+    'Missing-frame recovery must be able to skip saving the outgoing state',
+);
+assert.match(
+    main,
+    /skipSave: activeWasMissing/,
+    'Relocation recovery must skip saving a missing frame after clearing its sentinel',
+);
+assert.match(
+    historyRelocateSource,
+    /activeId === item\.id && missingFileId === activeId/,
+    'Single-frame relocation must only recover the active missing frame it moved',
+);
+const relocateButtonSource = main.match(/relocateButton\.className\s*=\s*([^;]+);/)?.[1] || '';
+for (const forbidden of [
+    'group-hover:',
+    'focus:opacity-100',
+    'bottom-6',
+    'right-1',
+    'px-1.5',
+    'py-0.5',
+    'text-[8px]',
+    'text-[9px]',
+    'text-[11px]',
+    'text-[16px]',
+    'bg-black/80',
+    'hover:bg-black',
+    'border-white/20',
+    'border-[#28282c]',
+    'bg-[#121214]',
+    'break-all',
+    'mt-2',
+    'border-amber-800/60',
+    'bg-amber-950/30',
+    'text-amber-200',
+    'text-amber-300',
+]) {
+    assert.ok(
+        !relocateButtonSource.includes(forbidden),
+        `History frame relocation button uses uncompiled class: ${forbidden}`,
+    );
+}
+assert.match(
+    css,
+    /\.library-item:hover \.history-frame-relocate-btn,\s*\.library-item:focus-within \.history-frame-relocate-btn/,
+    'History frame relocation must use a semantic hover/focus style',
+);
+assert.match(css, /\.relocate-roll-stats\s*\{/, 'Relocation modal stats need semantic CSS');
+assert.match(css, /\.relocate-roll-detail-row\s*\{/, 'Relocation detail rows need semantic CSS');
+assert.match(
+    css,
+    /\.relocate-roll-stat\s*\{[\s\S]*?var\(--panel-raised\)/,
+    'Relocation modal stats must use theme variables',
+);
+assert.match(
+    css,
+    /\.relocate-roll-detail-row\s*\{[\s\S]*?overflow-wrap:\s*anywhere/,
+    'Relocation detail rows must wrap long paths',
+);
+assert.match(
+    css,
+    /\.roll-card-secondary-actions\s*\{/,
+    'Roll card relocation and edit actions must share a secondary action container',
+);
+assert.match(
+    css,
+    /\.roll-relocate-action:hover\s*\{/,
+    'Roll card relocation needs a hover state',
+);
+
 console.log('Library and roll management contract verified.');

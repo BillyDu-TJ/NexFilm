@@ -3085,6 +3085,7 @@ dependencies = [
  "tiff",
  "tokio",
  "trash",
+ "uuid",
 ]
 
 [[package]]

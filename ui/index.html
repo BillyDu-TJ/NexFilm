@@ -162,6 +162,7 @@
                     <div class="flex items-center gap-4">
                         <button id="btn-delete-rolls" class="px-4 py-1.5 text-[10px] font-bold uppercase tracking-wider bg-red-900/80 hover:bg-red-800 text-white rounded transition-colors shadow-sm border border-red-700/50">Delete Rolls</button>
                         <button id="btn-edit-roll" class="hidden px-4 py-1.5 text-[10px] font-bold uppercase tracking-wider bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded transition-colors border border-zinc-700/50">Edit Info</button>
+                        <button id="btn-relocate-roll-folder" data-i18n="history.relocateFolder" class="hidden px-4 py-1.5 text-[10px] font-bold uppercase tracking-wider bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded transition-colors border border-zinc-700/50">Relocate Folder</button>
                         <button id="btn-delete-roll-images" class="hidden px-4 py-1.5 text-[10px] font-bold uppercase tracking-wider bg-transparent hover:bg-red-950/40 text-red-300 rounded transition-colors border border-red-800/60 disabled:opacity-40 disabled:cursor-not-allowed" disabled>Delete Selected</button>
                         <button id="btn-promote-roll" class="hidden px-4 py-1.5 text-[10px] font-bold uppercase tracking-wider bg-orange-600 hover:bg-orange-500 text-white rounded transition-colors shadow-sm">Promote to Library</button>
                         <button id="btn-export-contact-sheet" class="hidden px-4 py-1.5 text-[10px] font-bold uppercase tracking-wider bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded transition-colors shadow-sm border border-zinc-700/50">Export Contact Sheet</button>
@@ -1450,6 +1451,29 @@
             <footer class="calibration-profile-dialog-footer">
                 <button id="btn-cancel-calibration-delete" type="button" class="calibration-secondary-button" data-i18n="actions.cancel">Cancel</button>
                 <button id="btn-confirm-calibration-delete" type="button" class="calibration-primary-button calibration-delete-confirm" data-i18n="actions.delete">Delete</button>
+            </footer>
+        </section>
+    </div>
+
+    <!-- Relocate Roll Sources -->
+    <div id="relocate-roll-modal" class="calibration-profile-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="relocate-roll-title">
+        <section class="calibration-profile-dialog">
+            <header class="calibration-profile-dialog-header">
+                <div>
+                    <h2 id="relocate-roll-title" data-i18n="history.relocateTitle">Relocate Source Files</h2>
+                    <p data-i18n="history.relocateSubtitle">Match this roll's frames by filename. Frame order, edits, and calibration stay unchanged.</p>
+                </div>
+                <button id="btn-close-relocate-roll" type="button" class="calibration-dialog-close" data-i18n-title="actions.close" aria-label="Close" data-i18n-aria-label="actions.close">&times;</button>
+            </header>
+            <div class="calibration-profile-dialog-body custom-scrollbar">
+                <p id="relocate-roll-folder" class="relocate-roll-folder"></p>
+                <div id="relocate-roll-stats" class="relocate-roll-stats"></div>
+                <p id="relocate-roll-empty" class="relocate-roll-empty hidden"></p>
+                <div id="relocate-roll-details" class="relocate-roll-details"></div>
+            </div>
+            <footer class="calibration-profile-dialog-footer">
+                <button id="btn-cancel-relocate-roll" type="button" class="calibration-secondary-button" data-i18n="actions.cancel">Cancel</button>
+                <button id="btn-confirm-relocate-roll" type="button" class="calibration-primary-button" data-i18n="history.relocateConfirm">Relocate Files</button>
             </footer>
         </section>
     </div>

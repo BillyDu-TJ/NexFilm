@@ -26,6 +26,7 @@ dashmap = "6.2.1"
 tauri-plugin-dialog = "2.7.1"
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 trash = "5.2.6"
+uuid = { version = "1", features = ["v4"] }
 
 rawler = { version = "=0.8.0", default-features = false }
 

@@ -7,7 +7,6 @@
 // CPU export renderer and the canvas renderer can be compared stage by stage.
 const childProcess = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -54,7 +53,8 @@ const payload = JSON.stringify({
 });
 if (payload.includes('</script')) throw new Error('fixture contains a script terminator');
 
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexfilm-parity-'));
+fs.mkdirSync(path.join(root, 'target'), { recursive: true });
+const tempDir = fs.mkdtempSync(path.join(root, 'target', 'diagnose-cpu-webgl-parity-'));
 const htmlPath = path.join(tempDir, 'parity.html');
 const html = `<!doctype html><meta charset="utf-8"><canvas id="c" width="${width}" height="${height}"></canvas>
 <script type="application/json" id="fixture">${payload}</script>
@@ -104,22 +104,22 @@ if (!gl) {
         gl.enableVertexAttribArray(texcoordLoc);
         gl.vertexAttribPointer(texcoordLoc, 2, gl.FLOAT, false, 0, 0);
 
-        // Transport texture: RGBA16UI, NEAREST, exactly like loadProxyImage.
-        const rgba = new Uint16Array(spec.width * spec.height * 4);
+        // Transport texture: normalized RGBA16F, exactly like loadProxyImage.
+        const rgba = new Float32Array(spec.width * spec.height * 4);
         for (let i = 0; i < spec.width * spec.height; i += 1) {
-            rgba[i * 4] = transport[i * 3];
-            rgba[i * 4 + 1] = transport[i * 3 + 1];
-            rgba[i * 4 + 2] = transport[i * 3 + 2];
-            rgba[i * 4 + 3] = 65535;
+            rgba[i * 4] = transport[i * 3] / 65535;
+            rgba[i * 4 + 1] = transport[i * 3 + 1] / 65535;
+            rgba[i * 4 + 2] = transport[i * 3 + 2] / 65535;
+            rgba[i * 4 + 3] = 1;
         }
         const imageTexture = gl.createTexture();
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, imageTexture);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16UI, spec.width, spec.height, 0, gl.RGBA_INTEGER, gl.UNSIGNED_SHORT, rgba);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, spec.width, spec.height, 0, gl.RGBA, gl.FLOAT, rgba);
         const imageError = gl.getError();
         if (imageError !== gl.NO_ERROR) throw new Error('image texture upload failed: ' + imageError);
         gl.uniform1i(gl.getUniformLocation(program, 'u_image'), 0);
@@ -158,6 +158,9 @@ if (!gl) {
         gl.uniform1i(loc('u_invert_enabled'), 1);
         gl.uniform1i(loc('u_legacy_pipeline'), 0);
         gl.uniform1i(loc('u_capture_corrected_pipeline'), 0);
+        gl.uniform1i(loc('u_high_quality_sampling'), 0);
+        gl.uniform1f(loc('u_preview_texture_scale'), 1);
+        gl.uniform1i(loc('u_preview_texture_linear'), 1);
         gl.uniform1i(loc('u_camera_native_display'), 1);
         gl.uniform3fv(loc('u_base_density'), u.base_density);
         gl.uniform3fv(loc('u_dmin'), u.dmin);
@@ -176,9 +179,8 @@ if (!gl) {
         gl.uniform1i(loc('u_has_lut'), 0);
         gl.uniform1i(loc('u_lut_is_1d'), 0);
         gl.uniform1f(loc('u_lut_opacity'), 0.0);
-        // Unbound float samplers default to unit 0 where the integer transport
-        // texture lives, which is a draw-time type conflict. The app binds
-        // placeholder textures for exactly this reason; mirror it.
+        // Every sampler needs a complete texture even when its branch is off.
+        // The app binds placeholders for exactly this reason; mirror it.
         const placeholder = new Uint8Array([0, 0, 0, 255]);
         const lut1dPlaceholder = gl.createTexture();
         gl.activeTexture(gl.TEXTURE1);
@@ -216,75 +218,83 @@ if (!gl) {
             positive[2], positive[5], positive[8],
         ]));
 
-        gl.viewport(0, 0, spec.width, spec.height);
-        while (gl.getError() !== gl.NO_ERROR) { /* drain pending errors before the draw */ }
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
-        const drawError = gl.getError();
-        if (drawError !== gl.NO_ERROR) throw new Error('draw failed: ' + drawError);
-
-        const pixels = new Uint8Array(spec.width * spec.height * 4);
-        gl.readPixels(0, 0, spec.width, spec.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-
-        // The Film Area selection changes analysis only: re-render with a
-        // small quad and require the same picture. This is the WebGL side of
-        // the "a selection must not whiten anything" regression pin.
-        const cornerPts = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
-        gl.uniform2fv(loc('u_calib_pts[0]'), new Float32Array([
-            0.18, 0.12, 0.86, 0.08, 0.88, 0.92, 0.22, 0.88,
-        ]));
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
-        const quadPixels = new Uint8Array(spec.width * spec.height * 4);
-        gl.readPixels(0, 0, spec.width, spec.height, gl.RGBA, gl.UNSIGNED_BYTE, quadPixels);
-        let quadDelta = 0;
-        for (let i = 0; i < quadPixels.length; i += 4) {
-            for (let channel = 0; channel < 3; channel += 1) {
-                quadDelta = Math.max(quadDelta, Math.abs(quadPixels[i + channel] - pixels[i + channel]));
+        function renderFrame(highQuality) {
+            gl.uniform1i(loc('u_high_quality_sampling'), highQuality);
+            gl.viewport(0, 0, spec.width, spec.height);
+            while (gl.getError() !== gl.NO_ERROR) {
+                /* drain pending errors before the draw */
             }
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+            const drawError = gl.getError();
+            if (drawError !== gl.NO_ERROR) throw new Error('draw failed: ' + drawError);
+            const pixels = new Uint8Array(spec.width * spec.height * 4);
+            gl.readPixels(0, 0, spec.width, spec.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+            return pixels;
         }
-        if (quadDelta !== 0) throw new Error('film area selection changed the WebGL render by ' + quadDelta + '/255');
-        gl.uniform2fv(loc('u_calib_pts[0]'), cornerPts);
 
-        // Compare against the CPU render: readPixels is bottom-up.
-        const totals = [0, 0, 0];
-        const maxima = [0, 0, 0];
-        let worstIndex = 0;
-        let worstChannel = 0;
-        for (let y = 0; y < spec.height; y += 1) {
-            const flippedY = spec.height - 1 - y;
-            for (let x = 0; x < spec.width; x += 1) {
-                const glIndex = (flippedY * spec.width + x) * 4;
-                const cpuIndex = (y * spec.width + x) * 3;
-                for (let channel = 0; channel < 3; channel += 1) {
-                    const glValue = pixels[glIndex + channel] / 255.0;
-                    const cpuValue = renderedCpu[cpuIndex + channel] / 65535.0;
-                    const delta = Math.abs(glValue - cpuValue);
-                    totals[channel] += delta;
-                    if (delta > maxima[channel]) maxima[channel] = delta;
-                    if (delta > maxima[worstChannel]) {
-                        maxima[worstChannel] = delta;
-                    }
-                    if (delta >= maxima[worstChannel]) {
-                        worstChannel = channel;
-                        worstIndex = cpuIndex / 3;
+        function compareWithCpu(pixels) {
+            const totals = [0, 0, 0];
+            const maxima = [0, 0, 0];
+            let worst = { pixel: 0, channel: 0, delta: 0 };
+            for (let y = 0; y < spec.height; y += 1) {
+                const flippedY = spec.height - 1 - y;
+                for (let x = 0; x < spec.width; x += 1) {
+                    const glIndex = (flippedY * spec.width + x) * 4;
+                    const cpuIndex = (y * spec.width + x) * 3;
+                    for (let channel = 0; channel < 3; channel += 1) {
+                        const glValue = pixels[glIndex + channel] / 255.0;
+                        const cpuValue = renderedCpu[cpuIndex + channel] / 65535.0;
+                        const delta = Math.abs(glValue - cpuValue);
+                        totals[channel] += delta;
+                        maxima[channel] = Math.max(maxima[channel], delta);
+                        if (delta > worst.delta) {
+                            worst = { pixel: cpuIndex / 3, channel, delta };
+                        }
                     }
                 }
             }
+            const count = spec.width * spec.height;
+            return {
+                means: totals.map((value) => value / count),
+                maxima,
+                worst,
+                sample: {
+                    gl: [pixels[0], pixels[1], pixels[2]],
+                    cpu: [
+                        Math.round(renderedCpu[(count - spec.width) * 3] / 257),
+                        Math.round(renderedCpu[(count - spec.width) * 3 + 1] / 257),
+                        Math.round(renderedCpu[(count - spec.width) * 3 + 2] / 257),
+                    ],
+                },
+            };
         }
-        const count = spec.width * spec.height;
-        const means = totals.map((value) => value / count);
+
+        const cornerPts = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+        const linearPixels = renderFrame(0);
+        gl.uniform2fv(loc('u_calib_pts[0]'), new Float32Array([
+            0.18, 0.12, 0.86, 0.08, 0.88, 0.92, 0.22, 0.88,
+        ]));
+        const quadPixels = renderFrame(0);
+        let quadDelta = 0;
+        for (let i = 0; i < quadPixels.length; i += 4) {
+            for (let channel = 0; channel < 3; channel += 1) {
+                quadDelta = Math.max(
+                    quadDelta,
+                    Math.abs(quadPixels[i + channel] - linearPixels[i + channel])
+                );
+            }
+        }
+        if (quadDelta !== 0) {
+            throw new Error('film area selection changed the WebGL render by ' + quadDelta + '/255');
+        }
+        gl.uniform2fv(loc('u_calib_pts[0]'), cornerPts);
+
+        const bicubicPixels = renderFrame(1);
         finish({
             ok: true,
-            means,
-            maxima,
-            worst: { pixel: worstIndex, channel: worstChannel, delta: maxima[worstChannel] },
-            sample: {
-                gl: [pixels[0], pixels[1], pixels[2]],
-                cpu: [
-                    Math.round(renderedCpu[(count - spec.width) * 3] / 257),
-                    Math.round(renderedCpu[(count - spec.width) * 3 + 1] / 257),
-                    Math.round(renderedCpu[(count - spec.width) * 3 + 2] / 257),
-                ],
-            },
+            quadDelta,
+            linear: compareWithCpu(linearPixels),
+            bicubic: compareWithCpu(bicubicPixels),
         });
     } catch (error) {
         finish({ ok: false, stage: 'render', log: String(error && error.message || error) });
@@ -313,17 +323,42 @@ try {
     if (!result.ok) {
         throw new Error(`${result.stage} failed: ${result.log}`);
     }
-    const [mr, mg, mb] = result.means;
-    const [xr, xg, xb] = result.maxima;
     console.log(`[PARITY] WebGL vs CPU render (${width}x${height}, 8-bit canvas readback):`);
-    console.log(`[PARITY]   mean |delta| R=${mr.toFixed(5)} G=${mg.toFixed(5)} B=${mb.toFixed(5)} (of 1.0)`);
-    console.log(`[PARITY]   max  |delta| R=${xr.toFixed(4)} G=${xg.toFixed(4)} B=${xb.toFixed(4)}`);
-    console.log(`[PARITY]   worst pixel #${result.worst.pixel} channel ${result.worst.channel}`);
     const tolerance = 0.02;
-    if (Math.max(...result.maxima) > tolerance) {
-        console.log(`[PARITY]   OVER tolerance ${tolerance}: renderers disagree beyond 8-bit quantisation.`);
-    } else {
-        console.log(`[PARITY]   within ${tolerance} tolerance: canvas and CPU renderers agree.`);
+    let failed = false;
+    for (const [label, measurement] of [
+        ['linear', result.linear],
+        ['catmull', result.bicubic],
+    ]) {
+        const [mr, mg, mb] = measurement.means;
+        const [xr, xg, xb] = measurement.maxima;
+        console.log(
+            `[PARITY] ${label.padEnd(8)} mean |delta| `
+            + `R=${mr.toFixed(5)} G=${mg.toFixed(5)} B=${mb.toFixed(5)} (of 1.0)`
+        );
+        console.log(
+            `[PARITY] ${label.padEnd(8)} max  |delta| `
+            + `R=${xr.toFixed(4)} G=${xg.toFixed(4)} B=${xb.toFixed(4)}`
+        );
+        console.log(
+            `[PARITY] ${label.padEnd(8)} worst pixel #${measurement.worst.pixel} `
+            + `channel ${measurement.worst.channel}`
+        );
+        if (Math.max(...measurement.maxima) > tolerance) {
+            failed = true;
+            console.log(
+                `[PARITY] ${label.padEnd(8)} OVER tolerance ${tolerance}: `
+                + 'renderers disagree beyond 8-bit quantisation.'
+            );
+        } else {
+            console.log(
+                `[PARITY] ${label.padEnd(8)} within ${tolerance} tolerance: `
+                + 'canvas and CPU renderers agree.'
+            );
+        }
+    }
+    if (failed) {
+        process.exitCode = 1;
     }
 } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });

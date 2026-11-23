@@ -77,6 +77,50 @@ assert.equal(interactions.getPreviewProxyTarget({
     baseLongEdge: 2560, maxLongEdge: 4096, step: 1024,
 }), 3584, 'an adaptive request must be distinguishable from base proxy prewarming');
 
+const tierOptions = {
+    sourceLongEdge: 8192, currentLongEdge: 8192,
+    renderedWidth: 6144, renderedHeight: 4096,
+    baseLongEdge: 2560, maxLongEdge: 8192,
+    pixelRatio: 2, tiers: [4096, 6144, 8192],
+};
+assert.equal(interactions.getPreviewProxyTarget({
+    ...tierOptions, displayWidth: 1600, displayHeight: 1067,
+}), null, '1x source-pass pixels must not trigger an upgrade');
+assert.equal(interactions.getPreviewProxyTarget({
+    ...tierOptions, displayWidth: 1840, displayHeight: 1227,
+}), null, 'a 1.15x source-pass span must remain below the upgrade threshold');
+assert.equal(interactions.getPreviewProxyTarget({
+    sourceLongEdge: 4096, currentLongEdge: 4096,
+    renderedWidth: 4096, renderedHeight: 2731,
+    displayWidth: 1600, displayHeight: 1067,
+    baseLongEdge: 2560, maxLongEdge: 8192,
+    pixelRatio: Math.min(2, 3), tiers: [4096, 6144, 8192],
+}), null, 'a DPR=3 display capped to two must not inflate the proxy request');
+
+const tierUpgrade = (currentLongEdge, displayWidth) => interactions.getPreviewProxyTarget({
+    displayWidth, displayHeight: Math.round(displayWidth * 2 / 3),
+    renderedWidth: currentLongEdge, renderedHeight: Math.round(currentLongEdge * 2 / 3),
+    sourceLongEdge: currentLongEdge, currentLongEdge,
+    baseLongEdge: 2560, maxLongEdge: 8192,
+    pixelRatio: 2, tiers: [4096, 6144, 8192],
+});
+assert.equal(tierUpgrade(2560, 1600), 4096, 'the first adaptive tier is 4096');
+assert.equal(tierUpgrade(4096, 2400), 6144, 'the second adaptive tier is 6144');
+assert.equal(tierUpgrade(6144, 3500), 8192, 'the final adaptive tier is 8192');
+
+assert.deepEqual(interactions.getPreviewRenderTargetSize({
+    sourceWidth: 2560, sourceHeight: 1700, cssWidth: 1200, cssHeight: 800,
+    pixelRatio: 2, maxLongEdge: 8192,
+}), { width: 2400, height: 1594 }, 'the render target follows the DPR-scaled display and stays inside the source');
+assert.deepEqual(interactions.getPreviewRenderTargetSize({
+    sourceWidth: 8192, sourceHeight: 5461, cssWidth: 800, cssHeight: 600,
+    pixelRatio: 3, maxLongEdge: 8192,
+}), { width: 1600, height: 1067 }, 'device pixel ratios above two are capped');
+assert.deepEqual(interactions.getPreviewRenderTargetSize({
+    sourceWidth: 8192, sourceHeight: 5461, cssWidth: 8000, cssHeight: 6000,
+    pixelRatio: 2, maxLongEdge: 4096,
+}), { width: 4096, height: 2731 }, 'the Detail FBO ceiling also caps the preview render target');
+
 const batchItems = [
     { id: 'source', roll_id: 'roll-a', file_path: 'A/source.nef', base_analyzed: true },
     { id: 'fresh', roll_id: 'roll-a', file_path: 'A/fresh.nef', base_analyzed: false },

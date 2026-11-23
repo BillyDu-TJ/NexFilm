@@ -208,9 +208,9 @@ const frontend = fs
     .replace(/\r\n/g, '\n');
 for (const [pattern, message] of [
     [/function fullFrameEditView\(\)/, 'the canvas view needs one shared edit-frame decision'],
-    [/if \(!fullFrameEditView\(\)\) \{\n\s+passCrop = cropRect;/, 'the finished view must pass the crop to the render'],
-    [/else if \(isCropMode\) \{\n[\s\S]*?passCrop = stage\.frame;/, 'crop mode must render through the fixed crop stage frame'],
-    [/\} else \{\n\s+passCrop = \{ x: 0, y: 0, width: 1, height: 1 \};/, 'film-area calibration must draw the full oriented frame while editing'],
+    [/function currentPreviewSourcePass\(\) \{[\s\S]*?if \(!fullFrameEditView\(\)\) \{\n\s+return \{\n\s+passCrop: cropRect,/, 'the finished view must pass the crop to the render'],
+    [/function currentPreviewSourcePass\(\) \{[\s\S]*?if \(isCropMode\) \{[\s\S]*?passCrop: stage\.frame,/, 'crop mode must render through the fixed crop stage frame'],
+    [/function currentPreviewSourcePass\(\) \{[\s\S]*?passCrop: \{ x: 0, y: 0, width: 1, height: 1 \},/, 'film-area calibration must draw the full oriented frame while editing'],
     [/const displayFrame = currentDisplayFrame\(\);\n\s+const dx = \(\(e\.clientX - dragStartPos\.x\) \/ Math\.max\(1, renderRect\.width\)\) \* displayFrame\.width;/, 'crop handle drag must scale cursor delta by the active display frame'],
     [/current_geom\.crop_rect = clampCropRect\(\s*\n?\s*NexFilmGeometry\.anchorRectForAngleChange/, 'a rotated crop has to be re-anchored to the picture'],
     [/anchorQuadForAngleChange/, 'a rotated film area has to be re-anchored to the picture'],
@@ -222,7 +222,7 @@ for (const [pattern, message] of [
     [/orientedPointToDisplay\(p, displayFrame\)/, 'the film-area overlay must convert out of the oriented frame'],
     [/if \(isCalibrationMode\) updateCalibrationPolygon\(\);/, 'the canvas layout must refresh the film-area overlay'],
     [/imageSizeIsProvisional/, 'a cached thumbnail must not resize a canvas the proxy already measured'],
-    [/renderDevelopFrame\('thumbnail', thumbnailFbo, width, height, crop, 0\);/, 'captured thumbnails must carry the finished framing'],
+    [/renderDevelopFrame\(\s*'thumbnail',\s*thumbnailFbo,\s*width,\s*height,\s*crop,\s*0,\s*0,/, 'captured thumbnails must carry the finished framing'],
 ]) {
     assert.match(frontend, pattern, message);
 }

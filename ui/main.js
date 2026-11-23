@@ -126,6 +126,14 @@ const calibrationDeleteMessage = document.getElementById('calibration-delete-mes
 const btnCloseCalibrationDelete = document.getElementById('btn-close-calibration-delete');
 const btnCancelCalibrationDelete = document.getElementById('btn-cancel-calibration-delete');
 const btnConfirmCalibrationDelete = document.getElementById('btn-confirm-calibration-delete');
+const relocateRollModal = document.getElementById('relocate-roll-modal');
+const relocateRollFolder = document.getElementById('relocate-roll-folder');
+const relocateRollStats = document.getElementById('relocate-roll-stats');
+const relocateRollEmpty = document.getElementById('relocate-roll-empty');
+const relocateRollDetails = document.getElementById('relocate-roll-details');
+const btnCloseRelocateRoll = document.getElementById('btn-close-relocate-roll');
+const btnCancelRelocateRoll = document.getElementById('btn-cancel-relocate-roll');
+const btnConfirmRelocateRoll = document.getElementById('btn-confirm-relocate-roll');
 const developCalibrationProfileSelect = document.getElementById('develop-calibration-profile-select');
 const developScannerProfileSelect = document.getElementById('develop-scanner-profile-select');
 
@@ -144,6 +152,7 @@ const btnCalibrateDensity = document.getElementById('btn-calibrate-density');
 const btnDeleteDevelopImage = document.getElementById('btn-delete-develop-image');
 const btnDeleteRollImages = document.getElementById('btn-delete-roll-images');
 const btnEditRoll = document.getElementById('btn-edit-roll');
+const btnRelocateRollFolder = document.getElementById('btn-relocate-roll-folder');
 const densityCalibrationModal = document.getElementById('density-calibration-modal');
 const densityCalibrationContent = document.getElementById('density-calibration-content');
 const densityCalibrationPreview = document.getElementById('density-calibration-preview');
@@ -445,6 +454,8 @@ let activeImportSessionId = null;
 const completedImportSessionIds = new Set();
 let lastCompletedImportSessionId = null;
 let importDialogOpen = false;
+let relocateDialogOpen = false;
+let relocateInProgress = false;
 let importToastHideTimer = null;
 let precacheToast = null;
 let libraryViewNeedsRefresh = false;
@@ -733,11 +744,26 @@ function uniqueItemsByPath(items) {
     return [...byPath.values(), ...noPath];
 }
 
-function appendMissingSourceBadge(container, item) {
+function appendMissingSourceBadge(container, item, onActivate = null) {
     if (!item?.file_missing) return;
     const badge = document.createElement('div');
     badge.className = 'absolute right-1 top-1 bg-red-950/90 border border-red-700/70 px-1.5 py-0.5 text-[8px] font-bold tracking-wider text-red-200';
     badge.textContent = i18nText('status.sourceMissing');
+    if (onActivate) {
+        badge.classList.add('cursor-pointer');
+        badge.setAttribute('role', 'button');
+        badge.tabIndex = 0;
+        badge.addEventListener('click', event => {
+            event.stopPropagation();
+            onActivate(event);
+        });
+        badge.addEventListener('keydown', event => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            event.stopPropagation();
+            onActivate(event);
+        });
+    }
     container.appendChild(badge);
 }
 
@@ -1279,12 +1305,14 @@ function setImportManagementBusy(busy) {
     document.getElementById('btn-delete-rolls').disabled = busy;
     document.getElementById('btn-promote-roll').disabled = busy;
     btnEditRoll.disabled = busy;
+    btnRelocateRollFolder.disabled = busy;
     btnDeleteRollImages.disabled = busy || getImageDeletionTargets(selectedLibraryIds).length === 0;
     btnDeleteDevelopImage.disabled = busy || getImageDeletionTargets([activeId]).length === 0;
     btnDeleteLibraryImages.disabled = busy || getImageDeletionTargets(selectedLibraryIds).length === 0;
 }
 
 function resetWorkingLibrary() {
+    clearPreviewSamplingRefreshTimer();
     currentImageRequestToken++;
     developOperationRevision++;
     calibrationRevision++;
@@ -2076,7 +2104,17 @@ function captureActiveCanvasThumbnail() {
             gl.getError();
             // The stored thumbnail is the finished frame, so it runs the same
             // pass chain as the canvas minus the clipping preview.
-            renderDevelopFrame('thumbnail', thumbnailFbo, width, height, crop, 0);
+            renderDevelopFrame(
+                'thumbnail',
+                thumbnailFbo,
+                width,
+                height,
+                crop,
+                0,
+                0,
+                framedWidth,
+                framedHeight
+            );
             gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, thumbnailReadback);
             captureError = gl.getError();
         } finally {
@@ -2308,6 +2346,16 @@ async function updateBackendParams(
 let gl;
 let shaderProgram;
 let tex;
+let previewTextureHalfFloat = true;
+let previewTextureLinear = true;
+let previewTextureMipmap = true;
+let previewSamplingQuietAt = 0;
+let previewSamplingRefreshTimer = null;
+const PREVIEW_TEXTURE_CHUNK_BYTES = 4 * 1024 * 1024;
+const HALF_FLOAT_ONE = 0x3c00;
+const floatToHalfInput = new Float32Array(1);
+const floatToHalfBitsView = new Uint32Array(floatToHalfInput.buffer);
+let uint16TransportToHalfTable = null;
 // Counts every proxy texture swap: the Detail chain caches its pixels behind a
 // key that cannot see the texture's contents.
 let proxyTextureRevision = 0;
@@ -2339,6 +2387,9 @@ let u_mode_loc;
 let u_invert_enabled_loc;
 let u_legacy_pipeline_loc;
 let u_capture_corrected_pipeline_loc;
+let u_high_quality_sampling_loc;
+let u_preview_texture_scale_loc;
+let u_preview_texture_linear_loc;
 let u_geometry_uv_loc;
 let u_highlights_loc;
 let u_shadows_loc;
@@ -2576,7 +2627,7 @@ function initWebGL({ quiet = false } = {}) {
     in vec2 v_texcoord;
     out vec4 outColor;
 
-    uniform mediump usampler2D u_image;
+    uniform mediump sampler2D u_image;
     uniform vec3 u_base_density;
     uniform vec3 u_dmin;
     uniform vec3 u_dmax;
@@ -2597,6 +2648,9 @@ function initWebGL({ quiet = false } = {}) {
     uniform int u_invert_enabled;
     uniform int u_legacy_pipeline;
     uniform int u_capture_corrected_pipeline;
+    uniform int u_high_quality_sampling;
+    uniform float u_preview_texture_scale;
+    uniform int u_preview_texture_linear;
     
     uniform float u_highlights;
     uniform float u_shadows;
@@ -2660,6 +2714,82 @@ function initWebGL({ quiet = false } = {}) {
             decodeProPhotoTransportSample(encoded.g),
             decodeProPhotoTransportSample(encoded.b)
         );
+    }
+
+    vec4 catmullRomWeights(float t) {
+        float t2 = t * t;
+        float t3 = t2 * t;
+        return 0.5 * vec4(
+            -t + 2.0 * t2 - t3,
+            2.0 - 5.0 * t2 + 3.0 * t3,
+            t + 4.0 * t2 - 3.0 * t3,
+            -t2 + t3
+        );
+    }
+
+    vec4 samplePreviewCatmullRom(vec2 uv, out float minAlpha) {
+        ivec2 size = textureSize(u_image, 0);
+        vec2 pixel = uv * vec2(size) - 0.5;
+        vec4 wx = catmullRomWeights(fract(pixel.x));
+        vec4 wy = catmullRomWeights(fract(pixel.y));
+        ivec2 origin = ivec2(floor(pixel));
+        ivec2 last = size - ivec2(1);
+        ivec2 x0 = ivec2(clamp(origin.x - 1, 0, last.x), 0);
+        ivec2 x1 = ivec2(clamp(origin.x, 0, last.x), 0);
+        ivec2 x2 = ivec2(clamp(origin.x + 1, 0, last.x), 0);
+        ivec2 x3 = ivec2(clamp(origin.x + 2, 0, last.x), 0);
+        ivec2 y0 = ivec2(0, clamp(origin.y - 1, 0, last.y));
+        ivec2 y1 = ivec2(0, clamp(origin.y, 0, last.y));
+        ivec2 y2 = ivec2(0, clamp(origin.y + 1, 0, last.y));
+        ivec2 y3 = ivec2(0, clamp(origin.y + 2, 0, last.y));
+
+        vec4 t0 = texelFetch(u_image, x0 + y0, 0);
+        vec4 t1 = texelFetch(u_image, x1 + y0, 0);
+        vec4 t2 = texelFetch(u_image, x2 + y0, 0);
+        vec4 t3 = texelFetch(u_image, x3 + y0, 0);
+        vec4 t4 = texelFetch(u_image, x0 + y1, 0);
+        vec4 t5 = texelFetch(u_image, x1 + y1, 0);
+        vec4 t6 = texelFetch(u_image, x2 + y1, 0);
+        vec4 t7 = texelFetch(u_image, x3 + y1, 0);
+        vec4 t8 = texelFetch(u_image, x0 + y2, 0);
+        vec4 t9 = texelFetch(u_image, x1 + y2, 0);
+        vec4 t10 = texelFetch(u_image, x2 + y2, 0);
+        vec4 t11 = texelFetch(u_image, x3 + y2, 0);
+        vec4 t12 = texelFetch(u_image, x0 + y3, 0);
+        vec4 t13 = texelFetch(u_image, x1 + y3, 0);
+        vec4 t14 = texelFetch(u_image, x2 + y3, 0);
+        vec4 t15 = texelFetch(u_image, x3 + y3, 0);
+        minAlpha = min(
+            min(min(t0.a, t1.a), min(t2.a, t3.a)),
+            min(
+                min(min(t4.a, t5.a), min(t6.a, t7.a)),
+                min(
+                    min(min(t8.a, t9.a), min(t10.a, t11.a)),
+                    min(min(t12.a, t13.a), min(t14.a, t15.a))
+                )
+            )
+        );
+
+        vec4 row0 = wx.x * t0 + wx.y * t1 + wx.z * t2 + wx.w * t3;
+        vec4 row1 = wx.x * t4 + wx.y * t5 + wx.z * t6 + wx.w * t7;
+        vec4 row2 = wx.x * t8 + wx.y * t9 + wx.z * t10 + wx.w * t11;
+        vec4 row3 = wx.x * t12 + wx.y * t13 + wx.z * t14 + wx.w * t15;
+        vec4 filtered = wy.x * row0 + wy.y * row1 + wy.z * row2 + wy.w * row3;
+        return vec4(clamp(filtered.rgb, vec3(0.0), vec3(1.0)), minAlpha);
+    }
+
+    vec4 samplePreviewTexel(vec2 uv) {
+        bool useStaticBicubic = u_high_quality_sampling != 0
+            && (u_preview_texture_scale <= 1.5 || u_preview_texture_linear == 0);
+        if (useStaticBicubic) {
+            float minAlpha;
+            vec4 filtered = samplePreviewCatmullRom(uv, minAlpha);
+            if (u_capture_corrected_pipeline != 0 && minAlpha < 0.5) {
+                return texture(u_image, uv);
+            }
+            return filtered;
+        }
+        return texture(u_image, uv);
     }
 
     float getLuma(vec3 c) {
@@ -2889,15 +3019,16 @@ function initWebGL({ quiet = false } = {}) {
             return;
         }
 
+        vec4 warped_texel = samplePreviewTexel(warped_uv);
         float mask = 0.0;
         if (u_sprocket_uv.x >= 0.0 || u_has_sprocket_target_color != 0) {
             vec2 sprocket_source_uv = u_sprocket_uv.x >= 0.0 ? mapOrientedToSource(u_sprocket_uv) : vec2(0.5, 0.05);
-            vec3 raw_color = vec3(texture(u_image, warped_uv).rgb) / 65535.0;
+            vec3 raw_color = warped_texel.rgb;
             vec3 raw_target;
             if (u_has_sprocket_target_color != 0) {
                 raw_target = u_sprocket_target_color;
             } else {
-                raw_target = vec3(texture(u_image, sprocket_source_uv).rgb) / 65535.0;
+                raw_target = samplePreviewTexel(sprocket_source_uv).rgb;
                 if (u_legacy_pipeline == 0 && u_capture_corrected_pipeline == 0) {
                     raw_target = decodeProPhotoTransport(raw_target);
                 }
@@ -2909,12 +3040,17 @@ function initWebGL({ quiet = false } = {}) {
             mask = pow(1.0 - smoothstep(u_sprocket_tolerance, u_sprocket_tolerance + u_sprocket_feather + 0.0001, luma_diff), 3.0);
         }
 
-        uvec4 texel = texture(u_image, warped_uv);
-        if (u_capture_corrected_pipeline != 0 && texel.a == 0u) {
+        vec4 texel = warped_texel;
+        if (u_capture_corrected_pipeline != 0 && texel.a < 0.5) {
             outColor = vec4(0.0, 0.0, 0.0, 1.0);
             return;
         }
-        vec3 raw_rgb = vec3(texel.rgb) / 65535.0;
+        vec3 raw_rgb = texel.rgb;
+        if (u_capture_corrected_pipeline != 0) {
+            // Invalid quality samples are zeroed in transport. Un-premultiply
+            // after filtering so a valid edge does not darken against them.
+            raw_rgb /= max(texel.a, 1e-5);
+        }
         if (u_legacy_pipeline == 0 && u_capture_corrected_pipeline == 0) {
             raw_rgb = decodeProPhotoTransport(raw_rgb);
         }
@@ -3144,6 +3280,9 @@ function initWebGL({ quiet = false } = {}) {
     u_invert_enabled_loc = gl.getUniformLocation(shaderProgram, "u_invert_enabled");
     u_legacy_pipeline_loc = gl.getUniformLocation(shaderProgram, "u_legacy_pipeline");
     u_capture_corrected_pipeline_loc = gl.getUniformLocation(shaderProgram, "u_capture_corrected_pipeline");
+    u_high_quality_sampling_loc = gl.getUniformLocation(shaderProgram, "u_high_quality_sampling");
+    u_preview_texture_scale_loc = gl.getUniformLocation(shaderProgram, "u_preview_texture_scale");
+    u_preview_texture_linear_loc = gl.getUniformLocation(shaderProgram, "u_preview_texture_linear");
     u_geometry_uv_loc = gl.getUniformLocation(shaderProgram, "u_geometry_uv");
     u_highlights_loc = gl.getUniformLocation(shaderProgram, "u_highlights");
     u_shadows_loc = gl.getUniformLocation(shaderProgram, "u_shadows");
@@ -3172,6 +3311,7 @@ function initWebGL({ quiet = false } = {}) {
     u_camera_native_display_loc = gl.getUniformLocation(shaderProgram, "u_camera_native_display");
     
     gl.getExtension("OES_texture_float_linear");
+    probePreviewTextureSupport();
 
     vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
@@ -3577,6 +3717,7 @@ async function restorePreviewAfterWebGLRestore() {
 // showing the same amount of detail work.
 
 const DETAIL_REFERENCE_LONG_EDGE = 2560;
+const DETAIL_MAX_TARGET_LONG_EDGE = 4096;
 const DETAIL_MIN_SIGMA = 0.4;
 const DETAIL_FINE_SIGMA = 0.6;
 const DETAIL_TEXTURE_SIGMA = 1.6;
@@ -3864,6 +4005,16 @@ function detailTargetSet(scope, width, height) {
 
 function ensureDetailTarget(scope, name, width, height) {
     if (!webGLContextAvailable()) return null;
+    if (Math.max(width, height) > DETAIL_MAX_TARGET_LONG_EDGE) {
+        console.warn('Detail target exceeds the preview memory ceiling', {
+            scope,
+            name,
+            width,
+            height,
+            maxLongEdge: DETAIL_MAX_TARGET_LONG_EDGE,
+        });
+        return null;
+    }
     const set = detailTargetSet(scope, width, height);
     let target = set.get(name);
     if (!target) {
@@ -3896,6 +4047,13 @@ function detailSliderValue(key) {
     const slider = sliders[key];
     if (!slider) return 0;
     return Number.parseFloat(slider.el.value) || 0;
+}
+
+function detailControlsAreActive() {
+    return detailSliderValue('sharpeningAmount') > 0
+        || detailSliderValue('texture') !== 0
+        || detailSliderValue('clarity') !== 0
+        || detailSliderValue('dehaze') !== 0;
 }
 
 function currentDetailSettings(renderedWidth, renderedHeight) {
@@ -4799,7 +4957,15 @@ function baseUniformMatrix3fv(location, transpose, values) {
 // Every Develop pass shares this uniform block: the base pass, the histogram
 // readback and the thumbnail capture all render the same frame at a different
 // size, and the Detail chain re-runs the base pass into its own target.
-function applyDevelopUniforms({ cropRect, scopeWarning, alphaGuard }) {
+function applyDevelopUniforms({
+    cropRect,
+    scopeWarning,
+    alphaGuard,
+    renderWidth = gl.canvas.width,
+    renderHeight = gl.canvas.height,
+    sourceWidth = renderWidth,
+    sourceHeight = renderHeight,
+}) {
     basePassKey = 0;
     gl.useProgram(shaderProgram);
     gl.bindVertexArray(vao);
@@ -4841,6 +5007,12 @@ function applyDevelopUniforms({ cropRect, scopeWarning, alphaGuard }) {
     baseUniform1f(u_tint_loc, parseFloat(sliders.tint.el.value));
     baseUniform1i(u_mode_loc, mode);
     baseUniform1i(u_invert_enabled_loc, proxyHasAnalyzedBase ? 1 : 0);
+    baseUniform1i(u_high_quality_sampling_loc, previewStaticSamplingActive() ? 1 : 0);
+    baseUniform1f(
+        u_preview_texture_scale_loc,
+        Math.max(sourceWidth, sourceHeight, 1) / Math.max(renderWidth, renderHeight, 1)
+    );
+    baseUniform1i(u_preview_texture_linear_loc, previewTextureLinear ? 1 : 0);
     // Loose Smart Auto intentionally uses the v1.0.2 linear-sRGB transport
     // and Status-M compatibility math. The contract remains Smart Auto for
     // reporting, but the shader must not decode this texture as ProPhoto.
@@ -4968,7 +5140,8 @@ function detailStageSignature(width, height, settings, previewMode) {
 // `previewMode` is passed on to the combine pass and is used by the Sharpening
 // Alt views; the stored thumbnail always renders the finished frame.
 function renderDevelopFrame(
-    scope, framebuffer, width, height, cropRect, scopeWarning, previewMode = 0
+    scope, framebuffer, width, height, cropRect, scopeWarning, previewMode = 0,
+    sourceWidth = width, sourceHeight = height
 ) {
     if (!webGLContextAvailable()) return;
     const settings = currentDetailSettings(width, height);
@@ -4978,14 +5151,42 @@ function renderDevelopFrame(
         if (scope === 'preview' && detailIdleFrameCounts[scope] >= 8) {
             releasePreviewDetailTargets();
         }
-        applyDevelopUniforms({ cropRect, scopeWarning, alphaGuard: false });
+        applyDevelopUniforms({
+            cropRect,
+            scopeWarning,
+            alphaGuard: false,
+            renderWidth: width,
+            renderHeight: height,
+            sourceWidth,
+            sourceHeight,
+        });
         drawDevelopBase(framebuffer, width, height);
         return;
     }
     detailIdleFrameCounts[scope] = 0;
     const baseTarget = ensureDetailTarget(scope, 'base', width, height);
-    if (!baseTarget) return;
-    applyDevelopUniforms({ cropRect, scopeWarning, alphaGuard: true });
+    if (!baseTarget) {
+        applyDevelopUniforms({
+            cropRect,
+            scopeWarning,
+            alphaGuard: false,
+            renderWidth: width,
+            renderHeight: height,
+            sourceWidth,
+            sourceHeight,
+        });
+        drawDevelopBase(framebuffer, width, height);
+        return;
+    }
+    applyDevelopUniforms({
+        cropRect,
+        scopeWarning,
+        alphaGuard: true,
+        renderWidth: width,
+        renderHeight: height,
+        sourceWidth,
+        sourceHeight,
+    });
     const signature = detailStageSignature(width, height, settings, previewMode);
     const cached = detailStageCache.get(scope);
     if (cached && cached.signature === signature) {
@@ -5011,6 +5212,65 @@ function renderDevelopFrame(
     detailStageCache.set(scope, { signature, blurs });
 }
 
+function currentPreviewSourcePass() {
+    const orientedSize = NexFilmGeometry.getOrientedDimensions(
+        proxyWidth,
+        proxyHeight,
+        current_geom
+    );
+    const cropRect = current_geom.crop_rect;
+    if (!fullFrameEditView()) {
+        return {
+            passCrop: cropRect,
+            sourcePassWidth: Math.max(1, orientedSize.width * cropRect.width),
+            sourcePassHeight: Math.max(1, orientedSize.height * cropRect.height),
+        };
+    }
+    if (isCropMode) {
+        const viewport = getPreviewViewportSize();
+        const stage = NexFilmGeometry.getCropStageFrame(
+            proxyWidth,
+            proxyHeight,
+            viewport.width,
+            viewport.height,
+            current_geom,
+            CROP_STAGE_FIT_SCALE
+        );
+        return {
+            passCrop: stage.frame,
+            sourcePassWidth: Math.max(1, orientedSize.width * stage.frame.width),
+            sourcePassHeight: Math.max(1, orientedSize.height * stage.frame.height),
+        };
+    }
+    return {
+        passCrop: { x: 0, y: 0, width: 1, height: 1 },
+        sourcePassWidth: Math.max(1, orientedSize.width),
+        sourcePassHeight: Math.max(1, orientedSize.height),
+    };
+}
+
+function previewRenderTarget(sourceWidth, sourceHeight) {
+    const canvasRect = previewCanvas.getBoundingClientRect();
+    const wrapperRect = canvasWrapper.getBoundingClientRect();
+    const useCanvasRect = canvasRect.width > 0 && canvasRect.height > 0;
+    let maxLongEdge = maximumPreviewProxyLongEdge();
+    if (detailControlsAreActive()) {
+        maxLongEdge = Math.min(maxLongEdge, DETAIL_MAX_TARGET_LONG_EDGE);
+    }
+    return NexFilmInteractions.getPreviewRenderTargetSize({
+        sourceWidth,
+        sourceHeight,
+        cssWidth: useCanvasRect
+            ? canvasRect.width
+            : wrapperRect.width || previewCanvas.clientWidth || sourceWidth,
+        cssHeight: useCanvasRect
+            ? canvasRect.height
+            : wrapperRect.height || previewCanvas.clientHeight || sourceHeight,
+        pixelRatio: window.devicePixelRatio || 1,
+        maxLongEdge,
+    });
+}
+
 function renderWebGL() {
     renderRequested = false;
     if (!webGLContextAvailable() || !activeId) return;
@@ -5021,6 +5281,13 @@ function renderWebGL() {
     if (!currentProxyDomain) return;
 
     const cropRect = current_geom.crop_rect;
+    const orientedSize = NexFilmGeometry.getOrientedDimensions(
+        proxyWidth,
+        proxyHeight,
+        current_geom
+    );
+    const histogramSourceWidth = Math.max(1, orientedSize.width * cropRect.width);
+    const histogramSourceHeight = Math.max(1, orientedSize.height * cropRect.height);
 
     // Histogram readback stalls the GPU. During slider drags keep the main
     // canvas fully GPU-driven and only sample the small scope buffer at a
@@ -5036,7 +5303,15 @@ function renderWebGL() {
         // Scope readback always measures the clean image without the clipping
         // preview, and it stays on the base pass: the Detail stage is a spatial
         // effect and the distribution is what the scopes are for.
-        applyDevelopUniforms({ cropRect, scopeWarning: 0, alphaGuard: false });
+        applyDevelopUniforms({
+            cropRect,
+            scopeWarning: 0,
+            alphaGuard: false,
+            renderWidth: HIST_W,
+            renderHeight: HIST_H,
+            sourceWidth: histogramSourceWidth,
+            sourceHeight: histogramSourceHeight,
+        });
         drawDevelopBase(fbo, HIST_W, HIST_H);
         gl.readPixels(0, 0, HIST_W, HIST_H, gl.RGBA, gl.UNSIGNED_BYTE, histogramPixels);
         histogramReadbackReady = true;
@@ -5045,55 +5320,23 @@ function renderWebGL() {
     }
 
     // Render to Main Canvas
-    const orientedSize = NexFilmGeometry.getOrientedDimensions(
-        proxyWidth,
-        proxyHeight,
-        current_geom
+    const sourcePass = currentPreviewSourcePass();
+    const renderTarget = previewRenderTarget(
+        sourcePass.sourcePassWidth,
+        sourcePass.sourcePassHeight
     );
-    let passCrop;
-    if (!fullFrameEditView()) {
-        passCrop = cropRect;
-        const nextWidth = Math.max(1, Math.round(orientedSize.width * cropRect.width));
-        const nextHeight = Math.max(1, Math.round(orientedSize.height * cropRect.height));
-        if (gl.canvas.width !== nextWidth) gl.canvas.width = nextWidth;
-        if (gl.canvas.height !== nextHeight) gl.canvas.height = nextHeight;
-    } else if (isCropMode) {
-        const viewport = getPreviewViewportSize();
-        const stage = NexFilmGeometry.getCropStageFrame(
-            proxyWidth,
-            proxyHeight,
-            viewport.width,
-            viewport.height,
-            current_geom,
-            CROP_STAGE_FIT_SCALE
-        );
-        passCrop = stage.frame;
-        const maxStageEdge = Math.max(
-            1,
-            Math.min(maximumPreviewProxyLongEdge(), Math.max(proxyWidth, proxyHeight) * 1.5)
-        );
-        const scale = Math.max(stage.pixelWidth, stage.pixelHeight) > maxStageEdge
-            ? maxStageEdge / Math.max(stage.pixelWidth, stage.pixelHeight)
-            : 1;
-        const nextWidth = Math.max(1, Math.round(stage.pixelWidth * scale));
-        const nextHeight = Math.max(1, Math.round(stage.pixelHeight * scale));
-        if (gl.canvas.width !== nextWidth) gl.canvas.width = nextWidth;
-        if (gl.canvas.height !== nextHeight) gl.canvas.height = nextHeight;
-    } else {
-        passCrop = { x: 0, y: 0, width: 1, height: 1 };
-        const nextWidth = Math.max(1, Math.round(orientedSize.width));
-        const nextHeight = Math.max(1, Math.round(orientedSize.height));
-        if (gl.canvas.width !== nextWidth) gl.canvas.width = nextWidth;
-        if (gl.canvas.height !== nextHeight) gl.canvas.height = nextHeight;
-    }
+    if (gl.canvas.width !== renderTarget.width) gl.canvas.width = renderTarget.width;
+    if (gl.canvas.height !== renderTarget.height) gl.canvas.height = renderTarget.height;
     renderDevelopFrame(
         'preview',
         null,
         gl.canvas.width,
         gl.canvas.height,
-        passCrop,
+        sourcePass.passCrop,
         getScopeWarningMask(),
-        sharpeningPreviewMode()
+        sharpeningPreviewMode(),
+        sourcePass.sourcePassWidth,
+        sourcePass.sourcePassHeight
     );
 
     // With preserveDrawingBuffer disabled, capture in the same task as the
@@ -5154,37 +5397,261 @@ function addToCache(id, arrayBuffer, geom = current_geom) {
     proxyCache.set(id, { arrayBuffer, geomKey: getProxyGeomKey(geom), lastUsed: Date.now() });
 }
 
-function createPreviewTextureFromPixels(pixels, width, height) {
+function floatToHalfBits(value) {
+    floatToHalfInput[0] = value;
+    const bits = floatToHalfBitsView[0];
+    const sign = (bits >>> 16) & 0x8000;
+    const exponent = (bits >>> 23) & 0xff;
+    const mantissa = bits & 0x007fffff;
+    if (exponent === 0xff) return sign | (mantissa ? 0x7e00 : 0x7c00);
+
+    let halfExponent = exponent - 127 + 15;
+    if (halfExponent <= 0) {
+        if (halfExponent < -10) return sign;
+        const shifted = mantissa | 0x00800000;
+        const shift = 14 - halfExponent;
+        let result = shifted >>> shift;
+        const remainder = shifted & ((1 << shift) - 1);
+        const halfway = 1 << (shift - 1);
+        if (remainder > halfway || (remainder === halfway && (result & 1))) result += 1;
+        return sign | result;
+    }
+    if (halfExponent >= 31) return sign | 0x7c00;
+
+    let rounded = mantissa + 0x0fff + ((mantissa >>> 13) & 1);
+    if (rounded & 0x00800000) {
+        rounded = 0;
+        halfExponent += 1;
+        if (halfExponent >= 31) return sign | 0x7c00;
+    }
+    return sign | (halfExponent << 10) | (rounded >>> 13);
+}
+
+function ensurePreviewHalfTable() {
+    if (!uint16TransportToHalfTable) {
+        uint16TransportToHalfTable = new Uint16Array(65536);
+        for (let index = 0; index < uint16TransportToHalfTable.length; index++) {
+            uint16TransportToHalfTable[index] = floatToHalfBits(index / 65535);
+        }
+    }
+    return uint16TransportToHalfTable;
+}
+
+function clearPreviewGlErrors() {
+    for (let index = 0; index < 16 && gl && gl.getError() !== gl.NO_ERROR; index++) {
+        // Clear stale driver errors before probing or replacing the proxy.
+    }
+}
+
+function probePreviewTextureSupport() {
+    previewTextureHalfFloat = true;
+    previewTextureLinear = true;
+    previewTextureMipmap = true;
+    if (!gl || gl.isContextLost()) return;
+    gl.getExtension('EXT_color_buffer_float');
+    gl.getExtension('EXT_color_buffer_half_float');
+    gl.getExtension('OES_texture_float_linear');
+    clearPreviewGlErrors();
+
+    const probe = gl.createTexture();
+    try {
+        gl.activeTexture(gl.TEXTURE7);
+        gl.bindTexture(gl.TEXTURE_2D, probe);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        gl.texImage2D(
+            gl.TEXTURE_2D,
+            0,
+            gl.RGBA16F,
+            4,
+            4,
+            0,
+            gl.RGBA,
+            gl.HALF_FLOAT,
+            new Uint16Array(64).fill(HALF_FLOAT_ONE)
+        );
+        previewTextureHalfFloat = gl.getError() === gl.NO_ERROR;
+        if (previewTextureHalfFloat) {
+            gl.generateMipmap(gl.TEXTURE_2D);
+            previewTextureMipmap = gl.getError() === gl.NO_ERROR;
+        } else {
+            previewTextureMipmap = false;
+        }
+    } finally {
+        if (probe) gl.deleteTexture(probe);
+        gl.activeTexture(gl.TEXTURE0);
+        clearPreviewGlErrors();
+    }
+}
+
+function previewTextureError(message, glError = 0) {
+    const error = new Error(message);
+    error.previewGlError = glError;
+    return error;
+}
+
+function uploadPreviewTextureRows(texture, pixels, width, height, useHalfFloat) {
+    const halfTable = useHalfFloat ? ensurePreviewHalfTable() : null;
+    const bytesPerRow = width * 4 * (useHalfFloat ? 2 : 1);
+    const rowsPerChunk = Math.max(
+        1,
+        Math.min(height, Math.floor(PREVIEW_TEXTURE_CHUNK_BYTES / Math.max(1, bytesPerRow)))
+    );
+    const upload = useHalfFloat
+        ? new Uint16Array(width * rowsPerChunk * 4)
+        : new Uint8Array(width * rowsPerChunk * 4);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    for (let firstRow = 0; firstRow < height; firstRow += rowsPerChunk) {
+        const rows = Math.min(rowsPerChunk, height - firstRow);
+        const sourceStart = firstRow * width * 4;
+        const sourceEnd = sourceStart + rows * width * 4;
+        if (useHalfFloat) {
+            for (let source = sourceStart, target = 0; source < sourceEnd; source += 4, target += 4) {
+                upload[target] = halfTable[pixels[source]];
+                upload[target + 1] = halfTable[pixels[source + 1]];
+                upload[target + 2] = halfTable[pixels[source + 2]];
+                upload[target + 3] = pixels[source + 3] === 0 ? 0 : HALF_FLOAT_ONE;
+            }
+        } else {
+            for (let source = sourceStart, target = 0; source < sourceEnd; source += 4, target += 4) {
+                upload[target] = pixels[source] >>> 8;
+                upload[target + 1] = pixels[source + 1] >>> 8;
+                upload[target + 2] = pixels[source + 2] >>> 8;
+                upload[target + 3] = pixels[source + 3] === 0 ? 0 : 255;
+            }
+        }
+        gl.texSubImage2D(
+            gl.TEXTURE_2D,
+            0,
+            0,
+            firstRow,
+            width,
+            rows,
+            gl.RGBA,
+            useHalfFloat ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE,
+            upload.subarray(0, rows * width * 4)
+        );
+        const uploadError = gl.getError();
+        if (uploadError !== gl.NO_ERROR) {
+            throw previewTextureError(
+                `Preview texture upload failed (WebGL ${uploadError}).`,
+                uploadError
+            );
+        }
+    }
+}
+
+function createPreviewTextureFromPixels(pixels, width, height, useHalfFloat = previewTextureHalfFloat) {
     if (!webGLContextAvailable()) throw new Error('WEBGL_CONTEXT_LOST');
     const texture = gl.createTexture();
-    if (!texture) throw new Error('Could not allocate the preview texture.');
+    if (!texture) {
+        throw previewTextureError('Could not allocate the preview texture.', 0x0505);
+    }
     try {
+        clearPreviewGlErrors();
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, texture);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        const useLinear = useHalfFloat ? previewTextureLinear : true;
+        gl.texParameteri(
+            gl.TEXTURE_2D,
+            gl.TEXTURE_MIN_FILTER,
+            useLinear ? gl.LINEAR : gl.NEAREST
+        );
+        gl.texParameteri(
+            gl.TEXTURE_2D,
+            gl.TEXTURE_MAG_FILTER,
+            useLinear ? gl.LINEAR : gl.NEAREST
+        );
         gl.texImage2D(
             gl.TEXTURE_2D,
             0,
-            gl.RGBA16UI,
+            useHalfFloat ? gl.RGBA16F : gl.RGBA8,
             width,
             height,
             0,
-            gl.RGBA_INTEGER,
-            gl.UNSIGNED_SHORT,
-            pixels
+            gl.RGBA,
+            useHalfFloat ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE,
+            null
         );
-        const textureError = gl.getError();
-        if (textureError !== gl.NO_ERROR) {
-            throw new Error(`Preview texture upload failed (WebGL ${textureError}).`);
+        const allocationError = gl.getError();
+        if (allocationError !== gl.NO_ERROR) {
+            throw previewTextureError(
+                `Preview texture allocation failed (WebGL ${allocationError}).`,
+                allocationError
+            );
+        }
+        uploadPreviewTextureRows(texture, pixels, width, height, useHalfFloat);
+
+        if (useLinear && previewTextureMipmap) {
+            gl.generateMipmap(gl.TEXTURE_2D);
+            const mipmapError = gl.getError();
+            if (mipmapError === gl.NO_ERROR) {
+                gl.texParameteri(
+                    gl.TEXTURE_2D,
+                    gl.TEXTURE_MIN_FILTER,
+                    gl.LINEAR_MIPMAP_LINEAR
+                );
+            } else {
+                if (mipmapError === 0x0505
+                    && Math.max(width, height) > PREVIEW_PROXY_BASE_LONG_EDGE) {
+                    throw previewTextureError(
+                        `Preview mipmap allocation failed (WebGL ${mipmapError}).`,
+                        mipmapError
+                    );
+                }
+                previewTextureMipmap = false;
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            }
         }
         return texture;
     } catch (error) {
         if (gl) gl.deleteTexture(texture);
+        const glError = Number(error?.previewGlError) || 0;
+        const contextLost = !webGLContextAvailable();
+        const outOfMemory = glError === 0x0505;
+        if (contextLost
+            || (outOfMemory && Math.max(width, height) > PREVIEW_PROXY_BASE_LONG_EDGE)) {
+            throw error;
+        }
+        if (useHalfFloat) {
+            previewTextureHalfFloat = false;
+            previewTextureMipmap = true;
+            return createPreviewTextureFromPixels(pixels, width, height, false);
+        }
         throw error;
     }
+}
+
+function notePreviewSamplingInteraction(delayMs = 120) {
+    previewSamplingQuietAt = performance.now() + delayMs;
+    if (previewSamplingRefreshTimer !== null) {
+        window.clearTimeout(previewSamplingRefreshTimer);
+    }
+    previewSamplingRefreshTimer = window.setTimeout(() => {
+        previewSamplingRefreshTimer = null;
+        previewSamplingQuietAt = 0;
+        if (activeId) requestRender();
+    }, delayMs);
+}
+
+function clearPreviewSamplingRefreshTimer() {
+    if (previewSamplingRefreshTimer !== null) {
+        window.clearTimeout(previewSamplingRefreshTimer);
+        previewSamplingRefreshTimer = null;
+    }
+    previewSamplingQuietAt = 0;
+}
+
+function previewStaticSamplingActive() {
+    return !previewTextureLinear
+        || (performance.now() >= previewSamplingQuietAt
+            && !sliderDragActive
+            && !scopeThresholdDrag);
 }
 
 async function loadProxyImage(token = null, loadedGeom = current_geom, options = {}) {
@@ -6430,6 +6897,7 @@ let currentImportSessionPaths = null;
 let activeImportViewPaths = null;
 const rollPreviewCache = new Map();
 const ROLL_PREVIEW_CACHE_MS = 15_000;
+let relocateRollPreview = null;
 
 function isLooseImportRoll(roll) {
     if (!roll) return false;
@@ -6987,6 +7455,304 @@ function getRollPreviewCacheKey(roll) {
     return `${roll.roll_id}:${paths.length}:${paths[0] || ''}`;
 }
 
+function closeRelocateRollModal(force = false) {
+    if (relocateInProgress && !force) return;
+    relocateRollPreview = null;
+    relocateRollModal?.classList.remove('is-open');
+    relocateRollModal?.setAttribute('aria-hidden', 'true');
+}
+
+function appendRelocateStat(labelKey, value) {
+    const cell = document.createElement('div');
+    cell.className = 'relocate-roll-stat';
+    const label = document.createElement('div');
+    label.className = 'relocate-roll-stat-label';
+    label.textContent = i18nText(labelKey);
+    const count = document.createElement('div');
+    count.className = 'relocate-roll-stat-value';
+    count.textContent = String(value);
+    cell.append(label, count);
+    relocateRollStats.appendChild(cell);
+}
+
+function renderRelocateRollPreview(preview) {
+    relocateRollFolder.textContent = i18nText('history.relocateFolderPath', {
+        path: preview.folder || '',
+    });
+    relocateRollStats.replaceChildren();
+    const matched = Array.isArray(preview.matched) ? preview.matched : [];
+    const unmatched = Array.isArray(preview.unmatched) ? preview.unmatched : [];
+    const ambiguous = Array.isArray(preview.ambiguous) ? preview.ambiguous : [];
+    const conflicts = Array.isArray(preview.conflicts) ? preview.conflicts : [];
+    appendRelocateStat('history.relocateTotal', preview.total_frames || 0);
+    appendRelocateStat('history.relocateMatched', matched.length);
+    appendRelocateStat(
+        'history.relocateViaSubdir',
+        matched.filter(entry => entry.via_subdirectory).length
+    );
+    appendRelocateStat('history.relocateUnchanged', preview.unchanged_count || 0);
+
+    relocateRollDetails.replaceChildren();
+    if (unmatched.length > 0) {
+        const section = document.createElement('div');
+        section.className = 'relocate-roll-detail-section';
+        const heading = document.createElement('div');
+        heading.className = 'relocate-roll-detail-heading';
+        heading.textContent = i18nText('history.relocateUnmatched', { count: unmatched.length });
+        const names = document.createElement('div');
+        names.className = 'relocate-roll-detail-row';
+        names.textContent = unmatched.join(', ');
+        section.append(heading, names);
+        relocateRollDetails.appendChild(section);
+    }
+    if (ambiguous.length > 0) {
+        const section = document.createElement('div');
+        section.className = 'relocate-roll-detail-section';
+        const heading = document.createElement('div');
+        heading.className = 'relocate-roll-detail-heading is-warning';
+        heading.textContent = i18nText('history.relocateAmbiguous', { count: ambiguous.length });
+        section.appendChild(heading);
+        ambiguous.forEach(entry => {
+            const row = document.createElement('div');
+            row.className = 'relocate-roll-detail-row';
+            row.textContent = `${entry.old_path} -> ${(entry.candidates || []).join(', ')}`;
+            section.appendChild(row);
+        });
+        relocateRollDetails.appendChild(section);
+    }
+    if (conflicts.length > 0) {
+        const section = document.createElement('div');
+        section.className = 'relocate-roll-detail-section';
+        const heading = document.createElement('div');
+        heading.className = 'relocate-roll-detail-heading is-danger';
+        heading.textContent = i18nText('history.relocateConflicts', { count: conflicts.length });
+        section.appendChild(heading);
+        conflicts.forEach(entry => {
+            const row = document.createElement('div');
+            row.className = 'relocate-roll-detail-row';
+            const reasonKey = entry.reason === 'duplicate_target'
+                ? 'history.relocateConflictDuplicate'
+                : 'history.relocateConflictInUse';
+            row.textContent = `${entry.old_path} -> ${entry.new_path} (${i18nText(reasonKey)})`;
+            section.appendChild(row);
+        });
+        relocateRollDetails.appendChild(section);
+    }
+    if (matched.length > 0) {
+        const section = document.createElement('div');
+        section.className = 'relocate-roll-detail-section';
+        const heading = document.createElement('div');
+        heading.className = 'relocate-roll-detail-heading';
+        heading.textContent = i18nText('history.relocateMatchedFiles');
+        section.appendChild(heading);
+        matched.forEach(entry => {
+            const row = document.createElement('div');
+            row.className = 'relocate-roll-detail-row';
+            const suffix = entry.via_subdirectory
+                ? ` (${i18nText('history.relocateSubdirLabel')})`
+                : '';
+            row.textContent = `${entry.old_path} -> ${entry.new_path}${suffix}`;
+            section.appendChild(row);
+        });
+        relocateRollDetails.appendChild(section);
+    }
+
+    const hasMatches = matched.length > 0;
+    relocateRollEmpty.classList.toggle('hidden', hasMatches);
+    relocateRollEmpty.textContent = hasMatches ? '' : i18nText('history.relocateNoMatches');
+    btnConfirmRelocateRoll.disabled = !hasMatches;
+}
+
+function applyRelocationToLocalState(rollId, mappings) {
+    const mapping = new Map(
+        (mappings || []).map(entry => [normalizePath(entry.old_path), entry.new_path])
+    );
+    if (mapping.size === 0) return new Set();
+    const relocatedIds = new Set();
+    const applyPath = path => mapping.get(normalizePath(path)) || path;
+    allLibraryItems = allLibraryItems.map(item => {
+        if (item.roll_id !== rollId) return item;
+        const nextPath = mapping.get(normalizePath(item.file_path));
+        if (!nextPath) return item;
+        relocatedIds.add(item.id);
+        return { ...item, file_path: nextPath, file_missing: false };
+    });
+    rememberItems(allLibraryItems);
+    for (const [id, item] of itemIndex.entries()) {
+        if (item.roll_id !== rollId) continue;
+        const nextPath = mapping.get(normalizePath(item.file_path));
+        if (!nextPath) continue;
+        item.file_path = nextPath;
+        item.file_missing = false;
+        relocatedIds.add(id);
+    }
+    if (currentImportSessionPaths) {
+        currentImportSessionPaths = uniqueImportPaths(
+            currentImportSessionPaths.map(path => normalizePath(applyPath(path)))
+        );
+    }
+    if (activeImportViewPaths) {
+        activeImportViewPaths = uniqueImportPaths(
+            activeImportViewPaths.map(path => normalizePath(applyPath(path)))
+        );
+    }
+    relocatedIds.forEach(id => {
+        proxyCache.delete(id);
+        readyProxyIds.delete(id);
+        proxyAnalyzedBaseIds.delete(id);
+        proxyPreparePromises.delete(id);
+        proxyDisplayPromises.delete(id);
+    });
+    for (const key of [...rollPreviewCache.keys()]) {
+        if (key.startsWith(`${rollId}:`)) rollPreviewCache.delete(key);
+    }
+    return relocatedIds;
+}
+
+function relocationIsBusy() {
+    return importInProgress
+        || importDialogOpen
+        || relocateDialogOpen
+        || relocateInProgress
+        || Boolean(relocateRollPreview);
+}
+
+function clearMissingFileState(id) {
+    if (!id || missingFileId !== id) return;
+    missingFileId = null;
+    const missingUi = document.getElementById('missing-file-ui');
+    missingUi?.classList.add('hidden');
+    missingUi?.classList.remove('flex');
+}
+
+async function previewRelocateRoll(rollId) {
+    if (!rollId) return;
+    if (importInProgress || importDialogOpen) {
+        showToast(i18nText('errors.waitImport'), 'error');
+        return;
+    }
+    if (relocationIsBusy()) {
+        showToast(i18nText('history.relocateBusy'), 'error');
+        return;
+    }
+    relocateDialogOpen = true;
+    try {
+        const preview = await invoke('preview_relocate_roll_folder', { rollId });
+        if (!preview || preview.cancelled) return;
+        relocateRollPreview = { rollId, preview };
+        renderRelocateRollPreview(preview);
+        relocateRollModal.classList.add('is-open');
+        relocateRollModal.setAttribute('aria-hidden', 'false');
+        requestAnimationFrame(() => {
+            (btnConfirmRelocateRoll.disabled ? btnCancelRelocateRoll : btnConfirmRelocateRoll)?.focus();
+        });
+    } catch (error) {
+        showToast(i18nText('history.relocateFailed', { error }), 'error');
+    } finally {
+        relocateDialogOpen = false;
+    }
+}
+
+async function confirmRelocateRoll() {
+    if (!relocateRollPreview || relocateInProgress) return;
+    const { rollId, preview } = relocateRollPreview;
+    const matched = Array.isArray(preview.matched) ? preview.matched : [];
+    if (matched.length === 0) return;
+    const mappings = matched.map(entry => ({
+        old_path: entry.old_path,
+        new_path: entry.new_path,
+    }));
+    relocateInProgress = true;
+    btnConfirmRelocateRoll.disabled = true;
+    btnConfirmRelocateRoll.textContent = i18nText('history.relocating');
+    btnCancelRelocateRoll.disabled = true;
+    btnCloseRelocateRoll.disabled = true;
+    try {
+        const result = await invoke('apply_relocate_roll_folder', { rollId, mappings });
+        const relocatedIds = applyRelocationToLocalState(rollId, mappings);
+        const activeRelocated = Boolean(activeId && relocatedIds.has(activeId));
+        const activeWasMissing = Boolean(activeRelocated && missingFileId === activeId);
+        if (activeWasMissing) clearMissingFileState(activeId);
+        closeRelocateRollModal(true);
+        await renderLibraryAndFilmstrip(false);
+        if (activeRelocated && activeId) {
+            await selectImage(activeId, { force: true, skipSave: activeWasMissing });
+        }
+        showToast(
+            i18nText('history.relocateComplete', {
+                count: result?.relocated_count ?? mappings.length,
+            }),
+            'success'
+        );
+    } catch (error) {
+        showToast(i18nText('history.relocateFailed', { error }), 'error');
+    } finally {
+        relocateInProgress = false;
+        btnConfirmRelocateRoll.textContent = i18nText('history.relocateConfirm');
+        btnCancelRelocateRoll.disabled = false;
+        btnCloseRelocateRoll.disabled = false;
+        if (relocateRollPreview) {
+            btnConfirmRelocateRoll.disabled = relocateRollPreview.preview.matched.length === 0;
+        }
+    }
+}
+
+async function relocateHistoryFrame(item) {
+    const rollId = item?.roll_id || historyRollViewId;
+    if (!rollId || !item?.file_path) return;
+    if (importInProgress || importDialogOpen) {
+        showToast(i18nText('errors.waitImport'), 'error');
+        return;
+    }
+    if (relocationIsBusy()) {
+        showToast(i18nText('history.relocateBusy'), 'error');
+        return;
+    }
+    relocateInProgress = true;
+    relocateDialogOpen = true;
+    try {
+        const newPath = await invoke('relocate_roll_file', {
+            rollId,
+            oldPath: item.file_path,
+        });
+        if (!newPath) return;
+        const samePath = normalizePath(newPath) === normalizePath(item.file_path);
+        if (samePath && !item.file_missing) return;
+        const relocatedIds = applyRelocationToLocalState(rollId, [{
+            old_path: item.file_path,
+            new_path: newPath,
+        }]);
+        const activeWasMissing = Boolean(activeId === item.id && missingFileId === activeId);
+        if (activeWasMissing) clearMissingFileState(activeId);
+        const activeRelocated = Boolean(activeId && relocatedIds.has(activeId));
+        await renderLibraryAndFilmstrip(false);
+        if (activeRelocated || activeWasMissing) {
+            await selectImage(activeId, { force: true, skipSave: activeWasMissing });
+        }
+        showToast(i18nText('history.relocateComplete', { count: 1 }), 'success');
+    } catch (error) {
+        showToast(i18nText('history.relocateFailed', { error }), 'error');
+    } finally {
+        relocateDialogOpen = false;
+        relocateInProgress = false;
+    }
+}
+
+btnRelocateRollFolder?.addEventListener('click', () => {
+    if (historyRollViewId) void previewRelocateRoll(historyRollViewId);
+});
+btnCloseRelocateRoll?.addEventListener('click', closeRelocateRollModal);
+btnCancelRelocateRoll?.addEventListener('click', closeRelocateRollModal);
+btnConfirmRelocateRoll?.addEventListener('click', () => {
+    void confirmRelocateRoll();
+});
+relocateRollModal?.addEventListener('click', event => {
+    if (event.target === relocateRollModal) closeRelocateRollModal();
+});
+relocateRollModal?.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeRelocateRollModal();
+});
+
 async function fetchRolls() {
     try {
         allRolls = await invoke('get_rolls');
@@ -7397,6 +8163,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
             document.getElementById('btn-promote-roll').classList.add('hidden');
             document.getElementById('btn-delete-rolls').classList.remove('hidden');
             btnEditRoll.classList.add('hidden');
+            btnRelocateRollFolder.classList.add('hidden');
             btnDeleteRollImages.classList.add('hidden');
         } else {
             historyEmpty.classList.add('hidden');
@@ -7411,6 +8178,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                 document.getElementById('btn-promote-roll').classList.remove('hidden');
                 document.getElementById('btn-delete-rolls').classList.add('hidden');
                 btnEditRoll.classList.remove('hidden');
+                btnRelocateRollFolder.classList.remove('hidden');
                 btnDeleteRollImages.classList.remove('hidden');
                 historyTitle.textContent = i18nText('history.rollContents');
                 
@@ -7456,7 +8224,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                     historyItems.forEach(existingItem => {
 
                         const libDiv = document.createElement('div');
-                        libDiv.className = `library-item rounded overflow-hidden relative`;
+                        libDiv.className = `library-item group rounded overflow-hidden relative`;
                         
                         if (selectedLibraryIds.has(existingItem.id)) libDiv.classList.add('selected');
                         libDiv.dataset.id = existingItem.id;
@@ -7499,13 +8267,24 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                             }
                             libDiv.appendChild(libImg);
                             guardBlackThumbnail(libImg, findKnownItem(existingItem.id) || existingItem);
-                            appendMissingSourceBadge(libDiv, existingItem);
+                            appendMissingSourceBadge(libDiv, existingItem, () => {
+                                void relocateHistoryFrame(existingItem);
+                            });
                             if (!existingItem.rendered_thumbnail_base64) {
                                 const undeveloped = document.createElement('div');
                                 undeveloped.className = 'absolute inset-x-0 bottom-0 bg-black/75 px-2 py-1 text-center text-[9px] font-bold tracking-widest text-zinc-400';
                                 undeveloped.textContent = existingItem.state_available === false ? i18nText('status.noSavedState') : i18nText('status.undeveloped');
                                 libDiv.appendChild(undeveloped);
                             }
+                            const relocateButton = document.createElement('button');
+                            relocateButton.type = 'button';
+                            relocateButton.className = 'history-frame-relocate-btn';
+                            relocateButton.textContent = i18nText('history.relocateFile');
+                            relocateButton.addEventListener('click', event => {
+                                event.stopPropagation();
+                                void relocateHistoryFrame(existingItem);
+                            });
+                            libDiv.appendChild(relocateButton);
                         }
                         historyInternalGrid.appendChild(libDiv);
                     });
@@ -7519,6 +8298,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                 document.getElementById('btn-promote-roll').classList.add('hidden');
                 document.getElementById('btn-delete-rolls').classList.remove('hidden');
                 btnEditRoll.classList.add('hidden');
+                btnRelocateRollFolder.classList.add('hidden');
                 btnDeleteRollImages.classList.add('hidden');
                 historyTitle.textContent = i18nText('history.archive');
                 
@@ -7590,7 +8370,10 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                             </div>
                             <div class="roll-card-actions">
                                 <span class="roll-view-action">View archive →</span>
-                                <button type="button" class="roll-edit-action">${i18nText('actions.editInfoShort')}</button>
+                                <div class="roll-card-secondary-actions">
+                                    <button type="button" class="roll-relocate-action">${i18nText('history.relocateFolder')}</button>
+                                    <button type="button" class="roll-edit-action">${i18nText('actions.editInfoShort')}</button>
+                                </div>
                             </div>
                         </div>
                     `;
@@ -7625,6 +8408,10 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                     card.querySelector('.roll-edit-action').addEventListener('click', event => {
                         event.stopPropagation();
                         openRollMetadataEditor(roll);
+                    });
+                    card.querySelector('.roll-relocate-action').addEventListener('click', event => {
+                        event.stopPropagation();
+                        void previewRelocateRoll(roll.roll_id);
                     });
                     libraryRollsGrid.appendChild(card);
                 }
@@ -7945,9 +8732,11 @@ function publishThumbnailUpdate(id, thumbnail, { rendered = true } = {}) {
     return updated;
 }
 
-async function selectImage(id, { force = false } = {}) {
+async function selectImage(id, { force = false, skipSave = false } = {}) {
     if (activeId === id && !force) return;
     const myToken = ++currentImageRequestToken;
+    const activeFrameMissing = skipSave
+        || (Boolean(activeId) && missingFileId === activeId);
     activeFrameKeepsRollAnchorNegative = false;
     calibrationRevision++;
     calibrationDragState = null;
@@ -7956,7 +8745,7 @@ async function selectImage(id, { force = false } = {}) {
     // full-resolution HDR sets alive across a frame switch creates avoidable
     // VRAM pressure on the same GPU that just replaced the preview texture.
     releasePreviewDetailTargets();
-    if (activeId) {
+    if (activeId && !activeFrameMissing) {
         try {
             await flushPendingBackendSync();
             if (myToken !== currentImageRequestToken) return;
@@ -8004,7 +8793,7 @@ async function selectImage(id, { force = false } = {}) {
     btnAutoColor.disabled = true;
 
     try {
-        saveCurrentState(); // Save current state before switching
+        if (!activeFrameMissing) saveCurrentState(); // Save current state before switching
 
         let state;
         try {
@@ -8015,6 +8804,7 @@ async function selectImage(id, { force = false } = {}) {
             if (myToken !== currentImageRequestToken) {
                 return;
             }
+            if (missingFileId === id) missingFileId = null;
             imageStates.set(id, {
                 params: state.params,
                 geom: state.geom || { crop_rect: { x: 0, y: 0, width: 1, height: 1 }, angle: 0.0, flip_h: false, flip_v: false, rotate_90_count: 0, calibration_points: null, calibration_confirmed: false },
@@ -9115,6 +9905,7 @@ function updateCanvasTransform(w, h) {
     // The film-area quad is stored in the oriented frame, so it has to be laid
     // out again whenever that frame's size changes.
     if (isCalibrationMode) updateCalibrationPolygon();
+    notePreviewSamplingInteraction();
 }
 
 function updateZoomHud({ transient = false } = {}) {
@@ -9765,20 +10556,23 @@ function ensureProxyPrepared(id, targetLongEdge = null) {
 }
 
 function activePreviewProxyTarget() {
-    if (!activeId || !activeProxyIsFull || !previewCanvas.width || !previewCanvas.height) return null;
-    const display = previewCanvas.getBoundingClientRect();
+    if (!activeId || !activeProxyIsFull || proxyWidth <= 0 || proxyHeight <= 0) return null;
+    const canvasRect = previewCanvas.getBoundingClientRect();
+    const wrapperRect = canvasWrapper.getBoundingClientRect();
+    const display = canvasRect.width > 0 && canvasRect.height > 0 ? canvasRect : wrapperRect;
+    const sourcePass = currentPreviewSourcePass();
     return getPreviewProxyTarget({
         displayWidth: display.width,
         displayHeight: display.height,
-        renderedWidth: previewCanvas.width,
-        renderedHeight: previewCanvas.height,
+        renderedWidth: sourcePass.sourcePassWidth,
+        renderedHeight: sourcePass.sourcePassHeight,
         sourceLongEdge: Math.max(proxyWidth, proxyHeight),
         currentLongEdge: Math.max(proxyWidth, proxyHeight),
         attemptedLongEdge: previewResolutionAttempts.get(activeId) || 0,
-        pixelRatio: window.devicePixelRatio || 1,
+        pixelRatio: Math.min(2, window.devicePixelRatio || 1),
         baseLongEdge: Math.min(PREVIEW_PROXY_BASE_LONG_EDGE, maximumPreviewProxyLongEdge()),
         maxLongEdge: maximumPreviewProxyLongEdge(),
-        step: 1024,
+        tiers: [4096, 6144, 8192],
     });
 }
 
@@ -12087,17 +12881,23 @@ document.getElementById('btn-locate-file').addEventListener('click', async () =>
     try {
         const newPath = await invoke('locate_missing_file', { id: missingFileId });
         if (newPath) {
-            document.getElementById('missing-file-ui').classList.add('hidden');
-            document.getElementById('missing-file-ui').classList.remove('flex');
-            let id = missingFileId;
+            const id = missingFileId;
             const relocatedItem = findKnownItem(id);
-            if (relocatedItem) {
+            const oldPath = relocatedItem?.file_path;
+            const rollId = relocatedItem?.roll_id || 'LOOSE_DEFAULT';
+            if (oldPath) {
+                applyRelocationToLocalState(rollId, [{
+                    old_path: oldPath,
+                    new_path: newPath,
+                }]);
+            } else if (relocatedItem) {
                 relocatedItem.file_path = newPath;
                 relocatedItem.file_missing = false;
                 upsertLibraryItem(relocatedItem);
             }
-            missingFileId = null;
+            clearMissingFileState(id);
             activeId = null; // force re-select
+            await renderLibraryAndFilmstrip(false);
             await selectImage(id);
         }
     } catch(e) {
@@ -12841,6 +13641,7 @@ function discardWebGLResourcesForRestore() {
 }
 
 function cleanupWebGLResources() {
+    clearPreviewSamplingRefreshTimer();
     clearWebGLRestoreWatchdog();
     if (gl && !gl.isContextLost()) {
         releaseLutTexture();

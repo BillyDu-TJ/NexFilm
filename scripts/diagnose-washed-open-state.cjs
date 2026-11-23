@@ -5,7 +5,6 @@
 // then reports the resulting cast next to the known-correct render.
 const childProcess = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -68,7 +67,8 @@ const payload = JSON.stringify({ vertex, fragment, width: subW, height: subH, un
 if (payload.includes('</script')) throw new Error('payload contains a script terminator');
 const pixelBase64 = Buffer.from(pixels.buffer, pixels.byteOffset, pixels.byteLength).toString('base64');
 
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexfilm-wash-'));
+fs.mkdirSync(path.join(root, 'target'), { recursive: true });
+const tempDir = fs.mkdtempSync(path.join(root, 'target', 'diagnose-washed-open-state-'));
 const htmlPath = path.join(tempDir, 'wash.html');
 const html = `<!doctype html><meta charset="utf-8"><canvas id="c" width="${subW}" height="${subH}"></canvas>
 <script type="application/json" id="spec">${payload}</script>
@@ -129,9 +129,16 @@ if (!gl) {
         gl.bindTexture(gl.TEXTURE_2D, texture);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16UI, spec.width, spec.height, 0, gl.RGBA_INTEGER, gl.UNSIGNED_SHORT, pixels);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        const normalized = new Float32Array(pixels.length);
+        for (let index = 0; index < pixels.length; index += 4) {
+            normalized[index] = pixels[index] / 65535;
+            normalized[index + 1] = pixels[index + 1] / 65535;
+            normalized[index + 2] = pixels[index + 2] / 65535;
+            normalized[index + 3] = pixels[index + 3] === 0 ? 0 : 1;
+        }
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, spec.width, spec.height, 0, gl.RGBA, gl.FLOAT, normalized);
         const textureError = gl.getError();
         if (textureError !== gl.NO_ERROR) throw new Error('texture upload failed: ' + textureError);
         gl.uniform1i(gl.getUniformLocation(program, 'u_image'), 0);
@@ -154,6 +161,9 @@ if (!gl) {
         gl.uniform1i(loc('u_invert_enabled'), 1);
         gl.uniform1i(loc('u_legacy_pipeline'), u.legacy ? 1 : 0);
         gl.uniform1i(loc('u_capture_corrected_pipeline'), 0);
+        gl.uniform1i(loc('u_high_quality_sampling'), 0);
+        gl.uniform1f(loc('u_preview_texture_scale'), 1);
+        gl.uniform1i(loc('u_preview_texture_linear'), 1);
         gl.uniform3fv(loc('u_base_density'), u.base_density);
         gl.uniform3fv(loc('u_dmin'), u.dmin);
         gl.uniform3fv(loc('u_dmax'), u.dmax);
