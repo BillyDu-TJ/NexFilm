@@ -64,10 +64,14 @@ use tauri::{Emitter, Manager};
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 static NEXT_CALIBRATION_ID: AtomicUsize = AtomicUsize::new(1);
 static EXPORT_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
+static IMPORT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static IMPORT_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static RAYON_INIT: OnceLock<()> = OnceLock::new();
 static EXPORT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const EXPORT_TEMP_PREFIX: &str = ".nexfilm-part-";
 const STALE_DEVELOPMENT_OPERATION: &str = "STALE_DEVELOPMENT_OPERATION";
+const IMPORT_ALREADY_ACTIVE: &str =
+    "An import is already in progress. Wait for it to finish before starting another.";
 const CHANNEL_CONTROL_SCALE: f32 = 0.5;
 const LUT_CONTROL_SCALE: f32 = 0.5;
 
@@ -130,6 +134,118 @@ fn forward_indexed_results_in_order<T>(
             next_index += 1;
         }
     }
+    if !completed.is_empty() {
+        eprintln!(
+            "[Import] Result stream closed with {} buffered frame(s); forwarding in index order",
+            completed.len()
+        );
+        for (_, item) in completed {
+            if !forward(item) {
+                break;
+            }
+        }
+    }
+}
+
+struct ImportActivityToken;
+
+impl Drop for ImportActivityToken {
+    fn drop(&mut self) {
+        IMPORT_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ImportActivityGuard(Arc<ImportActivityToken>);
+
+impl ImportActivityGuard {
+    fn acquire() -> Result<Self, String> {
+        IMPORT_ACTIVE_COUNT
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self(Arc::new(ImportActivityToken)))
+            .map_err(|_| IMPORT_ALREADY_ACTIVE.to_string())
+    }
+}
+
+impl Clone for ImportActivityGuard {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+enum ImportWork {
+    Item(FilmItem),
+    Failed { file_path: String, message: String },
+}
+
+fn import_work_for_path(
+    path: &str,
+    process: impl FnOnce() -> Result<FilmItem, String>,
+) -> ImportWork {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(process)) {
+        Ok(Ok(item)) => ImportWork::Item(item),
+        Ok(Err(message)) => ImportWork::Failed {
+            file_path: path.to_string(),
+            message,
+        },
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|message| (*message).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            ImportWork::Failed {
+                file_path: path.to_string(),
+                message: format!("Import worker panicked for {path}: {detail}"),
+            }
+        }
+    }
+}
+
+fn dispatch_import_work_in_order(
+    paths: &[String],
+    process_path: Arc<dyn Fn(&String) -> Result<FilmItem, String> + Send + Sync>,
+    mut forward: impl FnMut(ImportWork) -> bool,
+) {
+    let Some((first_path, remaining_paths)) = paths.split_first() else {
+        return;
+    };
+    if !forward(import_work_for_path(first_path, || {
+        process_path(first_path)
+    })) {
+        return;
+    }
+    if remaining_paths.is_empty() {
+        return;
+    }
+
+    let (result_tx, result_rx) = std::sync::mpsc::channel::<(usize, ImportWork)>();
+    let preview_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4),
+        )
+        .thread_name(|index| format!("nexfilm-import-preview-{index}"))
+        .build()
+        .ok();
+    let queued_paths = remaining_paths.to_vec();
+    let result_tx_for_workers = result_tx.clone();
+    let run_workers = move || {
+        queued_paths.par_iter().enumerate().for_each_with(
+            result_tx_for_workers,
+            |sender, (offset, path)| {
+                let work = import_work_for_path(path, || process_path(path));
+                let _ = sender.send((offset + 1, work));
+            },
+        );
+    };
+    if let Some(pool) = preview_pool.as_ref() {
+        pool.spawn(run_workers);
+    } else {
+        std::thread::spawn(run_workers);
+    }
+    drop(result_tx);
+    forward_indexed_results_in_order(result_rx, 1, forward);
 }
 
 #[cfg(test)]
@@ -176,6 +292,44 @@ mod development_generation_tests {
         });
 
         assert_eq!(forwarded, ["frame-2", "frame-3", "frame-4", "frame-5"]);
+    }
+
+    #[test]
+    fn closed_result_stream_forwards_buffered_frames_instead_of_dropping_them() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send((2, "frame-3")).unwrap();
+        sender.send((4, "frame-5")).unwrap();
+        drop(sender);
+
+        let mut forwarded = Vec::new();
+        super::forward_indexed_results_in_order(receiver, 1, |item| {
+            forwarded.push(item);
+            true
+        });
+
+        assert_eq!(forwarded, ["frame-3", "frame-5"]);
+    }
+}
+
+#[cfg(test)]
+mod import_activity_tests {
+    use super::{ImportActivityGuard, IMPORT_ACTIVE_COUNT};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn import_activity_guard_is_exclusive_and_releases_after_the_last_clone() {
+        let first = ImportActivityGuard::acquire().unwrap();
+        assert!(ImportActivityGuard::acquire().is_err());
+
+        let shared = first.clone();
+        drop(first);
+        assert!(ImportActivityGuard::acquire().is_err());
+
+        drop(shared);
+        assert_eq!(IMPORT_ACTIVE_COUNT.load(Ordering::Acquire), 0);
+        let replacement = ImportActivityGuard::acquire().unwrap();
+        drop(replacement);
+        assert_eq!(IMPORT_ACTIVE_COUNT.load(Ordering::Acquire), 0);
     }
 }
 
@@ -8187,6 +8341,32 @@ pub async fn import_images(
     state: State<'_, EngineState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    let import_activity = ImportActivityGuard::acquire()?;
+    import_images_with_guard(
+        paths,
+        is_loose,
+        in_library,
+        roll_id,
+        is_historical,
+        replace_library,
+        state,
+        app_handle,
+        import_activity,
+    )
+    .await
+}
+
+async fn import_images_with_guard(
+    paths: Vec<String>,
+    is_loose: Option<bool>,
+    in_library: Option<bool>,
+    roll_id: Option<String>,
+    is_historical: Option<bool>,
+    replace_library: Option<bool>,
+    state: State<'_, EngineState>,
+    app_handle: tauri::AppHandle,
+    import_activity: ImportActivityGuard,
+) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -8212,6 +8392,7 @@ pub async fn import_images(
             "Historical rolls must be resumed from persisted state, not re-imported".into(),
         );
     }
+    let session_id = IMPORT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
 
     if replace_library.unwrap_or(true) {
         clear_library_membership(&state)?;
@@ -8220,10 +8401,6 @@ pub async fn import_images(
     // ═══════════════════════════════════════════════════════════════════
     //  STEP 1: Create the MPSC channel — the SINGLE data pipe.
     // ═══════════════════════════════════════════════════════════════════
-    enum ImportWork {
-        Item(FilmItem),
-        Failed { file_path: String, message: String },
-    }
     let (tx, rx) = std::sync::mpsc::channel::<ImportWork>();
 
     // ═══════════════════════════════════════════════════════════════════
@@ -8236,14 +8413,19 @@ pub async fn import_images(
     let roll_id_consumer = roll_id.clone();
     let import_total = Arc::new(AtomicUsize::new(paths_consumer.len()));
     let import_total_consumer = import_total.clone();
+    let consumer_activity = import_activity.clone();
+    let consumer_aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let consumer_aborted_consumer = consumer_aborted.clone();
 
     std::thread::spawn(move || {
+        let _import_activity = consumer_activity;
         let mut conn = match persistence::open_connection() {
             Ok(c) => {
                 c.busy_timeout(std::time::Duration::from_secs(5)).ok();
                 c
             }
             Err(e) => {
+                consumer_aborted_consumer.store(true, Ordering::Release);
                 let message = format!("Failed to open import database: {e}");
                 eprintln!("[Import Consumer] {message}");
                 let _ = app_handle_consumer.emit(
@@ -8252,6 +8434,7 @@ pub async fn import_images(
                         "message": message,
                         "file_paths": paths_consumer,
                         "roll_id": roll_id_consumer,
+                        "session_id": session_id,
                         "processed": 0,
                         "total": import_total_consumer.load(Ordering::SeqCst),
                     }),
@@ -8260,7 +8443,11 @@ pub async fn import_images(
                     "import_complete",
                     serde_json::json!({
                         "total": 0,
+                        "imported": 0,
                         "failed": import_total_consumer.load(Ordering::SeqCst),
+                        "roll_id": roll_id_consumer,
+                        "session_id": session_id,
+                        "imported_paths": [],
                     }),
                 );
                 return;
@@ -8272,6 +8459,7 @@ pub async fn import_images(
         let mut total_processed: usize = 0;
         let mut total_failed: usize = 0;
         let mut failed_roll_paths = HashSet::new();
+        let mut imported_paths: Vec<String> = Vec::new();
         let total_for_progress = import_total_consumer.clone();
 
         // ── Helper: flush a batch to SQLite + emit events ──
@@ -8282,6 +8470,7 @@ pub async fn import_images(
                            processed: &mut usize,
                            failed: &mut usize,
                            failed_paths: &mut HashSet<String>,
+                           imported_paths: &mut Vec<String>,
                            total_for_progress: &Arc<AtomicUsize>| {
             if batch.is_empty() {
                 return;
@@ -8304,6 +8493,7 @@ pub async fn import_images(
                         "message": message,
                         "file_paths": failed_batch_paths,
                         "roll_id": items.first().map(|item| item.roll_id.as_str()),
+                        "session_id": session_id,
                         "processed": *processed,
                         "total": total_for_progress.load(Ordering::SeqCst),
                     }),
@@ -8313,20 +8503,29 @@ pub async fn import_images(
 
             // Emit events AFTER commit so frontend sees consistent state
             for item in items {
+                let item_id = item.id.clone();
+                let item_path = item.file_path.clone();
                 let payload = serde_json::json!({
-                    "id": item.id.clone(),
+                    "id": item_id.clone(),
                     "roll_id": item.roll_id.clone(),
                     "thumbnail_base64": item.preferred_thumbnail(),
                     "embedded_thumbnail_base64": item.embedded_thumbnail_base64.clone(),
                     "rendered_thumbnail_base64": item.rendered_thumbnail_base64.clone(),
                     "thumbnail_kind": item.thumbnail_kind(),
-                    "file_path": item.file_path.clone(),
+                    "file_path": item_path.clone(),
+                    "session_id": session_id,
                     "processed": *processed + 1,
                     "total": total_for_progress.load(Ordering::SeqCst),
                 });
                 state
                     .items
-                    .insert(item.id.clone(), Arc::new(RwLock::new(item)));
+                    .insert(item_id.clone(), Arc::new(RwLock::new(item)));
+                if let Ok(mut order) = state.item_order.write() {
+                    if !order.contains(&item_id) {
+                        order.push(item_id);
+                    }
+                }
+                imported_paths.push(item_path);
                 let _ = app.emit("import_progress", payload);
                 *processed += 1;
             }
@@ -8349,6 +8548,7 @@ pub async fn import_images(
                         &mut total_processed,
                         &mut total_failed,
                         &mut failed_roll_paths,
+                        &mut imported_paths,
                         &total_for_progress,
                     );
                 }
@@ -8362,6 +8562,7 @@ pub async fn import_images(
                             "message": message,
                             "file_paths": [file_path],
                             "roll_id": roll_id_consumer,
+                            "session_id": session_id,
                             "processed": total_processed,
                             "total": total_for_progress.load(Ordering::SeqCst),
                         }),
@@ -8379,6 +8580,7 @@ pub async fn import_images(
             &mut total_processed,
             &mut total_failed,
             &mut failed_roll_paths,
+            &mut imported_paths,
             &total_for_progress,
         );
 
@@ -8405,6 +8607,7 @@ pub async fn import_images(
                                 "message": format!("Failed to reconcile roll metadata: {error}"),
                                 "file_paths": [],
                                 "roll_id": roll_id,
+                                "session_id": session_id,
                                 "processed": total_processed,
                                 "total": total_for_progress.load(Ordering::SeqCst),
                             }),
@@ -8414,43 +8617,17 @@ pub async fn import_images(
             }
         }
 
-        // ── Update item_order for filmstrip ordering ──
-        {
-            if let Ok(mut order_guard) = state.item_order.write() {
-                for path in paths_consumer {
-                    let id_opt = {
-                        let guard = state.items.clone();
-                        let mut found = None;
-                        let target = roll_id_consumer
-                            .clone()
-                            .unwrap_or_else(|| "LOOSE_DEFAULT".to_string());
-                        for kv in guard.iter() {
-                            let item = read_lock(kv.value());
-                            let db_path = item.file_path.clone();
-                            if item.roll_id == target
-                                && (db_path == path
-                                    || db_path.replace("\\", "/").to_lowercase()
-                                        == path.replace("\\", "/").to_lowercase())
-                            {
-                                found = Some(kv.key().clone());
-                                break;
-                            }
-                        }
-                        found
-                    };
-                    if let Some(id) = id_opt {
-                        if !order_guard.contains(&id) {
-                            order_guard.push(id);
-                        }
-                    }
-                }
-            }
-        }
-
         // ── Emit completion event ──
         let _ = app_handle_consumer.emit(
             "import_complete",
-            serde_json::json!({ "total": total_processed, "failed": total_failed }),
+            serde_json::json!({
+                "total": total_processed,
+                "imported": total_processed.saturating_sub(total_failed),
+                "failed": total_failed,
+                "roll_id": roll_id_consumer,
+                "session_id": session_id,
+                "imported_paths": imported_paths,
+            }),
         );
     });
 
@@ -8461,8 +8638,11 @@ pub async fn import_images(
     // ═══════════════════════════════════════════════════════════════════
     let app_handle_producer = app_handle.clone();
     let target_roll_producer = target_roll.clone();
+    let producer_activity = import_activity;
+    let producer_consumer_aborted = consumer_aborted;
 
     std::thread::spawn(move || {
+        let _import_activity = producer_activity;
         // ── Phase 1: Fast dedup — in-memory HashSet against DashMap (lock-free reads) ──
         let state = app_handle_producer.state::<EngineState>();
         let existing_items_by_path: std::collections::HashMap<String, String> = {
@@ -8492,12 +8672,17 @@ pub async fn import_images(
         let total = paths_to_process.len();
         import_total.store(total, Ordering::SeqCst);
 
+        if producer_consumer_aborted.load(Ordering::Acquire) {
+            return;
+        }
         // ── Emit initial progress so frontend knows import started ──
         let _ = app_handle_producer.emit(
             "import_progress",
             serde_json::json!({
                 "phase": "start",
                 "total": total,
+                "roll_id": target_roll_producer.clone(),
+                "session_id": session_id,
             }),
         );
 
@@ -8658,64 +8843,15 @@ pub async fn import_images(
                 })
             });
 
-        let to_work = |path: &String| match process_path(path) {
-            Ok(item) => ImportWork::Item(item),
-            Err(message) => ImportWork::Failed {
-                file_path: path.clone(),
-                message,
-            },
-        };
-
         // Give the first selected frame exclusive I/O priority. Continue in
         // selection order so the filmstrip never appears as a staircase when
         // later files happen to finish before earlier ones.
-        let Some((first_path, remaining_paths)) = paths_to_process.split_first() else {
-            return;
-        };
-        if tx.send(to_work(first_path)).is_err() {
-            return;
-        }
-        let (result_tx, result_rx) = std::sync::mpsc::channel::<(usize, ImportWork)>();
-        let preview_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(
-                std::thread::available_parallelism()
-                    .map(|n| n.get().clamp(2, 8))
-                    .unwrap_or(4),
-            )
-            .thread_name(|index| format!("nexfilm-import-preview-{index}"))
-            .build()
-            .ok();
-        let queued_paths = remaining_paths.to_vec();
-        let process_path_for_workers = process_path.clone();
-        let result_tx_for_workers = result_tx.clone();
-        let run_workers = move || {
-            queued_paths.par_iter().enumerate().for_each_with(
-                result_tx_for_workers,
-                |sender, (offset, path)| {
-                    let work = match process_path_for_workers(path) {
-                        Ok(item) => ImportWork::Item(item),
-                        Err(message) => ImportWork::Failed {
-                            file_path: path.clone(),
-                            message,
-                        },
-                    };
-                    let _ = sender.send((offset + 1, work));
-                },
-            );
-        };
-        // Keep the pool alive until the result channel closes. Dropping a
-        // detached pool immediately can terminate workers before all previews
-        // have been delivered.
-        if let Some(pool) = preview_pool.as_ref() {
-            pool.spawn(run_workers);
-        } else {
-            std::thread::spawn(run_workers);
-        }
-        drop(result_tx);
         // Parallel preview work may complete out of order. Buffer only the
         // completed gaps and publish in the caller's exact selection order so
         // filenames such as 1..36 never shuffle in the filmstrip or library.
-        forward_indexed_results_in_order(result_rx, 1, |item| tx.send(item).is_ok());
+        dispatch_import_work_in_order(&paths_to_process, process_path, |work| {
+            tx.send(work).is_ok()
+        });
         // tx drops here → consumer's rx.recv() returns Err →
         // consumer flushes remaining buffer and emits import_complete
     });
@@ -17086,6 +17222,7 @@ pub async fn import_roll(
     state: State<'_, EngineState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    let import_activity = ImportActivityGuard::acquire()?;
     let roll_id_clone = roll.roll_id.clone();
     let is_loose_roll = roll.format == "Loose" || roll.roll_id == "LOOSE_DEFAULT";
     {
@@ -17111,7 +17248,7 @@ pub async fn import_roll(
         *write_lock(&state.rolls) = updated;
     }
 
-    crate::commands::import_images(
+    crate::commands::import_images_with_guard(
         paths,
         Some(is_loose_roll),
         Some(true),
@@ -17120,6 +17257,7 @@ pub async fn import_roll(
         Some(true),
         state,
         app_handle,
+        import_activity,
     )
     .await
 }
@@ -18620,6 +18758,7 @@ pub async fn append_to_roll(
     state: State<'_, EngineState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    let import_activity = ImportActivityGuard::acquire()?;
     {
         let _mutation = state.roll_mutation.lock().await;
         let mut updated = read_lock(&state.rolls).clone();
@@ -18639,7 +18778,7 @@ pub async fn append_to_roll(
         let updated = persist_roll_snapshot_async(updated).await?;
         *write_lock(&state.rolls) = updated;
     }
-    crate::commands::import_images(
+    crate::commands::import_images_with_guard(
         paths,
         Some(false),
         Some(true),
@@ -18648,6 +18787,7 @@ pub async fn append_to_roll(
         Some(false),
         state,
         app_handle,
+        import_activity,
     )
     .await
 }
@@ -23162,6 +23302,145 @@ mod import_contract_tests {
             is_loose: false,
             in_library: false,
         }
+    }
+
+    #[test]
+    fn first_frame_panic_does_not_truncate_a_ten_frame_import() {
+        let paths: Vec<String> = (0..10)
+            .map(|index| format!("synthetic-import-{index:02}.dng"))
+            .collect();
+        let broken_path = paths[0].clone();
+        let broken_path_for_worker = broken_path.clone();
+        let process: Arc<dyn Fn(&String) -> Result<FilmItem, String> + Send + Sync> =
+            Arc::new(move |path| {
+                if path == &broken_path_for_worker {
+                    panic!("synthetic corrupt frame");
+                }
+                let stem = std::path::Path::new(path)
+                    .file_stem()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string();
+                Ok(test_film_item(&format!("id-{stem}"), "roll-a", path))
+            });
+
+        let mut imported = Vec::new();
+        let mut failures = Vec::new();
+        super::dispatch_import_work_in_order(&paths, process, |work| {
+            match work {
+                super::ImportWork::Item(item) => imported.push(item),
+                super::ImportWork::Failed { file_path, message } => {
+                    failures.push((file_path, message));
+                }
+            }
+            true
+        });
+
+        assert_eq!(imported.len(), 9);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, broken_path);
+        assert!(
+            failures[0].1.contains("panicked"),
+            "a worker panic must become a visible import error: {}",
+            failures[0].1
+        );
+        assert_eq!(
+            imported
+                .iter()
+                .map(|item| item.file_path.as_str())
+                .collect::<Vec<_>>(),
+            paths
+                .iter()
+                .filter(|path| path.as_str() != broken_path)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        crate::persistence::init_schema(&connection).unwrap();
+        persist_import_batch(&mut connection, &imported).unwrap();
+        let stored: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM image_states WHERE roll_id = 'roll-a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 9);
+    }
+
+    #[test]
+    fn zero_byte_preview_does_not_truncate_a_ten_frame_import() {
+        let root = import_contract_root("zero-byte-preview");
+        let mut paths = Vec::new();
+        for index in 0..9 {
+            let path = root.join(format!("valid-{index:02}.png"));
+            let image = image::RgbImage::from_pixel(16, 16, Rgb([32 + index as u8, 64, 96]));
+            image::DynamicImage::ImageRgb8(image)
+                .save_with_format(&path, image::ImageFormat::Png)
+                .unwrap();
+            paths.push(path.to_string_lossy().to_string());
+        }
+        let broken_path = root.join("broken.png").to_string_lossy().to_string();
+        std::fs::write(&broken_path, []).unwrap();
+        paths.insert(4, broken_path.clone());
+
+        let process: Arc<dyn Fn(&String) -> Result<FilmItem, String> + Send + Sync> =
+            Arc::new(move |path| {
+                let preview = super::decode_import_preview_result(path, IMPORT_PREVIEW_LONG_EDGE)?;
+                let stem = std::path::Path::new(path)
+                    .file_stem()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string();
+                let mut item = test_film_item(&format!("id-{stem}"), "roll-a", path);
+                item.embedded_thumbnail_base64 = preview;
+                Ok(item)
+            });
+
+        let mut imported = Vec::new();
+        let mut failures = Vec::new();
+        super::dispatch_import_work_in_order(&paths, process, |work| {
+            match work {
+                super::ImportWork::Item(item) => imported.push(item),
+                super::ImportWork::Failed { file_path, message } => {
+                    failures.push((file_path, message));
+                }
+            }
+            true
+        });
+
+        assert_eq!(imported.len(), 9);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, broken_path);
+        assert!(
+            !failures[0].1.is_empty(),
+            "a zero-byte preview must report a concrete decode failure"
+        );
+        assert_eq!(
+            imported
+                .iter()
+                .map(|item| item.file_path.as_str())
+                .collect::<Vec<_>>(),
+            paths
+                .iter()
+                .filter(|path| path.as_str() != broken_path)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        crate::persistence::init_schema(&connection).unwrap();
+        persist_import_batch(&mut connection, &imported).unwrap();
+        let stored: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM image_states WHERE roll_id = 'roll-a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 9);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -441,6 +441,13 @@ let totalImportCount = 0;
 let currentImportCount = 0;
 let importFailedCount = 0;
 let importInProgress = false;
+let activeImportSessionId = null;
+const completedImportSessionIds = new Set();
+let lastCompletedImportSessionId = null;
+let importDialogOpen = false;
+let importToastHideTimer = null;
+let precacheToast = null;
+let libraryViewNeedsRefresh = false;
 
 let developLayoutFrame = null;
 function requestDevelopLayoutSync() {
@@ -757,6 +764,59 @@ function uniqueImportPaths(paths) {
         if (key && !unique.has(key)) unique.set(key, path);
     });
     return [...unique.values()];
+}
+
+let importSkeletonSequence = 0;
+
+function createImportTempItems(paths, rollId) {
+    const stamp = `${Date.now()}_${importSkeletonSequence++}`;
+    return paths.map((path, index) => ({
+        id: `temp_import_${stamp}_${index}`,
+        roll_id: rollId,
+        file_path: path,
+        thumbnail_base64: '',
+        status: 'importing',
+        in_working_set: true,
+        import_session_id: activeImportSessionId
+    }));
+}
+
+function importEventMatchesSession(payload) {
+    const sessionId = payload?.session_id;
+    if (sessionId === undefined || sessionId === null || sessionId === '') return true;
+    const normalized = String(sessionId);
+    if (completedImportSessionIds.has(normalized)) return false;
+    const sequence = importSessionSequence(normalized);
+    if (
+        sequence !== null
+        && lastCompletedImportSessionId !== null
+        && sequence <= lastCompletedImportSessionId
+    ) {
+        return false;
+    }
+    if (activeImportSessionId === null) {
+        activeImportSessionId = normalized;
+        return true;
+    }
+    return activeImportSessionId === normalized;
+}
+
+function importSessionSequence(sessionId) {
+    const text = String(sessionId ?? '');
+    return /^\d+$/.test(text) ? BigInt(text) : null;
+}
+
+function markImportSessionCompleted(sessionId) {
+    if (sessionId === undefined || sessionId === null || sessionId === '') return;
+    const normalized = String(sessionId);
+    completedImportSessionIds.add(normalized);
+    const sequence = importSessionSequence(normalized);
+    if (
+        sequence !== null
+        && (lastCompletedImportSessionId === null || sequence > lastCompletedImportSessionId)
+    ) {
+        lastCompletedImportSessionId = sequence;
+    }
 }
 
 const supportedImportExtensions = new Set([
@@ -1260,6 +1320,13 @@ function resetWorkingLibrary() {
 
 function switchView(viewName) {
     currentView = viewName;
+    if (viewName === 'library') {
+        libraryViewNeedsRefresh = false;
+        void renderLibraryAndFilmstrip(false);
+    } else if (viewName === 'history' && libraryViewNeedsRefresh) {
+        libraryViewNeedsRefresh = false;
+        void renderLibraryAndFilmstrip(false);
+    }
     if (viewName !== 'history') {
         isDeleteMode = false;
         selectedRollIds.clear();
@@ -1336,7 +1403,6 @@ if (navHistory) navHistory.addEventListener('click', () => switchView('history')
 navLibrary.addEventListener('click', () => {
     activeImportViewPaths = null;
     switchView('library');
-    renderLibraryAndFilmstrip();
 });
 navDevelop.addEventListener('click', () => switchView('develop'));
 navCalibration?.addEventListener('click', () => switchView('calibration'));
@@ -2133,6 +2199,19 @@ function requestThumbnailSync() {
         try {
             await invoke('sync_thumbnail_buffer', { id: targetId, generation });
             if (targetId !== activeId || generation !== developOperationRevision) return;
+            if (importInProgress) {
+                const refreshed = await invoke('get_filmstrip');
+                if (targetId !== activeId || generation !== developOperationRevision) return;
+                const refreshedItem = refreshed.find(item => item.id === targetId);
+                if (refreshedItem) upsertLibraryItem(refreshedItem);
+                const item = findKnownItem(targetId);
+                if (item && item.thumbnail_base64 !== "FILE_MISSING") {
+                    document.querySelectorAll(`img[data-img-id="${targetId}"]`).forEach(img => {
+                        setImageElementThumbnail(img, item.thumbnail_base64, item);
+                    });
+                }
+                return;
+            }
             allLibraryItems = await invoke('get_filmstrip');
             rememberItems(allLibraryItems);
             const item = findKnownItem(targetId);
@@ -7253,14 +7332,16 @@ let renderVersion = 0;
 async function renderLibraryAndFilmstrip(skipFetch = false) {
     renderVersion++;
     const currentVersion = renderVersion;
+    const shouldFetch = !skipFetch || (libraryViewNeedsRefresh && currentView === 'library');
     try {
         let items = [...allLibraryItems];
-        if (!skipFetch) {
+        if (shouldFetch) {
             await fetchRolls();
             if (renderVersion !== currentVersion) return;
             const transientItems = allLibraryItems.filter(item => item.transient_edit || item.status === 'importing' || item.in_working_set);
             items = await invoke('get_filmstrip');
             if (renderVersion !== currentVersion) return;
+            if (currentView === 'library') libraryViewNeedsRefresh = false;
             const fetchedIds = new Set(items.map(item => item.id));
             const fetchedIdentities = new Set(items.map(itemIdentity));
             const stillTransient = transientItems.filter(item =>
@@ -7637,7 +7718,6 @@ document.getElementById('btn-promote-roll').addEventListener('click', async () =
             activeImportViewPaths = null;
             selectedLibraryIds.clear();
             showToast("Roll promoted to Library successfully", "success");
-            await renderLibraryAndFilmstrip();
             switchView('library');
         } catch (e) {
             showToast("Failed to promote roll", "error");
@@ -8131,11 +8211,17 @@ btnModeBw.addEventListener('click', async () => {
 });
 
 const doImportSingle = async () => {
+    if (importInProgress || importDialogOpen) {
+        showToast('Wait for the current import to finish before starting another.', 'error');
+        return;
+    }
     document.getElementById('import-choice-modal').classList.add('opacity-0', 'pointer-events-none');
     let importStarted = false;
+    let buttonsDisabledByThisCall = false;
     let transientIds = [];
     let importPaths = [];
     try {
+        importDialogOpen = true;
         btnImport.textContent = i18nText('develop.importing');
         btnImport.disabled = true;
         btnImportTriggers.forEach(btn => { 
@@ -8143,9 +8229,14 @@ const doImportSingle = async () => {
             btn.textContent = i18nText('develop.importing');
             btn.disabled = true; 
         });
+        buttonsDisabledByThisCall = true;
         
         const selectedPaths = uniqueImportPaths(await invoke('open_file_dialog'));
         if (selectedPaths.length > 0) {
+            if (importInProgress) {
+                showToast('Wait for the current import to finish before starting another.', 'error');
+                return;
+            }
             const paths = selectedPaths;
             importPaths = paths;
             const roll = createLooseImportRoll(paths);
@@ -8153,13 +8244,7 @@ const doImportSingle = async () => {
             
             initImportToast(paths.length);
             
-            const tempItems = paths.map((p, idx) => ({
-                id: 'temp_import_' + Date.now() + '_' + idx,
-                roll_id: roll.roll_id,
-                file_path: p,
-                thumbnail_base64: '',
-                status: 'importing'
-            }));
+            const tempItems = createImportTempItems(paths, roll.roll_id);
             transientIds = tempItems.map(item => item.id);
             rememberItems(tempItems);
             allLibraryItems = tempItems;
@@ -8171,18 +8256,30 @@ const doImportSingle = async () => {
     } catch (e) {
         removeTransientItems(transientIds);
         resetWorkingLibrary();
+        if (!importStarted && buttonsDisabledByThisCall) {
+            restoreImportButtons({ clearToast: true });
+            buttonsDisabledByThisCall = false;
+        }
         await renderLibraryAndFilmstrip(true);
         showToast("Import failed: " + e, "error", {
             diagnostic: importDiagnostic(importPaths, e),
         });
     }
     finally {
-        if (!importStarted) restoreImportButtons();
+        importDialogOpen = false;
+        if (!importStarted && buttonsDisabledByThisCall && !importInProgress) {
+            restoreImportButtons({ clearToast: true });
+        }
     }
 };
 
 const doImportRoll = async () => {
+    if (importInProgress || importDialogOpen) {
+        showToast('Wait for the current import to finish before starting another.', 'error');
+        return;
+    }
     let importStarted = false;
+    let buttonsDisabledByThisCall = false;
     let transientIds = [];
     let importPaths = [];
     try {
@@ -8202,6 +8299,7 @@ const doImportRoll = async () => {
         }
 
         document.getElementById('roll-metadata-modal').classList.add('opacity-0', 'pointer-events-none');
+        importDialogOpen = true;
         btnImport.textContent = i18nText('develop.importing');
         btnImport.disabled = true;
         btnImportTriggers.forEach(btn => { 
@@ -8209,22 +8307,20 @@ const doImportRoll = async () => {
             btn.textContent = i18nText('develop.importing');
             btn.disabled = true; 
         });
+        buttonsDisabledByThisCall = true;
         
         const paths = uniqueImportPaths(await invoke('open_file_dialog'));
         if (paths.length > 0) {
+            if (importInProgress) {
+                showToast('Wait for the current import to finish before starting another.', 'error');
+                return;
+            }
             importPaths = paths;
             initImportToast(paths.length);
             const roll_id = `roll_${Date.now()}_${Math.floor(Math.random()*1000)}`;
             const roll = { roll_id, date, format, film_stock: film, camera, notes, image_paths: paths, density_anchors: {} };
             await beginWorkingImport(roll_id, paths);
-            const tempItems = paths.map((p, idx) => ({
-                id: 'temp_import_' + Date.now() + '_' + idx,
-                roll_id,
-                file_path: p,
-                thumbnail_base64: '',
-                status: 'importing',
-                in_working_set: true
-            }));
+            const tempItems = createImportTempItems(paths, roll_id);
             transientIds = tempItems.map(item => item.id);
             rememberItems(tempItems);
             allLibraryItems = tempItems;
@@ -8245,13 +8341,20 @@ const doImportRoll = async () => {
     } catch (e) {
         removeTransientItems(transientIds);
         resetWorkingLibrary();
+        if (!importStarted && buttonsDisabledByThisCall) {
+            restoreImportButtons({ clearToast: true });
+            buttonsDisabledByThisCall = false;
+        }
         await renderLibraryAndFilmstrip(true);
         showToast("Import failed: " + e, "error", {
             diagnostic: importDiagnostic(importPaths, e),
         });
     }
     finally {
-        if (!importStarted) restoreImportButtons();
+        importDialogOpen = false;
+        if (!importStarted && buttonsDisabledByThisCall && !importInProgress) {
+            restoreImportButtons({ clearToast: true });
+        }
         document.getElementById('roll-metadata-modal').classList.add('opacity-0', 'pointer-events-none');
     }
 };
@@ -8397,6 +8500,10 @@ document.getElementById('roll-film-select').addEventListener('change', (e) => {
 handleInputEnter('roll-film-input', 'roll-film-select');
 
 const showImportChoice = () => {
+    if (importInProgress || importDialogOpen) {
+        showToast('Wait for the current import to finish before starting another.', 'error');
+        return;
+    }
     editingRollId = null;
     document.getElementById('import-choice-modal').classList.remove('opacity-0', 'pointer-events-none');
     setTimeout(() => document.getElementById('import-choice-content').classList.remove('scale-95'), 10);
@@ -12023,19 +12130,21 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (loadingOverlay) loadingOverlay.remove();
 });
 
-let precacheToast = null;
-
 listen('import_progress', (event) => {
     const payload = event.payload;
+    if (!importEventMatchesSession(payload)) return;
 
     // Handle initial "start" phase event from the backend
     if (payload.phase === 'start') {
+        allLibraryItems.forEach(item => {
+            if (item.status === 'importing' && !item.import_session_id) {
+                item.import_session_id = activeImportSessionId;
+            }
+        });
         if (payload.total > 0) {
             totalImportCount = payload.total;
             currentImportCount = 0;
-            if (!precacheToast) {
-                initImportToast(payload.total);
-            }
+            initImportToast(payload.total, payload.session_id);
             const bar = document.getElementById('precache-bar');
             const txt = document.getElementById('precache-text');
             if (bar) bar.style.width = '0%';
@@ -12049,6 +12158,7 @@ listen('import_progress', (event) => {
     let item = allLibraryItems.find(i => i.status === 'importing' && itemIdentity(i) === payloadIdentity);
     let searchId = payload.id;
     const activeWasTransient = !!item && activeId === item.id;
+    let appendedMissingItem = false;
     
     if (item) {
         searchId = item.id; // Keep track of the old skeleton id to update the DOM
@@ -12063,6 +12173,7 @@ listen('import_progress', (event) => {
         item.thumbnail_kind = payload.thumbnail_kind || (item.rendered_thumbnail_base64 ? 'rendered' : 'embedded');
         item.file_path = payload.file_path;
         item.status = 'done';
+        item.import_session_id = activeImportSessionId;
         if (payload.roll_id && payload.roll_id === currentRollViewId && isRollEditing) {
             item.in_working_set = true;
         }
@@ -12075,6 +12186,7 @@ listen('import_progress', (event) => {
             item.thumbnail_kind = payload.thumbnail_kind || (item.rendered_thumbnail_base64 ? 'rendered' : 'embedded');
             item.roll_id = payload.roll_id;
             item.file_path = payload.file_path;
+            item.import_session_id = activeImportSessionId;
             if (payload.roll_id && payload.roll_id === currentRollViewId && isRollEditing) {
                 item.in_working_set = true;
             }
@@ -12082,8 +12194,10 @@ listen('import_progress', (event) => {
             if (payload.roll_id && payload.roll_id === currentRollViewId && isRollEditing) {
                 payload.in_working_set = true;
             }
+            payload.import_session_id = activeImportSessionId;
             allLibraryItems.push(payload);
             item = payload;
+            appendedMissingItem = true;
         }
     }
     rememberItem(item);
@@ -12138,10 +12252,14 @@ listen('import_progress', (event) => {
         if (bar) bar.style.width = `${pct}%`;
         if (txt) txt.textContent = `${currentImportCount} / ${totalImportCount}`;
     }
+    if (appendedMissingItem && currentView === 'library') {
+        renderLibraryAndFilmstrip(true);
+    }
 });
 
 listen('import_error', (event) => {
     const payload = event.payload || {};
+    if (!importEventMatchesSession(payload)) return;
     const failedPaths = new Set((payload.file_paths || []).map(normalizePath));
     const failedIds = new Set();
     allLibraryItems = allLibraryItems.filter(item => {
@@ -12152,7 +12270,13 @@ listen('import_error', (event) => {
         if (failed && item.id) failedIds.add(item.id);
         return !failed;
     });
-    failedIds.forEach(id => itemIndex.delete(id));
+    failedIds.forEach(id => {
+        itemIndex.delete(id);
+        selectedLibraryIds.delete(id);
+        document.querySelectorAll(
+            `#filmstrip-container .film-item[data-id="${id}"], .library-item[data-id="${id}"]`
+        ).forEach(element => element.remove());
+    });
 
     importFailedCount += failedPaths.size;
     if (Number.isFinite(payload.processed)) {
@@ -12170,17 +12294,85 @@ listen('import_error', (event) => {
     showToast(`Import failed: ${importError}`, 'error', {
         diagnostic: importDiagnostic(payload.file_paths || [], importError),
     });
-    renderLibraryAndFilmstrip(true);
+    if (currentView === 'develop') {
+        libraryViewNeedsRefresh = true;
+    } else {
+        renderLibraryAndFilmstrip(true);
+    }
 });
 
 listen('import_complete', async (event) => {
-    const failedCount = Number(event.payload?.failed) || importFailedCount;
+    const payload = event.payload || {};
+    if (!importEventMatchesSession(payload)) return;
+    const completedSessionId = payload.session_id === undefined || payload.session_id === null
+        ? null
+        : String(payload.session_id);
+    markImportSessionCompleted(payload.session_id);
+    const failedCount = Number(payload.failed) || importFailedCount;
+    const importedPaths = Array.isArray(payload.imported_paths)
+        ? uniqueImportPaths(payload.imported_paths)
+        : [];
+    const importRollId = payload.roll_id || currentRollViewId;
+    const importSessionId = completedSessionId || activeImportSessionId;
+    const activePaths = new Set([
+        ...(currentImportSessionPaths || []),
+        ...(activeImportViewPaths || []),
+    ].map(normalizePath));
+    const belongsToCompletedImport = (item) => {
+        if (!item || item.status !== 'importing') return false;
+        const sameSession = importSessionId !== null
+            && item.import_session_id !== undefined
+            && item.import_session_id !== null
+            && String(item.import_session_id) === importSessionId;
+        const sameRoll = !!importRollId && item.roll_id === importRollId;
+        const samePath = activePaths.has(normalizePath(item.file_path));
+        return sameSession || sameRoll || samePath;
+    };
+    const residualIds = new Set();
+    allLibraryItems = allLibraryItems.filter(item => {
+        if (belongsToCompletedImport(item)) {
+            if (item.id) residualIds.add(item.id);
+            return false;
+        }
+        return true;
+    });
+    for (const [id, item] of itemIndex.entries()) {
+        if (belongsToCompletedImport(item)) residualIds.add(id);
+    }
+    allLibraryItems = uniqueItemsByPath(allLibraryItems);
+    residualIds.forEach(id => {
+        itemIndex.delete(id);
+        liveThumbnailById.delete(id);
+        selectedLibraryIds.delete(id);
+    });
+    document.querySelectorAll('#filmstrip-container .film-item.importing, .library-item.importing')
+        .forEach(element => {
+            if (residualIds.has(element.dataset.id) || !itemIndex.has(element.dataset.id)) {
+                element.remove();
+            }
+        });
+    if (activeImportViewPaths) {
+        activeImportViewPaths = uniqueImportPaths([...activeImportViewPaths, ...importedPaths])
+            .map(normalizePath);
+    }
+    if (currentImportSessionPaths) {
+        currentImportSessionPaths = uniqueImportPaths([...currentImportSessionPaths, ...importedPaths])
+            .map(normalizePath);
+    }
     try {
         await fetchRolls();
+        const completedRollId = payload.roll_id || currentRollViewId;
+        const completedRollMissing = !!completedRollId
+            && !allRolls.some(roll => roll.roll_id === completedRollId);
         if (currentRollViewId && !allRolls.some(roll => roll.roll_id === currentRollViewId)) {
             currentRollViewId = null;
             isRollEditing = false;
             currentImportSessionPaths = null;
+        }
+        if (completedRollMissing) {
+            currentImportSessionPaths = null;
+            activeImportViewPaths = null;
+            libraryViewNeedsRefresh = true;
         }
     } catch (e) {
         console.error(e);
@@ -12194,17 +12386,34 @@ listen('import_complete', async (event) => {
                 ? `${Math.max(0, totalImportCount - failedCount)} imported, ${failedCount} failed`
                 : `${totalImportCount} / ${totalImportCount}`;
         }
-        setTimeout(() => {
-            if (precacheToast) {
-                precacheToast.remove();
-                precacheToast = null;
-            }
-            restoreImportButtons();
+        importToastHideTimer = setTimeout(() => {
+            importToastHideTimer = null;
+            restoreImportButtons({ clearToast: true });
         }, 800);
     } else {
-        restoreImportButtons();
+        restoreImportButtons({ clearToast: true });
     }
-    if (currentView !== 'develop') {
+    if (currentView === 'develop') {
+        try {
+            const refreshedItems = await invoke('get_filmstrip');
+            const fetchedIds = new Set(refreshedItems.map(item => item.id));
+            const fetchedIdentities = new Set(refreshedItems.map(itemIdentity));
+            const transientItems = allLibraryItems.filter(item =>
+                item.transient_edit || item.in_working_set
+            );
+            const stillTransient = transientItems.filter(item =>
+                !fetchedIds.has(item.id) && !fetchedIdentities.has(itemIdentity(item))
+            );
+            allLibraryItems = uniqueItemsByPath([...refreshedItems, ...stillTransient]);
+            rememberItems(allLibraryItems);
+            libraryViewNeedsRefresh = true;
+            await renderLibraryAndFilmstrip(true);
+        } catch (error) {
+            console.error(error);
+            libraryViewNeedsRefresh = true;
+        }
+    } else {
+        libraryViewNeedsRefresh = false;
         renderLibraryAndFilmstrip(false);
     }
 });
@@ -12223,8 +12432,20 @@ listen('tauri://drag-leave', (event) => {
     document.getElementById('drag-overlay').classList.add('hidden');
 });
 
-function restoreImportButtons() {
+function clearImportToast() {
+    if (importToastHideTimer !== null) {
+        clearTimeout(importToastHideTimer);
+        importToastHideTimer = null;
+    }
+    if (precacheToast) {
+        precacheToast.remove();
+        precacheToast = null;
+    }
+}
+
+function restoreImportButtons({ clearToast = true } = {}) {
     importInProgress = false;
+    activeImportSessionId = null;
     setImportManagementBusy(false);
     btnImport.textContent = i18nText('actions.importRoll');
     btnImport.disabled = false;
@@ -12232,10 +12453,18 @@ function restoreImportButtons() {
         btn.textContent = btn.dataset.i18n ? i18nText(btn.dataset.i18n) : (btn.dataset.originalText || i18nText('actions.importRoll'));
         btn.disabled = false;
     });
+    if (clearToast) clearImportToast();
 }
 
-function initImportToast(count) {
+function initImportToast(count, sessionId = null) {
+    if (importToastHideTimer !== null) {
+        clearTimeout(importToastHideTimer);
+        importToastHideTimer = null;
+    }
     importInProgress = true;
+    activeImportSessionId = sessionId === null || sessionId === undefined
+        ? null
+        : String(sessionId);
     setImportManagementBusy(true);
     totalImportCount = count;
     currentImportCount = 0;
@@ -12256,6 +12485,10 @@ function initImportToast(count) {
 
 const handleDrop = async (event) => {
     document.getElementById('drag-overlay').classList.add('hidden');
+    if (importInProgress || importDialogOpen) {
+        showToast('Wait for the current import to finish before starting another.', 'error');
+        return;
+    }
     const droppedPaths = uniqueImportPaths(event.payload.paths || event.payload)
         .filter(isSupportedImportPath);
     const paths = droppedPaths;
@@ -12263,18 +12496,17 @@ const handleDrop = async (event) => {
         let transientIds = [];
         btnImport.textContent = i18nText('develop.importing');
         btnImport.disabled = true;
+        btnImportTriggers.forEach(btn => {
+            btn.dataset.originalText = btn.dataset.originalText || btn.textContent;
+            btn.textContent = i18nText('develop.importing');
+            btn.disabled = true;
+        });
         initImportToast(paths.length);
         try {
             const roll = createLooseImportRoll(paths);
             await beginWorkingImport(roll.roll_id, paths);
 
-            const tempItems = paths.map((p, idx) => ({
-                id: 'temp_import_' + Date.now() + '_' + idx,
-                roll_id: roll.roll_id,
-                file_path: p,
-                thumbnail_base64: '',
-                status: 'importing'
-            }));
+            const tempItems = createImportTempItems(paths, roll.roll_id);
             transientIds = tempItems.map(item => item.id);
             rememberItems(tempItems);
             allLibraryItems = tempItems;
@@ -12285,7 +12517,7 @@ const handleDrop = async (event) => {
         } catch (error) {
             removeTransientItems(transientIds);
             resetWorkingLibrary();
-            restoreImportButtons();
+            restoreImportButtons({ clearToast: true });
             await renderLibraryAndFilmstrip(true);
             showToast("Import failed: " + error, "error", {
                 diagnostic: importDiagnostic(paths, error),
@@ -12298,7 +12530,6 @@ const handleDrop = async (event) => {
     }
 };
 
-listen('tauri://file-drop', handleDrop);
 listen('tauri://drag-drop', handleDrop);
 
 document.getElementById('btn-export-roll').addEventListener('click', async () => {
@@ -12538,7 +12769,6 @@ document.addEventListener('keydown', event => {
 document.getElementById('menu-view-library')?.addEventListener('click', () => {
     activeImportViewPaths = null;
     switchView('library');
-    renderLibraryAndFilmstrip();
 });
 document.getElementById('menu-view-develop')?.addEventListener('click', () => switchView('develop'));
 document.getElementById('menu-view-calibration')?.addEventListener('click', () => switchView('calibration'));

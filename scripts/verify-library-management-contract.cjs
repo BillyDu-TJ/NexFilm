@@ -279,6 +279,90 @@ assert.match(
     /function densityCalibrationSourcePoint\(clientX, clientY\)[\s\S]*?geometry\.offsetX[\s\S]*?geometry\.renderedWidth/,
     'Density calibration clicks must map back to source coordinates',
 );
+
+assert.doesNotMatch(
+    main,
+    /listen\(\s*['"]tauri:\/\/file-drop['"]\s*,\s*handleDrop\s*\)/,
+    'The legacy file-drop event must not duplicate the Tauri v2 drag-drop handler',
+);
+assert.match(
+    main,
+    /listen\(\s*['"]tauri:\/\/drag-drop['"]\s*,\s*handleDrop\s*\)/,
+    'Tauri v2 drag-drop must remain wired to the import handler',
+);
+const createImportTempItems = main.match(
+    /function createImportTempItems\(paths, rollId\) \{[\s\S]*?\n\}/,
+)?.[0] || '';
+assert.ok(
+    createImportTempItems.includes('in_working_set: true'),
+    'Every temporary import skeleton must join the working set',
+);
+for (const entry of ['showImportChoice', 'doImportSingle', 'doImportRoll', 'handleDrop']) {
+    const pattern = entry === 'handleDrop'
+        ? /const handleDrop = async \(event\) => \{\s*[\s\S]{0,160}?if \(importInProgress \|\| importDialogOpen\)/
+        : entry.startsWith('doImport')
+            ? new RegExp(`const ${entry} = async \\(\\) => \\{\\s*if \\(importInProgress \\|\\| importDialogOpen\\)`)
+            : /const showImportChoice = \(\) => \{\s*if \(importInProgress \|\| importDialogOpen\)/;
+    assert.match(main, pattern, `${entry} must reject concurrent import dialogs`);
+}
+assert.match(
+    main,
+    /const doImportSingle = async \(\) => \{[\s\S]*?importDialogOpen = true;[\s\S]*?await invoke\('open_file_dialog'\)/,
+    'Single import must own the native dialog before opening it',
+);
+assert.match(
+    main,
+    /const doImportRoll = async \(\) => \{[\s\S]*?importDialogOpen = true;[\s\S]*?await invoke\('open_file_dialog'\)/,
+    'Roll import must own the native dialog before opening it',
+);
+assert.match(
+    main,
+    /finally \{\s*importDialogOpen = false;/,
+    'Import dialog ownership must always be released',
+);
+assert.match(main, /function clearImportToast\(\)/);
+assert.match(main, /function restoreImportButtons\(\{ clearToast = true \} = \{\}\)/);
+assert.match(main, /function initImportToast\(count, sessionId = null\)/);
+assert.match(
+    main,
+    /initImportToast\(payload\.total, payload\.session_id\)/,
+    'Import start must bind the backend session without clearing it',
+);
+const thumbnailSyncStart = main.indexOf('function requestThumbnailSync()');
+const thumbnailSyncEnd = main.indexOf('function saveCurrentState()');
+const thumbnailSync = main.slice(thumbnailSyncStart, thumbnailSyncEnd);
+const importThumbnailBranch = thumbnailSync.match(
+    /if \(importInProgress\) \{([\s\S]*?)\n\s*return;\n\s*\}/,
+)?.[1] || '';
+assert.ok(
+    importThumbnailBranch.includes("invoke('get_filmstrip')")
+        && importThumbnailBranch.includes('upsertLibraryItem(refreshedItem)')
+        && !importThumbnailBranch.includes("allLibraryItems = await invoke('get_filmstrip')"),
+    'Thumbnail sync during import must update only the active frame',
+);
+assert.match(main, /const completedImportSessionIds = new Set\(\)/);
+assert.match(main, /completedImportSessionIds\.has\(normalized\)/);
+assert.match(main, /markImportSessionCompleted\(payload\.session_id\)/);
+assert.match(
+    main,
+    /sequence <= lastCompletedImportSessionId/,
+    'Events from a session older than the last completed import must be rejected',
+);
+assert.match(
+    main,
+    /const belongsToCompletedImport = \(item\) =>[\s\S]*?sameSession[\s\S]*?sameRoll[\s\S]*?samePath/,
+    'Import completion must clean every residual skeleton from its session or Roll',
+);
+assert.match(
+    main,
+    /#filmstrip-container \.film-item\[data-id="\$\{id\}"\]/,
+    'Failed import skeletons must be removed from the Develop filmstrip immediately',
+);
+assert.match(
+    main,
+    /function switchView\(viewName\)[\s\S]*?viewName === 'history' && libraryViewNeedsRefresh[\s\S]*?renderLibraryAndFilmstrip\(false\)/,
+    'Switching to History must consume a pending post-import refresh',
+);
 // Calibration is about placing two points. It must show the preview that is
 // already in memory and let the sampling command decode in the background,
 // instead of blocking the modal on a RAW decode and swapping the picture under
