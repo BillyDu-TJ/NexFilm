@@ -1164,6 +1164,26 @@ pub fn get_last_used_calibration_profile(
     Ok(value.filter(|value| !value.is_empty()))
 }
 
+pub fn get_app_metadata(connection: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT value FROM app_metadata WHERE key = ?1",
+            rusqlite::params![key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map(|value| value.filter(|value| !value.is_empty()))
+}
+
+pub fn set_app_metadata(connection: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO app_metadata (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![key, value],
+    )?;
+    Ok(())
+}
+
 fn set_last_used_calibration_profile(
     connection: &Connection,
     profile_id: Option<&str>,
@@ -1364,6 +1384,98 @@ pub fn write_rolls_compatibility_mirror(rolls: &[Roll]) -> Result<(), String> {
         .map_err(|error| format!("Failed to serialize rolls: {error}"))?;
     std::fs::write(data_file("rolls.json"), json)
         .map_err(|error| format!("Failed to update rolls.json compatibility mirror: {error}"))
+}
+
+pub const DATABASE_BACKUP_PREFIX: &str = "nexfilm_user-pre-v";
+const DATABASE_BACKUP_RETENTION: usize = 5;
+
+/// Create a standalone SQLite snapshot before the updater replaces the app.
+/// `VACUUM INTO` includes committed WAL pages and does not depend on the
+/// source database's `-wal` or `-shm` files after this returns.
+pub fn create_database_backup(backup_dir: &Path, target_version: &str) -> Result<PathBuf, String> {
+    let connection = open_connection()
+        .map_err(|error| format!("Failed to open the state database for backup: {error}"))?;
+    let timestamp: String = connection
+        .query_row(
+            "SELECT strftime('%Y%m%d-%H%M%S', 'now', 'localtime')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Failed to create the backup timestamp: {error}"))?;
+    create_database_backup_at(&connection, backup_dir, target_version, &timestamp)
+}
+
+fn create_database_backup_at(
+    connection: &Connection,
+    backup_dir: &Path,
+    target_version: &str,
+    timestamp: &str,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(backup_dir)
+        .map_err(|error| format!("Failed to create {}: {error}", backup_dir.display()))?;
+    let safe_version: String = target_version
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = format!("{DATABASE_BACKUP_PREFIX}{safe_version}-{timestamp}");
+    let mut backup_path = backup_dir.join(format!("{stem}.db"));
+    let mut suffix = 1;
+    while backup_path.exists() {
+        backup_path = backup_dir.join(format!("{stem}-{suffix}.db"));
+        suffix += 1;
+    }
+    connection
+        .execute(
+            "VACUUM INTO ?1",
+            rusqlite::params![backup_path.to_string_lossy()],
+        )
+        .map_err(|error| {
+            format!(
+                "Failed to back up the state database to {}: {error}",
+                backup_path.display()
+            )
+        })?;
+    prune_database_backups(backup_dir);
+    Ok(backup_path)
+}
+
+fn prune_database_backups(backup_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(backup_dir) else {
+        return;
+    };
+    let mut backups = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_string_lossy();
+            if !path.is_file()
+                || !name.starts_with(DATABASE_BACKUP_PREFIX)
+                || !name.ends_with(".db")
+            {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(UNIX_EPOCH);
+            Some((modified, name.into_owned(), path))
+        })
+        .collect::<Vec<_>>();
+    backups.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    for (_, _, path) in backups.into_iter().skip(DATABASE_BACKUP_RETENTION) {
+        if let Err(error) = std::fs::remove_file(&path) {
+            eprintln!(
+                "[Updater] failed to prune old database backup {}: {error}",
+                path.display()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2461,6 +2573,104 @@ mod tests {
             before.iter().map(|(_, count)| count).sum::<i64>(),
             after.iter().map(|(_, count)| count).sum::<i64>(),
             "the migration must not drop rows"
+        );
+    }
+
+    #[test]
+    fn updater_backup_is_a_standalone_copy_of_committed_data() {
+        let root = std::path::Path::new("target").join(format!(
+            "updater-backup-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let backup_dir = root.join("backups");
+        let source_path = root.join("source.db");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let connection = Connection::open(&source_path).unwrap();
+        init_schema(&connection).unwrap();
+        connection
+            .execute(
+                "INSERT INTO user_cameras (name) VALUES ('Backup Camera')",
+                [],
+            )
+            .unwrap();
+        let backup =
+            create_database_backup_at(&connection, &backup_dir, "1.2.3", "20261124-120000")
+                .unwrap();
+        assert_eq!(
+            backup.file_name().unwrap().to_string_lossy(),
+            "nexfilm_user-pre-v1.2.3-20261124-120000.db"
+        );
+
+        drop(connection);
+        let restored = Connection::open(&backup).unwrap();
+        let name: String = restored
+            .query_row("SELECT name FROM user_cameras LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "Backup Camera");
+        drop(restored);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn updater_backup_retention_keeps_the_five_newest_files() {
+        let root = std::path::Path::new("target").join(format!(
+            "updater-backup-retention-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        for day in 1..=7 {
+            std::fs::write(
+                root.join(format!(
+                    "{DATABASE_BACKUP_PREFIX}1.2.3-202611{day:02}-120000.db"
+                )),
+                b"backup",
+            )
+            .unwrap();
+        }
+        prune_database_backups(&root);
+        let remaining = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(remaining.len(), 5);
+        assert!(remaining.iter().any(|name| name.contains("20261103")));
+        assert!(!remaining.iter().any(|name| name.contains("20261101")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn updater_preferences_round_trip_through_app_metadata() {
+        let connection = Connection::open_in_memory().unwrap();
+        init_schema(&connection).unwrap();
+        assert_eq!(
+            get_app_metadata(&connection, "updater_skipped_version").unwrap(),
+            None
+        );
+        set_app_metadata(&connection, "updater_skipped_version", "1.2.3").unwrap();
+        assert_eq!(
+            get_app_metadata(&connection, "updater_skipped_version")
+                .unwrap()
+                .as_deref(),
+            Some("1.2.3")
+        );
+        set_app_metadata(&connection, "updater_skipped_version", "1.2.4").unwrap();
+        assert_eq!(
+            get_app_metadata(&connection, "updater_skipped_version")
+                .unwrap()
+                .as_deref(),
+            Some("1.2.4")
         );
     }
 }

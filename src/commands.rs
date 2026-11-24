@@ -66,8 +66,11 @@ static NEXT_CALIBRATION_ID: AtomicUsize = AtomicUsize::new(1);
 static EXPORT_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
 static IMPORT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static IMPORT_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static AUTO_INVERT_ROLL_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static RAYON_INIT: OnceLock<()> = OnceLock::new();
 static EXPORT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static UPDATER_ACTIVITY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const EXPORT_TEMP_PREFIX: &str = ".nexfilm-part-";
 const STALE_DEVELOPMENT_OPERATION: &str = "STALE_DEVELOPMENT_OPERATION";
 const IMPORT_ALREADY_ACTIVE: &str =
@@ -159,10 +162,18 @@ struct ImportActivityGuard(Arc<ImportActivityToken>);
 
 impl ImportActivityGuard {
     fn acquire() -> Result<Self, String> {
-        IMPORT_ACTIVE_COUNT
+        if crate::updater::update_install_in_progress() {
+            return Err(crate::updater::UPDATE_INSTALL_ACTIVE_ERROR.to_string());
+        }
+        let guard = IMPORT_ACTIVE_COUNT
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| Self(Arc::new(ImportActivityToken)))
-            .map_err(|_| IMPORT_ALREADY_ACTIVE.to_string())
+            .map_err(|_| IMPORT_ALREADY_ACTIVE.to_string())?;
+        if crate::updater::update_install_in_progress() {
+            drop(guard);
+            return Err(crate::updater::UPDATE_INSTALL_ACTIVE_ERROR.to_string());
+        }
+        Ok(guard)
     }
 }
 
@@ -170,6 +181,79 @@ impl Clone for ImportActivityGuard {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
+}
+
+struct AutoInvertActivityGuard;
+
+impl Drop for AutoInvertActivityGuard {
+    fn drop(&mut self) {
+        AUTO_INVERT_ROLL_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn acquire_auto_invert_activity() -> Result<AutoInvertActivityGuard, String> {
+    if crate::updater::update_install_in_progress() {
+        return Err(crate::updater::UPDATE_INSTALL_ACTIVE_ERROR.to_string());
+    }
+    AUTO_INVERT_ROLL_ACTIVE_COUNT.fetch_add(1, Ordering::AcqRel);
+    if crate::updater::update_install_in_progress() {
+        AUTO_INVERT_ROLL_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        return Err(crate::updater::UPDATE_INSTALL_ACTIVE_ERROR.to_string());
+    }
+    Ok(AutoInvertActivityGuard)
+}
+
+pub(crate) fn updater_activity_snapshot() -> (usize, usize, usize) {
+    (
+        IMPORT_ACTIVE_COUNT.load(Ordering::Acquire),
+        usize::from(EXPORT_ACTIVE.load(Ordering::Acquire)),
+        AUTO_INVERT_ROLL_ACTIVE_COUNT.load(Ordering::Acquire),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn test_updater_activity_lock() -> std::sync::MutexGuard<'static, ()> {
+    UPDATER_ACTIVITY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn test_with_updater_activity<T>(
+    import_active: bool,
+    export_active: bool,
+    auto_invert_active: bool,
+    action: impl FnOnce() -> T,
+) -> T {
+    struct RestoreActivity;
+
+    impl Drop for RestoreActivity {
+        fn drop(&mut self) {
+            IMPORT_ACTIVE_COUNT.store(0, Ordering::SeqCst);
+            EXPORT_ACTIVE.store(false, Ordering::SeqCst);
+            AUTO_INVERT_ROLL_ACTIVE_COUNT.store(0, Ordering::SeqCst);
+        }
+    }
+
+    IMPORT_ACTIVE_COUNT.store(usize::from(import_active), Ordering::SeqCst);
+    EXPORT_ACTIVE.store(export_active, Ordering::SeqCst);
+    AUTO_INVERT_ROLL_ACTIVE_COUNT.store(usize::from(auto_invert_active), Ordering::SeqCst);
+    let _restore = RestoreActivity;
+    action()
+}
+
+#[cfg(test)]
+pub(crate) fn test_acquire_import_activity() -> Result<(), String> {
+    let guard = ImportActivityGuard::acquire()?;
+    drop(guard);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_acquire_auto_invert_activity() -> Result<(), String> {
+    let guard = acquire_auto_invert_activity()?;
+    drop(guard);
+    Ok(())
 }
 
 enum ImportWork {
@@ -318,6 +402,7 @@ mod import_activity_tests {
 
     #[test]
     fn import_activity_guard_is_exclusive_and_releases_after_the_last_clone() {
+        let _serial = super::test_updater_activity_lock();
         let first = ImportActivityGuard::acquire().unwrap();
         assert!(ImportActivityGuard::acquire().is_err());
 
@@ -11763,6 +11848,7 @@ pub async fn auto_invert_roll(
     state: State<'_, EngineState>,
     app_handle: tauri::AppHandle,
 ) -> Result<AutoInvertRollResult, String> {
+    let _activity = acquire_auto_invert_activity()?;
     let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     state
         .roll_batch_cancellations
@@ -12047,6 +12133,7 @@ pub async fn calibrate_roll_highlight_fraction(
     state: State<'_, EngineState>,
     app_handle: tauri::AppHandle,
 ) -> Result<Option<f32>, String> {
+    let _activity = acquire_auto_invert_activity()?;
     let cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
     state
         .roll_batch_cancellations
@@ -16077,8 +16164,15 @@ pub async fn batch_export_images(
             warnings: Vec::new(),
         });
     }
+    if crate::updater::update_install_in_progress() {
+        return Err(crate::updater::UPDATE_INSTALL_ACTIVE_ERROR.to_string());
+    }
     if EXPORT_ACTIVE.swap(true, Ordering::SeqCst) {
         return Err("Another export is already running".to_string());
+    }
+    if crate::updater::update_install_in_progress() {
+        EXPORT_ACTIVE.store(false, Ordering::SeqCst);
+        return Err(crate::updater::UPDATE_INSTALL_ACTIVE_ERROR.to_string());
     }
     let _active_guard = ExportActiveGuard;
     let cleanup_directory = output_path.clone();

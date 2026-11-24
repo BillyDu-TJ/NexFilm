@@ -55,6 +55,7 @@ fn main() {
 
     let app_result = tauri::Builder::default()
         .manage(state)
+        .manage(nexfilm_engine::updater::UpdaterState::default())
         .register_asynchronous_uri_scheme_protocol(
             "nexfilm-proxy",
             |context, request, responder| {
@@ -144,6 +145,14 @@ fn main() {
             nexfilm_engine::commands::preview_relocate_roll_folder,
             nexfilm_engine::commands::apply_relocate_roll_folder,
             nexfilm_engine::commands::relocate_roll_file,
+            nexfilm_engine::updater::check_for_update,
+            nexfilm_engine::updater::download_update,
+            nexfilm_engine::updater::install_and_relaunch_update,
+            nexfilm_engine::updater::skip_update_version,
+            nexfilm_engine::updater::snooze_update,
+            nexfilm_engine::updater::get_update_preferences,
+            nexfilm_engine::updater::get_updater_busy_state,
+            nexfilm_engine::updater::open_manual_download_url,
             nexfilm_engine::commands::get_user_cameras,
             nexfilm_engine::commands::get_user_films,
             nexfilm_engine::commands::add_user_camera,
@@ -151,6 +160,9 @@ fn main() {
             nexfilm_engine::commands::get_roll_previews
         ])
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_opener::init())
         .run(tauri::generate_context!());
 
     if let Err(error) = app_result {

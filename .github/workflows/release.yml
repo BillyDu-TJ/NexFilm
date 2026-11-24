@@ -1,12 +1,12 @@
-name: Build and Release NexFilm 1.2.1
+name: Build and Release NexFilm 1.2.2
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, for example v1.2.1"
+        description: "Release tag, for example v1.2.2"
         required: true
-        default: "v1.2.1"
+        default: "v1.2.2"
         type: string
 
 permissions:
@@ -48,13 +48,19 @@ jobs:
           node --check ui/density-math.js
           node --check ui/tone-curve.js
           node --test ui/tone-curve.test.js
+          node --test scripts/sync-release-to-r2.test.mjs
           node scripts/verify-contact-sheet.cjs
           node scripts/verify-density-contract.cjs
+          node scripts/verify-i18n-contract.cjs
           node scripts/verify-histogram-contract.cjs
           node scripts/verify-geometry-contract.cjs
+          node scripts/verify-library-management-contract.cjs
           node scripts/verify-ui-startup-order.cjs
           node scripts/verify-runtime-assets.cjs
           node scripts/verify-slider-contract.cjs
+          node scripts/verify-updater-contract.cjs
+          node scripts/verify-updater-ui.cjs
+          node scripts/verify-webgl-shaders.cjs
 
   # 第二步：矩阵并发编译三大平台
   build-and-release:
@@ -74,12 +80,12 @@ jobs:
           - name: macOS Apple Silicon (M-Series)
             os: macos-15
             rust_target: aarch64-apple-darwin
-            args: --target aarch64-apple-darwin --bundles dmg
+            args: --target aarch64-apple-darwin --bundles app,dmg
             
           - name: macOS Intel (x86)
             os: macos-15-intel
             rust_target: x86_64-apple-darwin
-            args: --target x86_64-apple-darwin --bundles dmg
+            args: --target x86_64-apple-darwin --bundles app,dmg
 
     steps:
       - name: Check out repository
@@ -99,23 +105,25 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ inputs.tag }}
           releaseName: "NexFilm ${{ inputs.tag }}"
+          includeUpdaterJson: false
           releaseBody: |
             NexFilm ${{ inputs.tag }} 正式版。
 
-            从界面与功能形态上看，`v1.2.1` 没有新增复杂的调节面板，聚焦于**解码稳定性、源文件兼容性、片基反相一致性与异常报错清晰度**；但在底层工程上，这一版对直接 RGB 线性化、宽色域/合并 DNG 解码、片基状态锚定与报错诊断做了大范围重构，使各类实际拍摄与扫描源文件都能更可靠地走通统一物理密度管线。
+            > `v1.2.2` 是首个内置应用内自动更新器的版本。`v1.2.1` 及更早版本需要前往官网或 GitHub Releases 手动下载安装一次；从 `v1.2.2` 开始，后续版本可在应用内自动检查、后台下载并安装更新。
 
-            ### 主要更新与底层改进
-            - **直接 RGB 与扫描 JPEG / PNG / TIFF 直通 ProPhoto f32**：扫描得到的 JPEG、PNG 与 TIFF 不再经由 16 位线性 sRGB 中转，也不在进入密度域前做亮度色度压缩；接入 `moxcms` 真实 ICC 色度与传递曲线解析（含线性 TRC 保护与 EOTF 修正）、`f32` / `f64` 浮点 TIFF 保留、EXIF 方向校正及显式内存预算保护，**正常扫描仪导出的 JPEG（及无边框扫描件）自 v1.2.1 起可直接获得稳定、可靠的反相效果**。
-            - **完整 LinearRaw / Lightroom 拼接合并 DNG 支持**：同时兼容 IFD0 与 SubIFD 结构的 LinearRaw DNG；支持通过 `rawler` 解码压缩 LinearRaw 数据，并在裁切和降采样之前先执行 DNG Stage-2 `OpcodeList2`（`MapTable` / `MapPolynomial`）逆色调映射；结合内嵌 ICC 或 `ColorMatrix1/2` + `AsShotNeutral` 双光源白平衡还原线性色彩，解决全景合并或第三方 DNG 偏色、高光失真与解码失败问题。
-            - **统一解码入口、片基状态分离与高光保护**：统一预览、Roll 锚点采样、Contact Sheet 与批量导出使用的现代解码入口（`RAW_DECODE_VERSION = 15`，`DENSITY_WINDOW_RULE_VERSION = 6`）；区分可信片基（`Trusted`）与内容兜底（`ContentFallback`），可信片基锚定在 `d_min = 0`，无片基画面保留独立低密度端避免高光死白，升级后会自动失效受影响的旧缓存与 Roll 锚点并重算。
-            - **Canon `.CR2` 预览提取与 135 齿孔边界恢复**：嵌入 JPEG 预览仅接受 8-bit 1/3 通道基准/渐进 JPEG 并主动跳过带有 `CR2Slices`（`0xC640`）或 RAW Photometric 标签的 IFD，避免高像素 `.CR2` 误将数十 MB 的无损传感器切片当作缩略图；为带横向 `3:2` 比例线索的 135 扫描件加入内缩边界恢复逻辑，降低上/下片门误锁定至胶片最外侧齿孔边沿的概率。
-            - **管线退化告警与一键复制诊断**：针对内嵌 ICC 解析失败、相机矩阵退化、DNG 布局/元数据缺失、扫描仪记录缺失、硬件校正回退以及导入 / 自动反相 / 片门识别 / Develop / 批量导出异常提供清晰阶段提示，并在 Toast 中支持**“复制诊断”**（`NexFilm v1.2.1 | stage=...`），便于排查稀奇古怪的异常源文件。
+            ### 主要更新
+            - **应用内自动更新**：Tauri v2 updater + R2 `updater.json`，后台下载并校验 minisign 签名；导入、导出或整卷反相进行时阻止安装重启，安装前以 `VACUUM INTO` 创建独立 SQLite 备份并保留最近 5 份。
+            - **WebGL 稳定性与预览画质**：接管 WebGL 上下文丢失/恢复、补齐 GPU 资源清理；升级纹理过滤、DPR 适配与 8192px 代理上限，改善缩小时锯齿和放大清晰度。
+            - **导入完整性与 History 重定位**：隔离导入 worker panic 并保留成功结果；History 支持整卷文件夹重定位与单张重定位，保留顺序、编辑参数和密度锚点。
+            - **保留 v1.2.1 解码基础**：扫描 JPEG / PNG / TIFF 直通 ProPhoto f32、LinearRaw 与合并 DNG、Canon `.CR2` 预览识别及统一密度窗口继续生效。
 
             ### 升级提示
-            - 由于 `v1.2.1` 升级了输入解码与统一密度窗口版本，打开此前版本建立的胶卷时，受影响帧会刷新缓存并按新管线计算；如个别既有画面仍保留旧缩略图或锚点提示，可对该帧或整卷重新执行一次 **Auto Invert**。
+            - 更新安装前会自动备份数据库；如自动更新失败，应用会保留当前版本运行，并提供官网与 GitHub Releases 手动下载入口。
 
             ### 已知限制
             - 硬件校正相关能力（Capture Corrected、Capture Characterized、扫描仪输入配置）仍为实验性。

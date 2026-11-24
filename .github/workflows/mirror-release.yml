@@ -4,15 +4,15 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: "Release tag, for example v1.2.1"
+        description: "Release tag, for example v1.2.2"
         required: true
         type: string
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, for example v1.2.1"
+        description: "Release tag, for example v1.2.2"
         required: true
-        default: "v1.2.1"
+        default: "v1.2.2"
         type: string
 
 permissions:

@@ -38,11 +38,11 @@
 ## 中文说明
 
 > [!IMPORTANT]
-> NexFilm Engine v1.2.1 是当前稳定版本。Windows 与 macOS 安装包目前未进行代码签名，macOS DMG 也未经过 Apple 公证。请只从本仓库的 Releases 下载，并始终保留原始扫描文件；正式批量输出前，建议先导出少量画面检查结果。
+> NexFilm Engine v1.2.2 是当前稳定版本。Windows 与 macOS 安装包目前未进行代码签名，macOS DMG 也未经过 Apple 公证。请只从本仓库的 Releases 下载，并始终保留原始扫描文件；正式批量输出前，建议先导出少量画面检查结果。
 
 ### 下载与安装
 
-从 [GitHub Releases](https://github.com/BillyDu-TJ/NexFilm/releases/latest) 下载与电脑架构匹配的 v1.2.1 安装包：
+从 [GitHub Releases](https://github.com/BillyDu-TJ/NexFilm/releases/latest) 下载与电脑架构匹配的 v1.2.2 安装包：
 
 | 平台 | 下载文件 | 安装方式 |
 | --- | --- | --- |
@@ -52,9 +52,16 @@
 
 不要下载 Releases 中自动生成的 <code>Source code</code> 压缩包，它们不是可直接运行的安装包。若 macOS 阻止首次启动，请先确认文件来自本仓库，再在 Finder 中右键应用并选择 **打开**，或前往 **系统设置 → 隐私与安全性** 允许启动。
 
-### v1.2.1 更新内容
+### v1.2.2 更新内容
 
-从功能形态上看，`v1.2.1` 没有新增复杂的调节面板，重点提升**解码稳定性、源文件兼容性、片基反相一致性与异常报错清晰度**；但在工程底层，这一版对直接 RGB 线性化、宽色域/合并 DNG 解码与片基/密度管线进行了深入重构：
+`v1.2.2` 完成 WebGL 稳定性、预览画质、批量导入、History 源文件重定位与应用内自动更新体系的阶段性升级。`v1.2.1` 及更早版本需要手动安装一次 `v1.2.2`，之后可以在应用内检查、后台下载并安装后续版本。
+
+- **应用内自动更新**：通过 Tauri v2 updater 与 R2 清单检查新版本，在后台下载并校验 minisign 签名；导入、导出或整卷反相进行时会阻止重启安装，安装前使用 `VACUUM INTO` 创建独立 SQLite 备份并保留最近 5 份。
+- **WebGL 预览稳定性与画质**：接管 WebGL 上下文丢失/恢复并补齐 GPU 资源清理；升级纹理过滤、DPR 适配与 8192px 代理上限，改善缩小时锯齿和放大清晰度。
+- **导入完整性与 History 重定位**：隔离导入 worker panic 并保留已成功结果；History 支持整卷文件夹重定位与单张重定位，保留顺序、编辑参数和密度锚点。
+- **v1.2.1 解码基础继续生效**：扫描 JPEG / PNG / TIFF 直通 ProPhoto f32、LinearRaw 与合并 DNG 支持、Canon `.CR2` 预览识别及统一密度窗口继续保留。
+
+旧版 `v1.2.1` 的底层解码改进包括：
 
 - **扫描 JPEG / PNG / TIFF 直通 ProPhoto f32**：直接 RGB 图像不再经过 16 位线性 sRGB 中转，也不在密度计算前压缩色度；结合 `moxcms` 真实 ICC 解析、浮点 TIFF 保留与 EXIF 方向校正，**正常扫描仪导出的 JPEG 现已可在 v1.2.1 中稳定反相**，无片基扫描件也能获得可靠色彩表现。
 - **LinearRaw 与 Lightroom 拼接合并 DNG 完整支持**：同时兼容 IFD0 与 SubIFD 结构，支持通过 `rawler` 读取压缩 LinearRaw、在裁切降采样前执行 DNG Stage-2 `OpcodeList2`（`MapTable` / `MapPolynomial`）逆映射，并按内嵌 ICC 或双光源 `ColorMatrix1/2` + `AsShotNeutral` 还原线性色彩。
@@ -167,7 +174,9 @@ node scripts/verify-geometry-contract.cjs
 node scripts/verify-i18n-contract.cjs
 node scripts/verify-library-management-contract.cjs
 node scripts/verify-ui-startup-order.cjs
+node scripts/verify-updater-contract.cjs
 node scripts/verify-webgl-shaders.cjs
+node --test scripts/sync-release-to-r2.test.mjs
 ~~~
 
 本地打包：
@@ -179,15 +188,15 @@ cargo tauri build --bundles nsis
 
 ~~~bash
 # macOS
-cargo tauri build --target aarch64-apple-darwin --bundles dmg
-cargo tauri build --target x86_64-apple-darwin --bundles dmg
+cargo tauri build --target aarch64-apple-darwin --bundles app,dmg
+cargo tauri build --target x86_64-apple-darwin --bundles app,dmg
 ~~~
 
-### 维护者：发布 v1.2.1
+### 维护者：发布 v1.2.2
 
-仓库使用单一的手动工作流 [Build and Release NexFilm 1.2.1](https://github.com/BillyDu-TJ/NexFilm/actions/workflows/release.yml)。运行时输入标签 <code>v1.2.1</code>；工作流会先执行 Rust 与前端校验，随后并行构建 Windows x64、macOS Apple Silicon 和 macOS Intel 安装包，并发布为正式 GitHub Release。
+仓库使用单一的手动工作流 [Build and Release NexFilm 1.2.2](https://github.com/BillyDu-TJ/NexFilm/actions/workflows/release.yml)。运行时输入标签 <code>v1.2.2</code>；工作流会先执行 Rust 与前端校验，随后并行构建 Windows x64、macOS Apple Silicon 和 macOS Intel 安装包，并发布为正式 GitHub Release。
 
-发布前请确认 <code>Cargo.toml</code>、<code>Cargo.lock</code> 与 <code>tauri.conf.json</code> 均为 <code>1.2.1</code>，README 与发布说明已同步，提交并推送全部发布文件，再从 Actions 手动运行一次工作流。当前配置为 <code>releaseDraft: false</code>、<code>prerelease: false</code>。
+发布前请确认 <code>Cargo.toml</code>、<code>Cargo.lock</code> 与 <code>tauri.conf.json</code> 均为 <code>1.2.2</code>，已配置 <code>TAURI_SIGNING_PRIVATE_KEY</code> 与 <code>TAURI_SIGNING_PRIVATE_KEY_PASSWORD</code>，README 与发布说明已同步，提交并推送全部发布文件，再从 Actions 手动运行一次工作流。当前配置为 <code>releaseDraft: false</code>、<code>prerelease: false</code>。R2 同步会同时生成 <code>latest.json</code> 与 <code>updater.json</code>，详见 [下载镜像说明](docs/download-mirror.md)。
 
 ### 已知限制
 
@@ -230,11 +239,11 @@ cargo tauri build --target x86_64-apple-darwin --bundles dmg
 ## English
 
 > [!IMPORTANT]
-> NexFilm Engine v1.2.1 is the current stable release. Windows and macOS packages are currently unsigned, and macOS DMGs are not notarized by Apple. Download only from this repository's Releases page, keep the original scans, and test a small export before processing a full roll.
+> NexFilm Engine v1.2.2 is the current stable release. Windows and macOS packages are currently unsigned, and macOS DMGs are not notarized by Apple. Download only from this repository's Releases page, keep the original scans, and test a small export before processing a full roll.
 
 ### Download and install
 
-Download the v1.2.1 package for your system from [GitHub Releases](https://github.com/BillyDu-TJ/NexFilm/releases/latest):
+Download the v1.2.2 package for your system from [GitHub Releases](https://github.com/BillyDu-TJ/NexFilm/releases/latest):
 
 | Platform | Package | Installation |
 | --- | --- | --- |
@@ -244,9 +253,16 @@ Download the v1.2.1 package for your system from [GitHub Releases](https://githu
 
 The automatically generated <code>Source code</code> archives are not application installers. If macOS blocks the first launch, verify that the DMG came from this repository, then right-click the app in Finder and choose **Open**, or allow it under **System Settings → Privacy & Security**.
 
-### What's new in v1.2.1
+### What's new in v1.2.2
 
-From a user-facing feature standpoint, `v1.2.1` introduces no new UI panels and focuses on **decoding stability, broader source compatibility, film-base consistency, and clear error diagnostics**. Beneath the surface, however, it represents a substantial internal overhaul of direct RGB linearization, LinearRaw/merged DNG decoding, and film-base anchoring:
+`v1.2.2` completes the WebGL stability, preview quality, import reliability, History source relocation, and in-app update work. Version `v1.2.1` and older must install `v1.2.2` manually once; later releases can then be checked, downloaded in the background, and installed from inside the app.
+
+- **In-app updates** use the Tauri v2 updater and an R2 manifest, verify minisign signatures, block restart while imports, exports, or Roll Auto Invert are active, and create a standalone `VACUUM INTO` SQLite backup before installation (keeping the five newest).
+- **WebGL stability and preview quality** now recover from context loss, release GPU resources, filter textures more cleanly, follow display DPR, and allow preview proxies up to 8192 px.
+- **Import integrity and History relocation** isolate worker panics without discarding successful frames, and support whole-folder or single-frame source relocation while preserving edits and density anchors.
+- **The v1.2.1 decode foundation remains**: direct scanned JPEG / PNG / TIFF to ProPhoto f32, LinearRaw and merged DNG, Canon `.CR2` preview detection, and the unified density window.
+
+The previous `v1.2.1` decode-focused changes included:
 
 - **Direct RGB & scanned JPEG / PNG / TIFF straight to ProPhoto f32.** Scanned TIFF, JPEG, and PNG inputs bypass the legacy 16-bit linear-sRGB transport and luminance chroma compression, linearizing directly into `f32` ProPhoto RGB with `moxcms` ICC parsing, `f32`/`f64` float TIFF support, and EXIF orientation handling—so **standard scanner JPEGs now invert cleanly out of the box**.
 - **Complete LinearRaw & Lightroom stitched / merged DNG support.** Handles both IFD0 and SubIFD LinearRaw layouts, compressed LinearRaw decoding via `rawler`, DNG Stage-2 `OpcodeList2` (`MapTable` / `MapPolynomial`) inverse mapping prior to crop or downsampling, and linear color resolution via embedded ICC or dual-illuminant `ColorMatrix1/2` + `AsShotNeutral`.
@@ -352,15 +368,15 @@ cargo tauri build --bundles nsis
 
 ~~~bash
 # macOS
-cargo tauri build --target aarch64-apple-darwin --bundles dmg
-cargo tauri build --target x86_64-apple-darwin --bundles dmg
+cargo tauri build --target aarch64-apple-darwin --bundles app,dmg
+cargo tauri build --target x86_64-apple-darwin --bundles app,dmg
 ~~~
 
-### Maintainers: publish v1.2.1
+### Maintainers: publish v1.2.2
 
-The repository uses one manual workflow: [Build and Release NexFilm 1.2.1](https://github.com/BillyDu-TJ/NexFilm/actions/workflows/release.yml). Run it with tag <code>v1.2.1</code>. It verifies the Rust and frontend sources, then builds Windows x64, macOS Apple Silicon, and macOS Intel packages in parallel and publishes a stable GitHub Release.
+The repository uses one manual workflow: [Build and Release NexFilm 1.2.2](https://github.com/BillyDu-TJ/NexFilm/actions/workflows/release.yml). Run it with tag <code>v1.2.2</code>. It verifies the Rust and frontend sources, then builds Windows x64, macOS Apple Silicon, and macOS Intel packages in parallel and publishes a stable GitHub Release.
 
-Before running it, confirm that <code>Cargo.toml</code>, <code>Cargo.lock</code>, and <code>tauri.conf.json</code> contain version <code>1.2.1</code> and that the README and release notes are synchronized, then commit and push every release file. The current workflow uses <code>releaseDraft: false</code> and <code>prerelease: false</code>.
+Before running it, confirm that <code>Cargo.toml</code>, <code>Cargo.lock</code>, and <code>tauri.conf.json</code> contain version <code>1.2.2</code>, the updater signing secrets are configured, and the README and release notes are synchronized. Then commit and push every release file. The current workflow uses <code>releaseDraft: false</code> and <code>prerelease: false</code>; the R2 mirror publishes both <code>latest.json</code> and <code>updater.json</code>.
 
 ### Known limitations
 

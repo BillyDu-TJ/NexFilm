@@ -66,8 +66,13 @@
             <button type="button" class="menu-trigger" data-i18n="menu.help" aria-haspopup="menu" aria-expanded="false" aria-controls="menu-help-popover">Help</button>
             <div id="menu-help-popover" role="menu" class="menu-popover absolute left-0 top-full mt-0 hidden group-hover:block bg-[#1C1C1E] border border-[#28282c] shadow-lg rounded w-40 py-1 z-50">
                 <button type="button" class="menu-item" id="menu-about" data-i18n="menu.about">About NexFilm</button>
+                <button type="button" class="menu-item" id="menu-check-update" data-i18n="updater.checkForUpdates">Check for Updates</button>
             </div>
         </div>
+        <button id="update-pill" type="button" class="update-pill" aria-live="polite" hidden>
+            <span id="update-pill-label"></span>
+            <span class="update-pill-track" aria-hidden="true"><span id="update-pill-bar"></span></span>
+        </button>
     </nav>
 
     <!-- Global Header -->
@@ -76,7 +81,7 @@
             <div class="text-[14px] font-black tracking-[0.25em] text-zinc-200">
                 <img class="brand-mark" src="assets/design-reference/nexfilm-logo.svg" alt="" aria-hidden="true">
                 <span class="brand-name">NEXFILM</span>
-                <span class="text-zinc-500 font-normal">v1.1</span>
+                <span id="app-version" class="text-zinc-500 font-normal"></span>
             </div>
             <div class="h-6 w-px bg-zinc-700"></div>
             <nav class="flex h-full gap-2">
@@ -1820,6 +1825,37 @@
                 </div>
             </div>
         </div>
+    </div>
+
+    <div id="updater-modal" class="updater-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="updater-modal-title">
+        <section id="updater-modal-content" class="updater-dialog" tabindex="-1">
+            <header class="updater-dialog-header">
+                <div>
+                    <h2 id="updater-modal-title" data-i18n="updater.title">Software Update</h2>
+                    <p id="updater-modal-subtitle" data-i18n="updater.subtitle">Download the new version in the background and install it when your work is safe.</p>
+                </div>
+                <button id="btn-close-updater" type="button" class="calibration-dialog-close" data-i18n-title="actions.close" aria-label="Close" data-i18n-aria-label="actions.close">&times;</button>
+            </header>
+            <div class="updater-dialog-body custom-scrollbar">
+                <div id="updater-versions" class="updater-versions"></div>
+                <p id="updater-status" class="updater-status"></p>
+                <p id="updater-busy-note" class="updater-busy-note" data-i18n="updater.busy" hidden>An import, export, or Roll Auto Invert is running. Restart after it finishes.</p>
+                <div id="updater-notes" class="updater-notes"></div>
+                <pre id="updater-diagnostic" class="updater-diagnostic" hidden></pre>
+            </div>
+            <footer class="updater-dialog-footer">
+                <div class="updater-link-actions">
+                    <button id="btn-update-copy-diagnostic" type="button" class="updater-secondary-button" data-i18n="diagnostics.copy" hidden>Copy details</button>
+                    <button id="btn-update-website" type="button" class="updater-secondary-button" data-i18n="updater.openWebsite" hidden>Website</button>
+                    <button id="btn-update-github" type="button" class="updater-secondary-button" data-i18n="updater.openGitHub" hidden>GitHub Releases</button>
+                </div>
+                <div class="updater-primary-actions">
+                    <button id="btn-update-snooze" type="button" class="updater-secondary-button" data-i18n="updater.remindLater" hidden>Remind me later</button>
+                    <button id="btn-update-skip" type="button" class="updater-secondary-button" data-i18n="updater.skipVersion" hidden>Skip this version</button>
+                    <button id="btn-update-primary" type="button" class="updater-primary-button" hidden>Download in Background</button>
+                </div>
+            </footer>
+        </section>
     </div>
 
     <script src="geometry.js"></script>

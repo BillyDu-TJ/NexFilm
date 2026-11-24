@@ -1,0 +1,23 @@
+{
+  "productName": "NexFilm Updater Test",
+  "version": "1.2.2",
+  "identifier": "com.nexfilm.updater-test",
+  "build": {
+    "frontendDist": "../../ui"
+  },
+  "app": {
+    "windows": []
+  },
+  "bundle": {
+    "active": false
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDcxNTAxODBFMkE4OUNENUIKUldSYnpZa3FEaGhRY2ErSWllWDRDWVNvY1Y5QWFPNW1qNVh2a3ZFZlc3VkNyMXRLekYyRDEzQjkK",
+      "endpoints": [
+        "http://127.0.0.1:9/updater.json"
+      ],
+      "dangerousInsecureTransportProtocol": true
+    }
+  }
+}

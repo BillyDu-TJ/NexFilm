@@ -73,6 +73,27 @@ const btnImport = document.getElementById('btn-import');
 const btnExportDialog = document.getElementById('btn-export-dialog');
 const btnImportTriggers = document.querySelectorAll('.btn-import-trigger');
 const toastContainer = document.getElementById('toast-container');
+const appVersionLabel = document.getElementById('app-version');
+const updatePill = document.getElementById('update-pill');
+const updatePillLabel = document.getElementById('update-pill-label');
+const updatePillBar = document.getElementById('update-pill-bar');
+const updatePillTrack = updatePill?.querySelector('.update-pill-track');
+const menuCheckUpdate = document.getElementById('menu-check-update');
+const updaterModal = document.getElementById('updater-modal');
+const updaterModalContent = document.getElementById('updater-modal-content');
+const updaterVersions = document.getElementById('updater-versions');
+const updaterStatus = document.getElementById('updater-status');
+const updaterBusyNote = document.getElementById('updater-busy-note');
+const updaterNotes = document.getElementById('updater-notes');
+const updaterDiagnostic = document.getElementById('updater-diagnostic');
+const btnCloseUpdater = document.getElementById('btn-close-updater');
+const btnUpdatePrimary = document.getElementById('btn-update-primary');
+const btnUpdateSnooze = document.getElementById('btn-update-snooze');
+const btnUpdateSkip = document.getElementById('btn-update-skip');
+const btnUpdateCopyDiagnostic = document.getElementById('btn-update-copy-diagnostic');
+const btnUpdateWebsite = document.getElementById('btn-update-website');
+const btnUpdateGitHub = document.getElementById('btn-update-github');
+const updaterLinkActions = document.querySelector('#updater-modal .updater-link-actions');
 
 // DOM: Navigation & Views
 const navHistory = document.getElementById('nav-history');
@@ -12928,6 +12949,7 @@ window.addEventListener('DOMContentLoaded', async () => {
 
     await renderLibraryAndFilmstrip();
     if (loadingOverlay) loadingOverlay.remove();
+    void initializeUpdaterUi();
 });
 
 listen('import_progress', (event) => {
@@ -13581,6 +13603,503 @@ document.getElementById('menu-about')?.addEventListener('click', async () => {
     const version = await getAppVersion();
     showToast(version ? `NexFilm Engine v${version}` : 'NexFilm Engine', 'info');
 });
+
+let updaterView = null;
+let updaterCurrentVersion = '';
+let updaterCheckInFlight = false;
+let updaterManualCheckQueued = false;
+let updaterBusyPoll = null;
+
+function formatUpdaterDate(value) {
+    if (!value) return '';
+    const parsed = new Date(value);
+    if (Number.isNaN(parsed.getTime())) return String(value);
+    return parsed.toLocaleDateString();
+}
+
+function setUpdaterPill(mode, { version = '', percent = 0 } = {}) {
+    if (!updatePill) return;
+    updatePill.hidden = false;
+    updatePill.classList.toggle('is-ready', mode === 'ready');
+    updatePill.classList.toggle('is-error', mode === 'error');
+    const normalizedPercent = Math.max(0, Math.min(100, Number(percent) || 0));
+    if (updatePillTrack) updatePillTrack.hidden = mode !== 'downloading';
+    if (updatePillBar) updatePillBar.style.width = `${normalizedPercent}%`;
+    const label = mode === 'downloading'
+        ? i18nText('updater.downloadPill', { version, percent: normalizedPercent })
+        : mode === 'ready'
+            ? i18nText('updater.readyPill')
+            : mode === 'error'
+                ? i18nText('updater.errorPill')
+                : i18nText('updater.availablePill', { version });
+    updatePillLabel.textContent = label;
+    updatePill.setAttribute('aria-label', label);
+}
+
+function hideUpdaterPill() {
+    if (updatePill) updatePill.hidden = true;
+}
+
+function updaterLocalActivityBusy() {
+    return importInProgress
+        || exportInProgress
+        || Boolean(autoInvertRollProgress);
+}
+
+function updaterIsBusy(view = updaterView) {
+    return Boolean(view?.busy) || updaterLocalActivityBusy();
+}
+
+function updaterDiagnosticText(view = updaterView) {
+    return [
+        'NexFilm updater',
+        `current_version=${view?.currentVersion || updaterCurrentVersion || 'unknown'}`,
+        `target_version=${view?.version || 'none'}`,
+        `stage=${view?.errorStage || view?.mode || 'unknown'}`,
+        `platform=${navigator.userAgent || 'unknown'}`,
+        `error=${view?.error || 'none'}`,
+    ].join('\n');
+}
+
+function clearUpdaterBusyPoll() {
+    if (updaterBusyPoll !== null) {
+        clearInterval(updaterBusyPoll);
+        updaterBusyPoll = null;
+    }
+}
+
+async function refreshUpdaterBusyState() {
+    if (!updaterView || !['ready', 'installing'].includes(updaterView.mode)) return;
+    try {
+        const busy = await invoke('get_updater_busy_state');
+        const nextBusy = Boolean(busy?.busy);
+        if (nextBusy !== updaterView.busy || busy?.messageCode !== updaterView.busyCode) {
+            updaterView.busy = nextBusy;
+            updaterView.busyCode = busy?.messageCode || null;
+            renderUpdaterModal();
+        }
+    } catch (error) {
+        console.warn('Could not read updater busy state', error);
+    }
+}
+
+function syncUpdaterBusyPoll() {
+    const shouldPoll = updaterModal?.classList.contains('is-open')
+        && updaterView?.mode === 'ready';
+    if (shouldPoll && updaterBusyPoll === null) {
+        updaterBusyPoll = setInterval(() => void refreshUpdaterBusyState(), 1200);
+        void refreshUpdaterBusyState();
+    } else if (!shouldPoll) {
+        clearUpdaterBusyPoll();
+    }
+}
+
+function updaterStatusText(view) {
+    switch (view.mode) {
+        case 'checking':
+            return i18nText('updater.checking');
+        case 'up_to_date':
+            return i18nText('updater.upToDate');
+        case 'available': {
+            const published = formatUpdaterDate(view.date);
+            return published
+                ? `${i18nText('updater.available')} · ${i18nText('updater.published', { date: published })}`
+                : i18nText('updater.available');
+        }
+        case 'downloading':
+            return i18nText('updater.downloadingPercent', {
+                percent: Math.max(0, Math.min(100, Number(view.percent) || 0)),
+            });
+        case 'ready':
+            return i18nText('updater.ready');
+        case 'installing':
+            return i18nText('updater.installing');
+        case 'error':
+            return i18nText('updater.errorStatus', {
+                error: view.error || i18nText('updater.unknownError'),
+            });
+        default:
+            return i18nText('updater.idle');
+    }
+}
+
+function renderUpdaterModal() {
+    if (!updaterModal || !updaterView) return;
+    const view = updaterView;
+    const current = view.currentVersion || updaterCurrentVersion || '';
+    const versions = view.version && view.version !== current
+        ? `v${String(current).replace(/^v/i, '')}  →  v${String(view.version).replace(/^v/i, '')}`
+        : current
+            ? `v${String(current).replace(/^v/i, '')}`
+            : '';
+    updaterVersions.textContent = versions;
+    updaterStatus.textContent = updaterStatusText(view);
+
+    const showNotes = ['available', 'ready'].includes(view.mode);
+    updaterNotes.hidden = !showNotes;
+    updaterNotes.textContent = showNotes ? (view.notes || i18nText('updater.noNotes')) : '';
+
+    const isError = view.mode === 'error';
+    updaterDiagnostic.hidden = !isError;
+    updaterDiagnostic.textContent = isError ? updaterDiagnosticText(view) : '';
+    if (updaterLinkActions) updaterLinkActions.hidden = !isError;
+    btnUpdateCopyDiagnostic.hidden = !isError;
+    btnUpdateWebsite.hidden = !isError;
+    btnUpdateGitHub.hidden = !isError;
+    btnCloseUpdater.disabled = view.mode === 'installing';
+
+    updaterBusyNote.hidden = !(updaterIsBusy(view) && ['ready', 'installing'].includes(view.mode));
+    btnUpdateSnooze.hidden = !['available', 'ready'].includes(view.mode);
+    btnUpdateSnooze.textContent = view.mode === 'ready'
+        ? i18nText('updater.later')
+        : i18nText('updater.remindLater');
+    btnUpdateSkip.hidden = !['available', 'ready'].includes(view.mode);
+    btnUpdateSkip.disabled = updaterIsBusy(view);
+
+    let action = '';
+    let label = '';
+    let disabled = false;
+    if (view.mode === 'available') {
+        action = 'download';
+        label = i18nText('updater.downloadInBackground');
+    } else if (view.mode === 'ready') {
+        action = 'install';
+        label = i18nText('updater.restartAndInstall');
+        disabled = updaterIsBusy(view);
+    } else if (view.mode === 'up_to_date') {
+        action = 'close';
+        label = i18nText('actions.close');
+    } else if (view.mode === 'error') {
+        action = view.errorStage === 'download'
+            ? 'download'
+            : (['install', 'backup'].includes(view.errorStage) ? 'install' : 'check');
+        label = i18nText('updater.retry');
+    }
+    btnUpdatePrimary.hidden = !action;
+    btnUpdatePrimary.textContent = label;
+    btnUpdatePrimary.disabled = disabled;
+    btnUpdatePrimary.dataset.action = action;
+    syncUpdaterBusyPoll();
+}
+
+function openUpdaterModal(view) {
+    if (!updaterModal || !updaterModalContent) return;
+    updaterView = view;
+    updaterModal.classList.add('is-open');
+    updaterModal.setAttribute('aria-hidden', 'false');
+    renderUpdaterModal();
+    requestAnimationFrame(() => {
+        if (view.mode === 'ready' && !btnUpdatePrimary.hidden && !btnUpdatePrimary.disabled) {
+            btnUpdatePrimary.focus();
+        } else {
+            updaterModalContent.focus();
+        }
+    });
+}
+
+function closeUpdaterModal() {
+    if (!updaterModal) return;
+    if (updaterView?.mode === 'installing') return;
+    updaterModal.classList.remove('is-open');
+    updaterModal.setAttribute('aria-hidden', 'true');
+    clearUpdaterBusyPoll();
+}
+
+async function openManualUpdaterUrl(url) {
+    try {
+        await invoke('open_manual_download_url', { url });
+    } catch (error) {
+        showToast(i18nText('updater.openFailed', { error: diagnosticErrorText(error) }), 'error');
+    }
+}
+
+async function copyUpdaterDiagnostic() {
+    try {
+        await writeClipboardText(updaterDiagnosticText());
+        btnUpdateCopyDiagnostic.textContent = i18nText('diagnostics.copied');
+        setTimeout(() => {
+            if (btnUpdateCopyDiagnostic.isConnected) {
+                btnUpdateCopyDiagnostic.textContent = i18nText('diagnostics.copy');
+            }
+        }, 1500);
+    } catch (error) {
+        btnUpdateCopyDiagnostic.textContent = i18nText('diagnostics.copyFailed');
+        console.error('Could not copy updater diagnostics', error);
+    }
+}
+
+async function runUpdaterCheck(manual = false) {
+    if (updaterView?.mode === 'downloading' || updaterView?.mode === 'installing') {
+        if (manual) openUpdaterModal(updaterView);
+        return;
+    }
+    if (updaterCheckInFlight) {
+        if (manual) {
+            updaterManualCheckQueued = true;
+            openUpdaterModal({
+                mode: 'checking',
+                currentVersion: updaterCurrentVersion,
+            });
+        }
+        return;
+    }
+    updaterCheckInFlight = true;
+    if (manual) {
+        openUpdaterModal({
+            mode: 'checking',
+            currentVersion: updaterCurrentVersion,
+        });
+    }
+    try {
+        const result = await invoke('check_for_update', { manual });
+        updaterCurrentVersion = result.currentVersion || updaterCurrentVersion;
+        if (appVersionLabel && updaterCurrentVersion) {
+            appVersionLabel.textContent = `v${String(updaterCurrentVersion).replace(/^v/i, '')}`;
+        }
+        if (result.available) {
+            const mode = result.status === 'ready_to_install' ? 'ready' : 'available';
+            const view = {
+                mode,
+                currentVersion: result.currentVersion,
+                version: result.version,
+                date: result.date,
+                notes: result.notes,
+                percent: 0,
+                busy: updaterLocalActivityBusy(),
+            };
+            setUpdaterPill(mode === 'ready' ? 'ready' : 'available', {
+                version: result.version,
+            });
+            if (manual || mode === 'ready') openUpdaterModal(view);
+            else updaterView = view;
+            return;
+        }
+        hideUpdaterPill();
+        if (manual) {
+            openUpdaterModal({
+                mode: 'up_to_date',
+                currentVersion: result.currentVersion || updaterCurrentVersion,
+            });
+        }
+    } catch (error) {
+        if (manual) {
+            const message = diagnosticErrorText(error);
+            setUpdaterPill('error', {});
+            openUpdaterModal({
+                mode: 'error',
+                currentVersion: updaterCurrentVersion,
+                error: message,
+                errorStage: 'check',
+            });
+        } else {
+            console.warn('Automatic update check failed', error);
+        }
+    } finally {
+        updaterCheckInFlight = false;
+        if (updaterManualCheckQueued) {
+            updaterManualCheckQueued = false;
+            void runUpdaterCheck(true);
+        }
+    }
+}
+
+async function downloadUpdaterUpdate() {
+    if (!updaterView?.version || updaterView.mode === 'downloading') return;
+    const version = updaterView.version;
+    updaterView = {
+        ...updaterView,
+        mode: 'downloading',
+        percent: 0,
+        busy: false,
+    };
+    setUpdaterPill('downloading', { version, percent: 0 });
+    closeUpdaterModal();
+    try {
+        await invoke('download_update');
+        if (updaterView?.mode === 'downloading') {
+            updaterView.mode = 'ready';
+            setUpdaterPill('ready', { version });
+            openUpdaterModal(updaterView);
+        }
+    } catch (error) {
+        const message = diagnosticErrorText(error);
+        const reportedStage = updaterView?.mode === 'error' && updaterView.error === message
+            ? updaterView.errorStage
+            : '';
+        setUpdaterPill('error', {});
+        updaterView = {
+            ...updaterView,
+            mode: 'error',
+            error: message,
+            errorStage: reportedStage || 'download',
+            busy: false,
+        };
+        openUpdaterModal(updaterView);
+    }
+}
+
+async function installUpdaterUpdate() {
+    const retryableError = updaterView?.mode === 'error'
+        && ['install', 'backup'].includes(updaterView.errorStage);
+    if (!updaterView || (updaterView.mode !== 'ready' && !retryableError)) return;
+    try {
+        const busy = await invoke('get_updater_busy_state');
+        if (busy?.busy) {
+            updaterView.mode = 'ready';
+            updaterView.busy = true;
+            renderUpdaterModal();
+            return;
+        }
+    } catch (error) {
+        console.warn('Could not verify updater busy state', error);
+    }
+    updaterView.mode = 'installing';
+    updaterView.error = null;
+    updaterView.errorStage = null;
+    renderUpdaterModal();
+    try {
+        await invoke('install_and_relaunch_update');
+    } catch (error) {
+        const message = diagnosticErrorText(error);
+        if (message.includes('APP_BUSY_EXPORT_OR_IMPORT')) {
+            updaterView.mode = 'ready';
+            updaterView.busy = true;
+            renderUpdaterModal();
+            return;
+        }
+        const reportedStage = updaterView?.mode === 'error' && updaterView.error === message
+            ? updaterView.errorStage
+            : '';
+        updaterView.mode = 'error';
+        updaterView.error = message;
+        updaterView.errorStage = reportedStage || 'install';
+        updaterView.busy = false;
+        setUpdaterPill('error', {});
+        openUpdaterModal(updaterView);
+    }
+}
+
+function runUpdaterPrimaryAction() {
+    if (!updaterView || btnUpdatePrimary.disabled) return;
+    switch (btnUpdatePrimary.dataset.action) {
+        case 'download':
+            void downloadUpdaterUpdate();
+            break;
+        case 'install':
+            void installUpdaterUpdate();
+            break;
+        case 'check':
+            void runUpdaterCheck(true);
+            break;
+        default:
+            closeUpdaterModal();
+    }
+}
+
+async function snoozeUpdater() {
+    if (!updaterView) return;
+    if (updaterView.mode === 'ready') {
+        closeUpdaterModal();
+        return;
+    }
+    try {
+        await invoke('snooze_update', { version: updaterView.version || '' });
+        hideUpdaterPill();
+        closeUpdaterModal();
+    } catch (error) {
+        showToast(i18nText('updater.preferenceFailed', { error: diagnosticErrorText(error) }), 'error');
+    }
+}
+
+async function skipUpdaterVersion() {
+    if (!updaterView?.version) return;
+    try {
+        await invoke('skip_update_version', { version: updaterView.version });
+        hideUpdaterPill();
+        closeUpdaterModal();
+        updaterView = null;
+    } catch (error) {
+        showToast(i18nText('updater.preferenceFailed', { error: diagnosticErrorText(error) }), 'error');
+    }
+}
+
+btnCloseUpdater?.addEventListener('click', closeUpdaterModal);
+updaterModal?.addEventListener('click', event => {
+    if (event.target === updaterModal) closeUpdaterModal();
+});
+document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && updaterModal?.classList.contains('is-open')) {
+        closeUpdaterModal();
+    }
+});
+updatePill?.addEventListener('click', () => {
+    if (updaterView) openUpdaterModal(updaterView);
+});
+menuCheckUpdate?.addEventListener('click', () => void runUpdaterCheck(true));
+btnUpdatePrimary?.addEventListener('click', runUpdaterPrimaryAction);
+btnUpdateSnooze?.addEventListener('click', () => void snoozeUpdater());
+btnUpdateSkip?.addEventListener('click', () => void skipUpdaterVersion());
+btnUpdateCopyDiagnostic?.addEventListener('click', () => void copyUpdaterDiagnostic());
+btnUpdateWebsite?.addEventListener('click', () => {
+    void openManualUpdaterUrl('https://nexfilm.tech');
+});
+btnUpdateGitHub?.addEventListener('click', () => {
+    void openManualUpdaterUrl('https://github.com/BillyDu-TJ/NexFilm/releases');
+});
+
+listen('update_download_progress', event => {
+    const payload = event.payload || {};
+    const version = payload.version || updaterView?.version || '';
+    const percent = Math.max(0, Math.min(100, Number(payload.percent) || 0));
+    if (!updaterView) updaterView = { mode: 'downloading', version, percent };
+    if (updaterView.mode === 'downloading') {
+        updaterView.percent = percent;
+        if (updaterModal.classList.contains('is-open')) renderUpdaterModal();
+    }
+    setUpdaterPill('downloading', { version, percent });
+});
+
+listen('update_ready', event => {
+    const version = event.payload?.version || updaterView?.version || '';
+    updaterView = {
+        ...(updaterView || {}),
+        mode: 'ready',
+        version,
+        percent: 100,
+        busy: false,
+    };
+    setUpdaterPill('ready', { version });
+    openUpdaterModal(updaterView);
+});
+
+listen('update_failed', event => {
+    const payload = event.payload || {};
+    updaterView = {
+        ...(updaterView || {}),
+        mode: 'error',
+        version: payload.version || updaterView?.version || '',
+        error: payload.error || i18nText('updater.unknownError'),
+        errorStage: payload.stage || 'check',
+        busy: false,
+    };
+    setUpdaterPill('error', {});
+    openUpdaterModal(updaterView);
+});
+
+listen('update_install_started', () => {
+    if (!updaterView) return;
+    updaterView.mode = 'installing';
+    renderUpdaterModal();
+});
+
+async function initializeUpdaterUi() {
+    const version = await getAppVersion();
+    if (version) {
+        updaterCurrentVersion = version;
+        if (appVersionLabel) appVersionLabel.textContent = `v${version}`;
+    }
+    setTimeout(() => void runUpdaterCheck(false), 3000);
+}
 
 function deleteDetailStageProgramsAndVaos() {
     if (gl && !gl.isContextLost()) {
