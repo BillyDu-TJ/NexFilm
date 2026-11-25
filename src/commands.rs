@@ -5057,28 +5057,52 @@ fn fixed_roll_density_mapping(state: &PipelineState) -> Option<RenderMapping> {
 
 /// Learn the Roll's white point once and reuse it for every frame, so the whole
 /// Roll keeps a single fixed mapping instead of per-frame auto exposure.
-fn record_roll_highlight_fraction(state: &EngineState, roll_id: &str, fraction: f32) {
+async fn record_roll_highlight_fraction(state: &EngineState, roll_id: &str, fraction: f32) {
+    if let Err(error) =
+        record_roll_highlight_fraction_with(state, roll_id, fraction, persist_roll_snapshot_async)
+            .await
+    {
+        eprintln!("[Roll Persistence] Could not save Roll white point: {error}");
+    }
+}
+
+async fn record_roll_highlight_fraction_with<F, Fut>(
+    state: &EngineState,
+    roll_id: &str,
+    fraction: f32,
+    persist: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(Vec<Roll>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Roll>, String>>,
+{
     if !fraction.is_finite() {
-        return;
+        return Ok(false);
     }
     let fraction = fraction.clamp(ROLL_HIGHLIGHT_FLOOR, ROLL_HIGHLIGHT_CEILING);
-    let mut rolls = write_lock(&state.rolls);
+    let _mutation = state.roll_mutation.lock().await;
+    let mut rolls = read_lock(&state.rolls).clone();
     let Some(roll) = rolls.iter_mut().find(|roll| roll.roll_id == roll_id) else {
-        return;
+        return Ok(false);
     };
     if roll
         .density_anchors
         .highlight_fraction
         .is_some_and(|current| (current - fraction).abs() < 1.0e-4)
     {
-        return;
+        return Ok(false);
     }
     roll.density_anchors.highlight_fraction = Some(fraction);
-    let snapshot = rolls.clone();
-    drop(rolls);
-    if let Ok(connection) = persistence::open_connection() {
-        let mut connection = connection;
-        let _ = persistence::save_rolls(&mut connection, &snapshot);
+    let memory_snapshot = rolls.clone();
+    match persist(rolls).await {
+        Ok(updated) => {
+            *write_lock(&state.rolls) = updated;
+            Ok(true)
+        }
+        Err(error) => {
+            *write_lock(&state.rolls) = memory_snapshot;
+            Err(error)
+        }
     }
 }
 
@@ -8740,11 +8764,12 @@ async fn import_images_with_guard(
                         return Ok(None);
                     }
                     persist_roll_snapshot(&updated)?;
+                    update_rolls_compatibility_mirror(&updated);
                     *write_lock(&state.rolls) = updated.clone();
                     Ok(Some(updated))
                 })();
                 match cleanup {
-                    Ok(Some(updated)) => update_rolls_compatibility_mirror(&updated),
+                    Ok(Some(_)) => {}
                     Ok(None) => {}
                     Err(error) => {
                         eprintln!("[Import Consumer] Failed to reconcile roll metadata: {error}");
@@ -9734,11 +9759,17 @@ pub async fn get_roll_previews(
     roll_id: String,
     state: State<'_, EngineState>,
 ) -> Result<Vec<String>, String> {
-    let rolls = read_lock(&state.rolls);
-    if let Some(roll) = rolls.iter().find(|r| r.roll_id == roll_id) {
-        return Ok(collect_roll_previews(roll, &state, 8));
-    }
-    Ok(Vec::new())
+    Ok(collect_roll_previews_by_id(&state, &roll_id, 8))
+}
+
+fn collect_roll_previews_by_id(state: &EngineState, roll_id: &str, limit: usize) -> Vec<String> {
+    let roll = read_lock(&state.rolls)
+        .iter()
+        .find(|roll| roll.roll_id == roll_id)
+        .cloned();
+    roll.as_ref()
+        .map(|roll| collect_roll_previews(roll, state, limit))
+        .unwrap_or_default()
 }
 
 fn collect_roll_previews(roll: &Roll, state: &EngineState, limit: usize) -> Vec<String> {
@@ -10532,17 +10563,37 @@ pub async fn switch_active_image(
 
     let persisted_roll_id = roll_id.clone();
     let persisted_file_path = file_path.clone();
-    let persisted = tokio::task::spawn_blocking(move || {
+    let (persisted, profiles) = tokio::task::spawn_blocking(move || {
         let connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open state database: {error}"))?;
-        load_image_state_from_connection(&connection, &persisted_roll_id, &persisted_file_path)?
-            .ok_or_else(|| "Persisted image state is missing".to_string())
+        let persisted = load_image_state_from_connection(
+            &connection,
+            &persisted_roll_id,
+            &persisted_file_path,
+        )?
+        .ok_or_else(|| "Persisted image state is missing".to_string())?;
+        let profiles =
+            load_calibration_profile_views_from_connection(&connection).unwrap_or_default();
+        Ok::<_, String>((persisted, profiles))
     })
     .await
     .map_err(|error| format!("State-loading worker failed: {error}"))??;
 
     let (_, params, geom, base_color, pipeline_state) = persisted;
     ensure_current_development_generation(&epoch, generation)?;
+
+    // Establish the global lock order before touching an item: Roll metadata
+    // is copied first and every database read has already completed. Holding
+    // an item write lock while waiting for `state.rolls` is the reverse edge
+    // that turned concurrent preview reads into a three-way deadlock.
+    let roll = state
+        .rolls
+        .read()
+        .map_err(|error| error.to_string())?
+        .iter()
+        .find(|roll| roll.roll_id == roll_id)
+        .cloned();
+
     let mut item = item_arc.write().map_err(|error| error.to_string())?;
     ensure_current_development_generation(&epoch, generation)?;
     if item.roll_id != roll_id || item.file_path != file_path {
@@ -10567,12 +10618,6 @@ pub async fn switch_active_image(
     // Return the current resolved capability, not the persisted request. This
     // keeps UI caches and every processing entry point on the resolver's
     // authoritative contract after a Profile or density-anchor change.
-    let profiles = load_calibration_profile_views().unwrap_or_default();
-    let roll = state
-        .rolls
-        .read()
-        .ok()
-        .and_then(|rolls| rolls.iter().find(|roll| roll.roll_id == roll_id).cloned());
     let resolution = resolve_image_pipeline(
         &item.pipeline_state,
         roll.as_ref(),
@@ -10589,6 +10634,7 @@ pub async fn switch_active_image(
     clear_retired_legacy_domain(&mut resolved_state);
     item.runtime_pipeline_state = Some(resolved_state.clone());
 
+    ensure_current_development_generation(&epoch, generation)?;
     *state.active_id.write().map_err(|e| e.to_string())? = Some(id.clone());
     Ok(ActiveImageState {
         params: item.params.clone(),
@@ -11188,7 +11234,7 @@ pub async fn analyze_proxy_base_color(
             });
         if roll_unmeasured {
             if let Some(fraction) = frame_highlight {
-                record_roll_highlight_fraction(&state, &item_roll_id, fraction);
+                record_roll_highlight_fraction(&state, &item_roll_id, fraction).await;
             }
         }
     }
@@ -11933,7 +11979,7 @@ pub async fn auto_invert_roll(
                 .flatten()
         });
         if let Some(fraction) = cached.filter(|value| value.is_finite()) {
-            record_roll_highlight_fraction(&state, &roll_id, fraction);
+            record_roll_highlight_fraction(&state, &roll_id, fraction).await;
             roll_anchors.highlight_fraction =
                 Some(fraction.clamp(ROLL_HIGHLIGHT_FLOOR, ROLL_HIGHLIGHT_CEILING));
         }
@@ -12149,7 +12195,7 @@ pub async fn calibrate_roll_highlight_fraction(
     state.roll_batch_cancellations.remove(&roll_id);
     let fraction = result?;
     if let Some(fraction) = fraction {
-        record_roll_highlight_fraction(&state, &roll_id, fraction);
+        record_roll_highlight_fraction(&state, &roll_id, fraction).await;
     }
     Ok(fraction)
 }
@@ -17158,7 +17204,13 @@ fn calibration_profile_view(mut profile: CalibrationConfigProfile) -> Calibratio
 fn load_calibration_profile_views() -> Result<Vec<CalibrationProfileView>, String> {
     let connection = persistence::open_connection()
         .map_err(|error| format!("Failed to open calibration database: {error}"))?;
-    let profiles = persistence::load_calibration_profiles(&connection)
+    load_calibration_profile_views_from_connection(&connection)
+}
+
+fn load_calibration_profile_views_from_connection(
+    connection: &rusqlite::Connection,
+) -> Result<Vec<CalibrationProfileView>, String> {
+    let profiles = persistence::load_calibration_profiles(connection)
         .map_err(|error| format!("Failed to load calibration profiles: {error}"))?;
     Ok(profiles
         .into_iter()
@@ -17170,7 +17222,7 @@ fn load_calibration_profile_views() -> Result<Vec<CalibrationProfileView>, Strin
                     .as_deref()
                     .map(|session_id| {
                         persistence::calibration_session_matches(
-                            &connection,
+                            connection,
                             session_id,
                             &profile.profile_id,
                             &profile.payload.payload_digest,
@@ -20546,21 +20598,70 @@ fn migrate_legacy_loose_roll(
     Ok(true)
 }
 
+fn backup_corrupt_legacy_rolls(path: &Path) -> Option<PathBuf> {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let backup = path.with_file_name(format!("rolls.corrupt.{timestamp}.json"));
+    match std::fs::rename(path, &backup) {
+        Ok(()) => Some(backup),
+        Err(error) => {
+            eprintln!(
+                "[Roll Persistence] Failed to back up corrupt {}: {error}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+fn read_legacy_rolls_mirror(path: &Path) -> Vec<Roll> {
+    match std::fs::read_to_string(path) {
+        Ok(json) => match serde_json::from_str::<Vec<Roll>>(&json) {
+            Ok(rolls) => rolls,
+            Err(error) => {
+                eprintln!(
+                    "[Roll Persistence] Ignoring corrupt compatibility mirror {}: {error}",
+                    path.display()
+                );
+                if let Some(backup) = backup_corrupt_legacy_rolls(path) {
+                    eprintln!(
+                        "[Roll Persistence] Corrupt compatibility mirror moved to {}",
+                        backup.display()
+                    );
+                }
+                Vec::new()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            eprintln!(
+                "[Roll Persistence] Could not read compatibility mirror {}: {error}",
+                path.display()
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn load_legacy_rolls_for_startup(
+    connection: &rusqlite::Connection,
+    path: &Path,
+) -> Result<Vec<Roll>, String> {
+    if persistence::rolls_json_mirror_is_migrated(connection)
+        .map_err(|error| format!("Failed to read roll migration status: {error}"))?
+    {
+        return Ok(Vec::new());
+    }
+    Ok(read_legacy_rolls_mirror(path))
+}
+
 pub fn load_all_rolls(state: &crate::app_state::EngineState) -> Result<(), String> {
     let mut connection = persistence::open_connection()
         .map_err(|error| format!("Failed to open roll database: {error}"))?;
     let legacy_path = persistence::data_file("rolls.json");
-    let legacy_rolls = match std::fs::read_to_string(&legacy_path) {
-        Ok(json) => serde_json::from_str::<Vec<Roll>>(&json)
-            .map_err(|error| format!("Failed to parse {}: {error}", legacy_path.display()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => {
-            return Err(format!(
-                "Failed to read legacy roll metadata from {}: {error}",
-                legacy_path.display()
-            ))
-        }
-    };
+    let legacy_rolls = load_legacy_rolls_for_startup(&connection, &legacy_path)?;
     persistence::migrate_legacy_rolls_if_empty(&mut connection, &legacy_rolls)
         .map_err(|error| format!("Failed to migrate legacy roll metadata: {error}"))?;
     let mut rolls = persistence::load_rolls(&connection)
@@ -20570,6 +20671,294 @@ pub fn load_all_rolls(state: &crate::app_state::EngineState) -> Result<(), Strin
     }
     *state.rolls.write().map_err(|error| error.to_string())? = rolls;
     Ok(())
+}
+
+#[cfg(test)]
+mod phase_a_startup_tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("phase-a-tests")
+            .join(format!(
+                "{name}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn remove_test_dir(dir: &Path) {
+        for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_legacy_mirror_is_backed_up_and_treated_as_empty() {
+        let dir = test_dir("corrupt-rolls");
+        let path = dir.join("rolls.json");
+        std::fs::write(&path, r#"{"truncated":"#).unwrap();
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+
+        let rolls = load_legacy_rolls_for_startup(&connection, &path).unwrap();
+
+        assert!(rolls.is_empty());
+        assert!(!path.exists());
+        assert!(std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("rolls.corrupt.")));
+        remove_test_dir(&dir);
+    }
+
+    #[test]
+    fn migrated_database_does_not_read_or_touch_a_corrupt_mirror() {
+        let dir = test_dir("migrated-corrupt-rolls");
+        let path = dir.join("rolls.json");
+        let corrupt = r#"{"truncated":"#;
+        std::fs::write(&path, corrupt).unwrap();
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        connection
+            .execute(
+                "INSERT INTO app_metadata (key, value) VALUES ('rolls_json_migrated', '1')",
+                [],
+            )
+            .unwrap();
+
+        let rolls = load_legacy_rolls_for_startup(&connection, &path).unwrap();
+
+        assert!(rolls.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+        remove_test_dir(&dir);
+    }
+}
+
+#[cfg(test)]
+mod phase_a_lock_order_tests {
+    use super::*;
+    use crate::app_state::GeometryState;
+    use std::sync::{mpsc, Arc, Barrier, Mutex};
+    use std::time::Duration;
+
+    fn test_roll() -> Roll {
+        Roll {
+            roll_id: "roll-a".into(),
+            date: String::new(),
+            format: "135".into(),
+            film_stock: String::new(),
+            camera: String::new(),
+            notes: "lock-order".into(),
+            image_paths: vec!["first.dng".into(), "second.dng".into()],
+            density_anchors: Default::default(),
+            calibration_profile_id: None,
+            scanner_profile_id: None,
+        }
+    }
+
+    fn insert_lock_test_item(state: &EngineState, id: &str, path: &str) {
+        state.items.insert(
+            id.to_string(),
+            Arc::new(RwLock::new(FilmItem {
+                id: id.to_string(),
+                roll_id: "roll-a".to_string(),
+                file_path: path.to_string(),
+                embedded_thumbnail_base64: format!("thumb-{id}"),
+                rendered_thumbnail_base64: Some(format!("rendered-{id}")),
+                original_proxy: None,
+                proxy_image: None,
+                prophoto_estimate_proxy: None,
+                relative_transmission_proxy: None,
+                relative_transmission_quality: None,
+                pristine_proxy: None,
+                base_color: BaseColor::default(),
+                runtime_pipeline_state: None,
+                runtime_density_provenance: None,
+                runtime_pipeline_key: None,
+                runtime_frame_base: None,
+                runtime_frame_highlight: None,
+                pipeline_state: PipelineState::default(),
+                params: TuningParams::default(),
+                geom: GeometryState::default(),
+                is_loose: false,
+                in_library: true,
+            })),
+        );
+    }
+
+    #[test]
+    fn active_image_switch_reads_roll_metadata_before_locking_the_item() {
+        let source = include_str!("commands.rs");
+        let start = source
+            .find("pub async fn switch_active_image(")
+            .expect("switch_active_image is missing");
+        let end = source[start..]
+            .find("pub async fn prepare_proxy(")
+            .map(|offset| start + offset)
+            .expect("prepare_proxy is missing");
+        let body = &source[start..end];
+        let roll_read = body.find(".rolls").expect("Roll metadata read is missing");
+        let item_write = body
+            .find("item_arc.write()")
+            .expect("Item write lock is missing");
+        assert!(
+            roll_read < item_write,
+            "Roll metadata must be copied before the item write lock"
+        );
+        assert!(
+            !body[item_write..].contains("load_calibration_profile_views"),
+            "Database profile loading must finish before the item write lock"
+        );
+    }
+
+    #[test]
+    fn roll_white_point_updates_serialize_through_roll_mutation() {
+        let source = include_str!("commands.rs");
+        let start = source
+            .find("async fn record_roll_highlight_fraction_with(")
+            .expect("record_roll_highlight_fraction is missing");
+        let tail = &source[start..];
+        let body = &tail[..tail
+            .find("\n}\n")
+            .expect("record_roll_highlight_fraction body is incomplete")];
+        let mutation = body
+            .find("roll_mutation.lock().await")
+            .expect("Roll mutation lock is missing");
+        let rolls = body
+            .find("read_lock(&state.rolls)")
+            .expect("Roll snapshot read is missing");
+        let persist = body
+            .find("persist_roll_snapshot_async")
+            .expect("Roll persistence call is missing");
+        assert!(mutation < rolls && rolls < persist);
+    }
+
+    #[test]
+    fn switch_preview_and_roll_write_contention_completes_without_deadlock() {
+        let state = Arc::new(EngineState::new());
+        insert_lock_test_item(&state, "frame-a", "first.dng");
+        insert_lock_test_item(&state, "frame-b", "second.dng");
+        write_lock(&state.rolls).push(test_roll());
+        let item_arc = state.items.get("frame-a").unwrap().clone();
+
+        let barrier = Arc::new(Barrier::new(4));
+        let (finished_tx, finished_rx) = mpsc::channel();
+
+        let switch_state = state.clone();
+        let switch_item = item_arc.clone();
+        let switch_barrier = barrier.clone();
+        let switch_done = finished_tx.clone();
+        std::thread::spawn(move || {
+            switch_barrier.wait();
+            for index in 0..600 {
+                let roll_exists = {
+                    let rolls = read_lock(&switch_state.rolls);
+                    rolls.iter().any(|roll| roll.roll_id == "roll-a")
+                };
+                assert!(roll_exists);
+                {
+                    let mut item = write_lock(&switch_item);
+                    item.geom.angle = (index % 11) as f32 * 0.01;
+                }
+                *write_lock(&switch_state.active_id) = Some("frame-a".to_string());
+                std::thread::yield_now();
+            }
+            let _ = switch_done.send("switch");
+        });
+
+        let preview_state = state.clone();
+        let preview_barrier = barrier.clone();
+        let preview_done = finished_tx.clone();
+        std::thread::spawn(move || {
+            preview_barrier.wait();
+            for _ in 0..600 {
+                let previews = collect_roll_previews_by_id(&preview_state, "roll-a", 8);
+                assert_eq!(previews.len(), 2);
+                std::thread::yield_now();
+            }
+            let _ = preview_done.send("preview");
+        });
+
+        let writer_state = state.clone();
+        let writer_barrier = barrier.clone();
+        let writer_done = finished_tx.clone();
+        std::thread::spawn(move || {
+            writer_barrier.wait();
+            for index in 0..300 {
+                let mut rolls = write_lock(&writer_state.rolls);
+                rolls[0].notes = format!("write-{index}");
+                std::thread::yield_now();
+            }
+            let _ = writer_done.send("writer");
+        });
+
+        barrier.wait();
+        for _ in 0..3 {
+            finished_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("concurrent switch/preview/write path deadlocked");
+        }
+        assert_eq!(read_lock(&state.rolls)[0].roll_id, "roll-a");
+    }
+
+    #[test]
+    fn concurrent_white_point_updates_are_not_lost() {
+        let state = Arc::new(EngineState::new());
+        write_lock(&state.rolls).push(test_roll());
+        let persisted = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let (finished_tx, finished_rx) = mpsc::channel();
+
+        for fraction in [0.50_f32, 0.62, 0.74, 0.86] {
+            let state = state.clone();
+            let persisted = persisted.clone();
+            let finished_tx = finished_tx.clone();
+            std::thread::spawn(move || {
+                let result = tauri::async_runtime::block_on(record_roll_highlight_fraction_with(
+                    &state,
+                    "roll-a",
+                    fraction,
+                    move |rolls| {
+                        let stored = rolls[0].density_anchors.highlight_fraction.unwrap();
+                        persisted.lock().unwrap().push(stored);
+                        async move { Ok(rolls) }
+                    },
+                ));
+                assert_eq!(result, Ok(true));
+                let _ = finished_tx.send(());
+            });
+        }
+
+        for _ in 0..4 {
+            finished_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("white-point updates deadlocked");
+        }
+        let mut stored = persisted.lock().unwrap().clone();
+        stored.sort_by(|left, right| left.total_cmp(right));
+        assert_eq!(stored.len(), 4);
+        for (actual, expected) in stored.iter().zip([0.50_f32, 0.62, 0.74, 0.86]) {
+            assert!((actual - expected).abs() < 1.0e-5);
+        }
+        let rolls = read_lock(&state.rolls);
+        assert_eq!(rolls.len(), 1);
+        assert_eq!(rolls[0].notes, "lock-order");
+        assert!(rolls[0]
+            .density_anchors
+            .highlight_fraction
+            .is_some_and(|value| [0.50_f32, 0.62, 0.74, 0.86]
+                .iter()
+                .any(|expected| (value - expected).abs() < 1.0e-5)));
+    }
 }
 
 #[tauri::command]

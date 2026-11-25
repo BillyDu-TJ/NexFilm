@@ -11,16 +11,16 @@
     <link rel="stylesheet" href="reference.css">
     <script>
         window.addEventListener('error', function(event) {
-            const err = document.createElement('div');
-            err.style.cssText = 'position:fixed;top:10px;left:10px;z-index:9999;background:red;color:white;padding:10px;font-size:14px;';
-            err.textContent = "JS Error: " + event.message + " at line " + event.lineno;
-            document.body.appendChild(err);
+            console.error('[NexFilm UI] Uncaught error', {
+                message: event.message,
+                source: event.filename,
+                line: event.lineno,
+                column: event.colno,
+                error: event.error,
+            });
         });
         window.addEventListener('unhandledrejection', function(event) {
-            const err = document.createElement('div');
-            err.style.cssText = 'position:fixed;top:60px;left:10px;z-index:9999;background:orange;color:white;padding:10px;font-size:14px;';
-            err.textContent = "Promise Error: " + event.reason;
-            document.body.appendChild(err);
+            console.error('[NexFilm UI] Unhandled promise rejection', event.reason);
         });
     </script>
 </head>

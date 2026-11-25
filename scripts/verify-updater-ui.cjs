@@ -320,7 +320,12 @@ async function main() {
         assert.equal(injection.xss, false);
         assert.equal(injection.linkActionsHidden, true);
         assert.equal(injection.linkActionsDisplay, 'none');
-        assert.equal(injection.primaryJustify, 'flex-end');
+        // Chromium versions report the same resolved alignment as either the
+        // flex keyword or the newer flow-relative computed value.
+        assert.ok(
+            ['flex-end', 'flow-end'].includes(injection.primaryJustify),
+            `Unexpected updater footer alignment: ${injection.primaryJustify}`
+        );
 
         const downloadRace = await evaluate(`(() => {
             updaterView = {

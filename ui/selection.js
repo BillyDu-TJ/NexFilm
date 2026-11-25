@@ -30,5 +30,27 @@
         return { selectedIds: Array.from(selected), anchorId: targetId };
     }
 
-    return { updateRangeSelection };
+    function getViewSelectableIds({
+        currentView,
+        libraryItemIds = [],
+        historyRollId = null,
+        historyItemIds = [],
+        developFilmstripItemIds = [],
+        activeId = null,
+    }) {
+        if (currentView === 'library') {
+            return new Set(libraryItemIds.filter(Boolean));
+        }
+        if (currentView === 'history' && historyRollId) {
+            return new Set(historyItemIds.filter(Boolean));
+        }
+        if (currentView === 'develop') {
+            const selected = new Set(developFilmstripItemIds.filter(Boolean));
+            if (activeId) selected.add(activeId);
+            return selected;
+        }
+        return new Set();
+    }
+
+    return { updateRangeSelection, getViewSelectableIds };
 });

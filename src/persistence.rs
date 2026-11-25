@@ -6,8 +6,12 @@ use crate::app_state::{
 use crate::scanner_profile::{ScannerInputProfile, ScannerProfileRecord};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static ATOMIC_FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub const DATABASE_PATH: &str = "nexfilm_user.db";
 pub const LEGACY_MATH_VERSION: i64 = 3;
@@ -1239,15 +1243,7 @@ pub fn migrate_legacy_rolls_if_empty(
     connection: &mut Connection,
     legacy_rolls: &[Roll],
 ) -> rusqlite::Result<bool> {
-    let already_migrated = connection
-        .query_row(
-            "SELECT 1 FROM app_metadata WHERE key = 'rolls_json_migrated'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()?
-        .unwrap_or(false);
-    if already_migrated {
+    if rolls_json_mirror_is_migrated(connection)? {
         return Ok(false);
     }
 
@@ -1263,6 +1259,17 @@ pub fn migrate_legacy_rolls_if_empty(
     )?;
     transaction.commit()?;
     Ok(migrated)
+}
+
+pub fn rolls_json_mirror_is_migrated(connection: &Connection) -> rusqlite::Result<bool> {
+    connection
+        .query_row(
+            "SELECT 1 FROM app_metadata WHERE key = 'rolls_json_migrated'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map(|value| value.unwrap_or(false))
 }
 
 pub fn delete_rolls_and_states(
@@ -1380,10 +1387,96 @@ pub fn relocate_roll_paths(
 }
 
 pub fn write_rolls_compatibility_mirror(rolls: &[Roll]) -> Result<(), String> {
+    write_rolls_compatibility_mirror_to(&data_file("rolls.json"), rolls)
+}
+
+fn write_rolls_compatibility_mirror_to(path: &Path, rolls: &[Roll]) -> Result<(), String> {
     let json = serde_json::to_string_pretty(rolls)
         .map_err(|error| format!("Failed to serialize rolls: {error}"))?;
-    std::fs::write(data_file("rolls.json"), json)
+    write_file_atomically(path, json.as_bytes())
         .map_err(|error| format!("Failed to update rolls.json compatibility mirror: {error}"))
+}
+
+fn unique_temporary_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{}.{}", std::process::id(), nanos)
+}
+
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let _write_guard = ATOMIC_FILE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "rolls.json".into());
+    let temporary = parent.join(format!(".{file_name}.{}.tmp", unique_temporary_suffix()));
+
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file_atomically(&temporary, path)
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn replace_file_atomically(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "Kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            existing_file_name: *const u16,
+            new_file_name: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+
+    let source = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let target = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let moved = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            target.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomically(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::rename(source, target)
 }
 
 pub const DATABASE_BACKUP_PREFIX: &str = "nexfilm_user-pre-v";
@@ -2297,6 +2390,85 @@ mod tests {
         )
         .unwrap());
         assert_eq!(load_rolls(&connection).unwrap()[0].roll_id, "roll-a");
+    }
+
+    #[test]
+    fn compatibility_mirror_replacement_is_complete_and_leaves_no_temporary_file() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("phase-a-tests")
+            .join(format!("rolls-mirror-{}", unique_temporary_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rolls.json");
+
+        write_file_atomically(&path, br#"{"version":1,"body":"first"}"#).unwrap();
+        write_file_atomically(&path, br#"{"version":1,"body":"second"}"#).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"version":1,"body":"second"}"#
+        );
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect::<Vec<_>>();
+        assert!(
+            leftovers.is_empty(),
+            "temporary files remained: {leftovers:?}"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_compatibility_mirror_writes_never_leave_a_partial_file() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("phase-a-tests")
+            .join(format!("rolls-concurrent-{}", unique_temporary_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rolls.json");
+        let payloads = (0..4)
+            .map(|writer| {
+                format!(
+                    r#"{{"writer":{writer},"body":"{}"}}"#,
+                    "x".repeat(16 * 1024)
+                )
+            })
+            .collect::<Vec<_>>();
+        write_file_atomically(&path, payloads[0].as_bytes()).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(payloads.len()));
+        let handles = payloads
+            .iter()
+            .cloned()
+            .map(|payload| {
+                let barrier = barrier.clone();
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..12 {
+                        write_file_atomically(&path, payload.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let final_payload = std::fs::read_to_string(&path).unwrap();
+        assert!(payloads.contains(&final_payload));
+        assert!(std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|entry| !entry.file_name().to_string_lossy().ends_with(".tmp")));
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

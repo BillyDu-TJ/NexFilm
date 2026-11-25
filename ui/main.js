@@ -41,7 +41,7 @@ const {
 } = window.NexFilmHistogram;
 const { finiteNumber, clampRangeValue, resetRangeValue, getWheelRangeValue } = window.NexFilmRangeMath;
 const { cloneSettingsValue, createCopyPayload, mergeCopyPayload } = window.NexFilmSettingsCopy;
-const { updateRangeSelection } = window.NexFilmSelection;
+const { updateRangeSelection, getViewSelectableIds } = window.NexFilmSelection;
 const {
     normalizeWheelDelta,
     horizontalWheelDelta,
@@ -582,9 +582,12 @@ function getScopeWarningMask() {
 let allLibraryItems = [];
 const itemIndex = new Map();
 const liveThumbnailById = new Map();
+let currentView = 'library'; // library | develop | calibration | history
 let selectedLibraryIds = new Set();
 let lastSelectedLibraryId = null;
 let lastSelectionScope = null;
+let currentHistoryRollItemIds = new Set();
+let currentDevelopFilmstripItemIds = new Set();
 let isDensityReferenceSelectionMode = false;
 let densityCalibrationDraft = null;
 let activeDensitySampleKind = null;
@@ -681,7 +684,9 @@ function forgetRollItems(rollIds) {
 
 function getImageDeletionTargets(ids) {
     const targets = new Map();
+    const selectable = pruneImageSelectionToCurrentView();
     for (const id of ids || []) {
+        if (!selectable.has(id)) continue;
         const item = findKnownItem(id);
         if (!item || item.status === 'importing' || !item.file_path) continue;
         const target = {
@@ -763,6 +768,72 @@ function uniqueItemsByPath(items) {
         byPath.set(key, preferNew ? { ...existing, ...item } : { ...item, ...existing });
     });
     return [...byPath.values(), ...noPath];
+}
+
+function clearImageSelection() {
+    selectedLibraryIds.clear();
+    lastSelectedLibraryId = null;
+    lastSelectionScope = null;
+}
+
+function getLibraryVisibleItems(sourceItems = allLibraryItems) {
+    const visible = uniqueItemsByPath(sourceItems);
+    return activeImportViewPaths
+        ? visible.filter(item => activeImportViewPaths.includes(normalizePath(item.file_path)))
+        : visible;
+}
+
+function getDevelopFilmstripItems(sourceItems = null) {
+    const items = uniqueItemsByPath(
+        sourceItems || [...allLibraryItems, ...itemIndex.values()]
+    );
+    if (currentRollViewId && isRollEditing) {
+        const currentRoll = allRolls.find(roll => roll.roll_id === currentRollViewId);
+        if (currentRoll) {
+            const rollPaths = new Set(currentRoll.image_paths.map(normalizePath));
+            return uniqueItemsByPath(items.filter(item =>
+                item.roll_id === currentRollViewId
+                && rollPaths.has(normalizePath(item.file_path))
+            ));
+        }
+        return uniqueItemsByPath(items.filter(item => item.roll_id === currentRollViewId));
+    }
+    if (currentImportSessionPaths) {
+        return uniqueItemsByPath(items.filter(item =>
+            currentImportSessionPaths.includes(normalizePath(item.file_path))
+        ));
+    }
+    return uniqueItemsByPath(items.filter(item =>
+        item.roll_id === null || item.roll_id === 'LOOSE_DEFAULT'
+    ));
+}
+
+function getSelectableIdsForCurrentView() {
+    const developFilmstripItemIds = new Set();
+    if (currentView === 'develop') {
+        currentDevelopFilmstripItemIds.forEach(id => developFilmstripItemIds.add(id));
+        getDevelopFilmstripItems().forEach(item => developFilmstripItemIds.add(item.id));
+    }
+    return getViewSelectableIds({
+        currentView,
+        libraryItemIds: getLibraryVisibleItems().map(item => item.id),
+        historyRollId: historyRollViewId,
+        historyItemIds: [...currentHistoryRollItemIds],
+        developFilmstripItemIds: [...developFilmstripItemIds],
+        activeId,
+    });
+}
+
+function pruneImageSelectionToCurrentView() {
+    const selectable = getSelectableIdsForCurrentView();
+    const next = new Set([...selectedLibraryIds].filter(id => selectable.has(id)));
+    if (next.size !== selectedLibraryIds.size) {
+        selectedLibraryIds = next;
+        if (lastSelectedLibraryId && !selectedLibraryIds.has(lastSelectedLibraryId)) {
+            lastSelectedLibraryId = null;
+        }
+    }
+    return selectable;
 }
 
 function appendMissingSourceBadge(container, item, onActivate = null) {
@@ -909,6 +980,7 @@ function setDevelopInspectorCalibrationLocked(locked) {
 }
 
 function updateLibrarySelectionUI() {
+    pruneImageSelectionToCurrentView();
     const selectedTargets = getImageDeletionTargets(selectedLibraryIds);
     librarySelectionCount.textContent = i18nText('library.selectedCount', { count: selectedLibraryIds.size });
     if (selectedLibraryIds.size > 0) {
@@ -966,10 +1038,12 @@ function updateRollDeletionUI() {
 }
 
 btnSelectAll.addEventListener('click', () => {
-    allLibraryItems.forEach(item => {
-        if (isDensityReferenceSelectionMode
-            && (item.status === 'importing' || item.file_missing)) return;
-        selectedLibraryIds.add(item.id);
+    const selectable = getSelectableIdsForCurrentView();
+    selectable.forEach(id => {
+        const item = findKnownItem(id);
+        if (!item) return;
+        if (isDensityReferenceSelectionMode && (item.status === 'importing' || item.file_missing)) return;
+        selectedLibraryIds.add(id);
     });
     lastSelectedLibraryId = null;
     lastSelectionScope = isDensityReferenceSelectionMode ? 'density-reference' : 'library';
@@ -1275,9 +1349,6 @@ densityCalibrationModal.addEventListener('keydown', event => {
     if (event.key === 'Escape') closeDensityCalibration();
 });
 
-// Routing
-let currentView = 'library'; // library | develop | calibration | history
-
 function clearNativeSelection(event) {
     if (event) event.preventDefault();
     window.getSelection()?.removeAllRanges();
@@ -1368,6 +1439,9 @@ function resetWorkingLibrary() {
 }
 
 function switchView(viewName) {
+    if (currentView !== viewName) {
+        clearImageSelection();
+    }
     currentView = viewName;
     if (viewName === 'library') {
         libraryViewNeedsRefresh = false;
@@ -1435,6 +1509,9 @@ function switchView(viewName) {
         // Re-enable UI if there's an active image (e.g., user switched away and came back)
         if (activeId) {
             enableUI();
+        }
+        if (activeId && hasProcessedActiveImage && activeProxyIsFull) {
+            revealPreviewCanvasIfReady(activeId, currentImageRequestToken);
         }
         requestDevelopLayoutSync();
         void renderDevelopCalibrationProfile();
@@ -1789,7 +1866,7 @@ async function requestRollDeletion(rollIds) {
         if (uniqueRollIds.includes(currentWorkingRollId)) {
             resetWorkingLibrary();
         }
-        if (deletedHistoryRoll) historyRollViewId = null;
+        if (deletedHistoryRoll) setHistoryRollDetail(null);
         allRolls = await invoke('get_rolls');
         await updateFilterSidebar();
         await renderLibraryAndFilmstrip();
@@ -2178,8 +2255,13 @@ function captureActiveCanvasThumbnail() {
             generation,
         };
         if (thumbnailPersistTimeout) clearTimeout(thumbnailPersistTimeout);
-        thumbnailPersistTimeout = setTimeout(async () => {
-            await flushPendingThumbnail();
+        thumbnailPersistTimeout = setTimeout(() => {
+            thumbnailPersistTimeout = null;
+            void flushPendingThumbnail().catch(error => {
+                if (!String(error).includes('STALE_DEVELOPMENT_OPERATION')) {
+                    console.error('Background thumbnail save failed', error);
+                }
+            });
         }, 1000);
         return true;
     } catch (e) {
@@ -5968,6 +6050,19 @@ function updateUIFromParams(params, geom) {
 let backendSyncTimeout = null;
 let pendingBackendSync = null;
 
+function discardPendingImageWrites() {
+    if (backendSyncTimeout) {
+        clearTimeout(backendSyncTimeout);
+        backendSyncTimeout = null;
+    }
+    if (thumbnailPersistTimeout) {
+        clearTimeout(thumbnailPersistTimeout);
+        thumbnailPersistTimeout = null;
+    }
+    pendingBackendSync = null;
+    pendingThumbnailPersist = null;
+}
+
 async function flushPendingBackendSync() {
     if (backendSyncTimeout) {
         clearTimeout(backendSyncTimeout);
@@ -6916,6 +7011,13 @@ let isRollEditing = false; // true only when Continue Editing (explicitly import
 let editingRollId = null;
 let currentImportSessionPaths = null;
 let activeImportViewPaths = null;
+
+function setHistoryRollDetail(rollId) {
+    historyRollViewId = rollId || null;
+    currentHistoryRollItemIds = new Set();
+    clearImageSelection();
+}
+
 const rollPreviewCache = new Map();
 const ROLL_PREVIEW_CACHE_MS = 15_000;
 let relocateRollPreview = null;
@@ -8159,10 +8261,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
         filmstripContainer.innerHTML = '';
         
         // --- Populate LIBRARY View (All Images) ---
-        const allVisibleLibraryItems = uniqueItemsByPath(allLibraryItems);
-        const libraryItems = activeImportViewPaths
-            ? allVisibleLibraryItems.filter(item => activeImportViewPaths.includes(normalizePath(item.file_path)))
-            : allVisibleLibraryItems;
+        const libraryItems = getLibraryVisibleItems();
         if (libraryItems.length === 0) {
             libraryEmpty.classList.remove('hidden');
             libraryGrid.classList.add('hidden');
@@ -8242,6 +8341,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                         )
                     ).filter(Boolean);
                     const historyItemIds = historyItems.map(item => item.id);
+                    currentHistoryRollItemIds = new Set(historyItemIds);
                     historyItems.forEach(existingItem => {
 
                         const libDiv = document.createElement('div');
@@ -8312,6 +8412,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                 }
             } else {
                 // Rolls Archive View
+                currentHistoryRollItemIds = new Set();
                 libraryRollsGrid.classList.remove('hidden');
                 historyInternalGrid.classList.add('hidden');
                 btnHistoryBack.classList.add('hidden');
@@ -8363,8 +8464,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                             updateRollDeletionUI();
                             void renderLibraryAndFilmstrip();
                         } else {
-                            historyRollViewId = roll.roll_id;
-                            selectedLibraryIds.clear();
+                            setHistoryRollDetail(roll.roll_id);
                             renderLibraryAndFilmstrip();
                         }
                     };
@@ -8440,25 +8540,9 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
         }
         
         // --- Populate DEVELOP Filmstrip ---
-        let filmstripItems = items;
-        if (currentRollViewId && isRollEditing) {
-            // Only show roll items in filmstrip when explicitly imported for editing (Continue Editing).
-            // History Films preview mode does NOT populate the filmstrip with roll items.
-            const currentRoll = allRolls.find(r => r.roll_id === currentRollViewId);
-            if (currentRoll) {
-                const rollPaths = new Set(currentRoll.image_paths.map(normalizePath));
-                filmstripItems = uniqueItemsByPath(items.filter(item =>
-                    item.roll_id === currentRollViewId && rollPaths.has(normalizePath(item.file_path))
-                ));
-            } else {
-                filmstripItems = uniqueItemsByPath(items.filter(item => item.roll_id === currentRollViewId));
-            }
-        } else if (currentImportSessionPaths) {
-            filmstripItems = uniqueItemsByPath(items.filter(item => currentImportSessionPaths.includes(normalizePath(item.file_path))));
-        } else {
-            filmstripItems = uniqueItemsByPath(items.filter(item => item.roll_id === null || item.roll_id === 'LOOSE_DEFAULT'));
-        }
+        const filmstripItems = getDevelopFilmstripItems(items);
         const filmstripItemIds = filmstripItems.map(item => item.id);
+        currentDevelopFilmstripItemIds = new Set(filmstripItemIds);
         const filmstripSelectionScope = `filmstrip:${currentRollViewId || 'loose'}`;
         filmstripItems.forEach(item => {
             const stripDiv = document.createElement('div');
@@ -8535,8 +8619,7 @@ document.getElementById('btn-promote-roll').addEventListener('click', async () =
 });
 
 document.getElementById('btn-history-back').addEventListener('click', () => {
-    historyRollViewId = null;
-    selectedLibraryIds.clear();
+    setHistoryRollDetail(null);
     renderLibraryAndFilmstrip();
 });
 
@@ -8753,6 +8836,13 @@ function publishThumbnailUpdate(id, thumbnail, { rendered = true } = {}) {
     return updated;
 }
 
+function showSwitchSaveWarning(error) {
+    if (!error) return;
+    showToast(i18nText('errors.switchSaveFailed', {
+        error: diagnosticErrorText(error),
+    }), 'warning');
+}
+
 async function selectImage(id, { force = false, skipSave = false } = {}) {
     if (activeId === id && !force) return;
     const myToken = ++currentImageRequestToken;
@@ -8766,6 +8856,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
     // full-resolution HDR sets alive across a frame switch creates avoidable
     // VRAM pressure on the same GPU that just replaced the preview texture.
     releasePreviewDetailTargets();
+    let outgoingSaveError = null;
     if (activeId && !activeFrameMissing) {
         try {
             await flushPendingBackendSync();
@@ -8779,9 +8870,13 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
             if (myToken !== currentImageRequestToken) return;
         } catch (error) {
             if (myToken !== currentImageRequestToken) return;
-            console.error("Failed to save the current image before switching", error);
-            showToast("Could not save the current image. The image was not switched.", "error");
-            return;
+            if (String(error).includes('STALE_DEVELOPMENT_OPERATION')) {
+                discardPendingImageWrites();
+            } else {
+                console.error("Failed to save the current image before switching", error);
+                outgoingSaveError = error;
+                discardPendingImageWrites();
+            }
         }
     }
     const generation = ++developOperationRevision;
@@ -8814,7 +8909,14 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
     btnAutoColor.disabled = true;
 
     try {
-        if (!activeFrameMissing) saveCurrentState(); // Save current state before switching
+        if (!activeFrameMissing) {
+            try {
+                saveCurrentState();
+            } catch (error) {
+                console.error('Failed to capture the outgoing edit state', error);
+                outgoingSaveError = outgoingSaveError || error;
+            }
+        }
 
         let state;
         try {
@@ -8855,6 +8957,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
                 canvasWrapper.style.height = '100%';
                 activeId = id;
                 activeFrameKeepsRollAnchorNegative = false;
+                showSwitchSaveWarning(outgoingSaveError);
                 btnDeleteDevelopImage.disabled = getImageDeletionTargets([activeId]).length === 0;
                 renderLibraryAndFilmstrip();
                 return;
@@ -8868,6 +8971,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
         document.getElementById('missing-file-ui').classList.remove('flex');
 
         activeId = id;
+        showSwitchSaveWarning(outgoingSaveError);
         btnDeleteDevelopImage.disabled = getImageDeletionTargets([activeId]).length === 0;
         activeProxyIsFull = false;
         hasProcessedActiveImage = false;
@@ -9226,10 +9330,9 @@ document.getElementById('btn-confirm-continue').addEventListener('click', async 
         allLibraryItems = uniqueItemsByPath(persistedItems);
         rememberItems(allLibraryItems);
         currentRollViewId = rollId;
-        historyRollViewId = rollId;
+        setHistoryRollDetail(rollId);
         isRollEditing = true;
         currentImportSessionPaths = null;
-        selectedLibraryIds.clear();
         const persistedPaths = new Set(
             persistedItems
                 .filter(item => item.state_available !== false)
@@ -9505,7 +9608,8 @@ function applyExportPreferences() {
 }
 
 function currentExportIds() {
-    const selected = new Set(selectedLibraryIds);
+    const selectable = getSelectableIdsForCurrentView();
+    const selected = new Set([...selectedLibraryIds].filter(id => selectable.has(id)));
     const ordered = allLibraryItems.filter(item => selected.has(item.id)).map(item => item.id);
     selected.forEach(id => {
         if (!ordered.includes(id)) ordered.push(id);
@@ -10864,12 +10968,13 @@ async function refreshRollFilmstripThumbnails(rollId) {
                 document.querySelectorAll(`img[data-img-id="${item.id}"]`).forEach(img => {
                     setImageElementThumbnail(img, item.thumbnail_base64, item);
                 });
+                // Thumbnail refresh owns only thumbnail elements and metadata.
+                // Develop canvas visibility is controlled exclusively by the
+                // proxy render/reveal path.
                 if (item.id === activeId && item.rendered_thumbnail_base64) {
                     autoInvertAppliedActiveImage = true;
                     proxyHasAnalyzedBase = true;
                     activeFrameKeepsRollAnchorNegative = false;
-                    showThumbnailPlaceholder(getThumbnailSrc(item.id), { rendered: true });
-                    previewCanvas.style.display = 'none';
                 }
             }
         } catch (error) {
@@ -10898,12 +11003,14 @@ listen('auto_invert_roll_progress', event => {
 // staging negative, and the batch may have installed a new Roll mapping.
 async function syncActiveFrameAfterRollInvert(rollId) {
     if (!activeId) return;
+    const targetId = activeId;
     const activeState = await invoke('switch_active_image', {
-        id: activeId,
+        id: targetId,
         rollId,
         generation: developOperationRevision,
     });
-    imageStates.set(activeId, {
+    if (targetId !== activeId) return;
+    imageStates.set(targetId, {
         params: activeState.params,
         geom: activeState.geom,
         pipeline_state: activeState.pipeline_state,
@@ -10912,16 +11019,18 @@ async function syncActiveFrameAfterRollInvert(rollId) {
     currentPipelineContract = currentPipelineState.contract || currentPipelineContract;
     currentDMin = currentPipelineState.render_mapping?.density_low?.slice() || currentDMin;
     currentDMax = currentPipelineState.render_mapping?.density_high?.slice() || currentDMax;
+    current_geom = NexFilmGeometry.normalizeGeometryState(activeState.geom || current_geom);
+    activeProxyIsFull = false;
     updateDMinMaxDisplay();
     updatePipelineStatus();
-    showPipelineWarnings(currentPipelineState, activeId);
+    showPipelineWarnings(currentPipelineState, targetId);
+    updateUIFromParams(activeState.params, current_geom);
     autoInvertAppliedActiveImage = true;
     proxyHasAnalyzedBase = true;
     activeFrameKeepsRollAnchorNegative = false;
-    const activeItem = findKnownItem(activeId);
-    if (activeItem?.rendered_thumbnail_base64) {
-        showThumbnailPlaceholder(getThumbnailSrc(activeId), { rendered: true });
-        previewCanvas.style.display = 'none';
+    const loaded = await reloadDevelopProxy(current_geom, { showLoading: false });
+    if (loaded && targetId === activeId) {
+        revealPreviewCanvasIfReady(targetId, currentImageRequestToken);
     }
 }
 
@@ -13374,6 +13483,7 @@ document.getElementById('btn-export-roll').addEventListener('click', async () =>
             showToast('This roll has no images to export.', 'error');
             return;
         }
+        rememberItems(rollItems);
         selectedLibraryIds.clear();
         rollItems.forEach(item => selectedLibraryIds.add(item.id));
         updateLibrarySelectionUI();

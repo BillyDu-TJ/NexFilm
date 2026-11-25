@@ -291,6 +291,29 @@ assert.match(
     /invoke\('calibrate_roll_highlight_fraction'[\s\S]*?for \(const frame of frameItems\)/,
     'The Roll white point must be measured before the frames are rendered',
 );
+assert.match(
+    mainSource,
+    /async function syncActiveFrameAfterRollInvert\(rollId\)[\s\S]{0,1800}?updateUIFromParams\(activeState\.params, current_geom\)[\s\S]{0,800}?reloadDevelopProxy\(current_geom/,
+    'The active frame must refresh its parameters and proxy after a Roll invert',
+);
+const rollThumbnailRefreshBody = mainSource.slice(
+    mainSource.indexOf('async function refreshRollFilmstripThumbnails('),
+    mainSource.indexOf("listen('auto_invert_roll_progress'")
+);
+assert.ok(
+    rollThumbnailRefreshBody.length > 200,
+    'The Roll thumbnail refresh body was not found'
+);
+assert.doesNotMatch(
+    rollThumbnailRefreshBody,
+    /previewCanvas\.style\.display|showThumbnailPlaceholder\(/,
+    'A background thumbnail refresh must never take over the Develop canvas'
+);
+assert.match(
+    mainSource,
+    /if \(viewName === 'develop'\) \{[\s\S]{0,700}?revealPreviewCanvasIfReady\(activeId, currentImageRequestToken\)/,
+    'Returning to Develop must restore a ready WebGL canvas'
+);
 
 // The Master trim is scaled per channel, so a neutral frame stays neutral even
 // though a sampled Roll measures a different span in every channel. The plain

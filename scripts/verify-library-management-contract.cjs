@@ -6,6 +6,13 @@ const root = path.join(__dirname, '..');
 const main = fs.readFileSync(path.join(root, 'ui', 'main.js'), 'utf8');
 const html = fs.readFileSync(path.join(root, 'ui', 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'ui', 'style.css'), 'utf8');
+const { getViewSelectableIds } = require(path.join(root, 'ui', 'selection.js'));
+
+assert.doesNotMatch(
+    html,
+    /document\.body\.appendChild\(err\)|JS Error:|Promise Error:/,
+    'Production builds must log diagnostics instead of injecting permanent error overlays',
+);
 
 for (const id of [
     'btn-delete-library-images',
@@ -86,7 +93,7 @@ assert.match(
 );
 assert.match(
     main,
-    /currentRollViewId = rollId;[\s\S]*?historyRollViewId = rollId;/,
+    /currentRollViewId = rollId;[\s\S]{0,200}?setHistoryRollDetail\(rollId\)/,
     'Continue Editing must open the selected roll in the history view',
 );
 assert.doesNotMatch(
@@ -423,8 +430,92 @@ assert.match(
 );
 assert.match(
     main,
-    /if \(!activeFrameMissing\) saveCurrentState\(\);/,
+    /if \(!activeFrameMissing\) \{[\s\S]{0,200}?saveCurrentState\(\);/,
     'A missing frame must not overwrite its saved parameters with disabled controls',
+);
+assert.match(
+    main,
+    /function getSelectableIdsForCurrentView\(\)[\s\S]{0,700}?getViewSelectableIds\(/,
+    'Image selection must resolve through the shared view-selection module',
+);
+assert.doesNotMatch(
+    main,
+    /currentView === 'develop'[\s\S]{0,120}?new Set\(\[activeId\]\)/,
+    'Develop selection must not collapse to the active frame',
+);
+assert.match(
+    main,
+    /currentHistoryRollItemIds = new Set\(historyItemIds\)/,
+    'History selection must use the frames rendered for the current roll detail',
+);
+assert.match(
+    main,
+    /currentDevelopFilmstripItemIds = new Set\(filmstripItemIds\)/,
+    'Develop selection must include every visible filmstrip frame',
+);
+assert.match(
+    main,
+    /function setHistoryRollDetail\(rollId\)[\s\S]{0,180}?clearImageSelection\(\)/,
+    'Opening, closing or switching a History roll must clear the previous image selection',
+);
+assert.match(
+    main,
+    /function getImageDeletionTargets\(ids\) \{[\s\S]{0,200}?pruneImageSelectionToCurrentView\(\)/,
+    'Deletion targets must be filtered through the current view selection',
+);
+assert.match(
+    main,
+    /function currentExportIds\(\) \{[\s\S]{0,200}?getSelectableIdsForCurrentView\(\)/,
+    'Export must ignore image IDs selected in another view',
+);
+assert.match(
+    main,
+    /if \(currentView !== viewName\) \{[\s\S]{0,120}?clearImageSelection\(\)/,
+    'Switching main views must clear the previous image selection',
+);
+const unpromotedHistorySelection = getViewSelectableIds({
+    currentView: 'history',
+    historyRollId: 'roll-history',
+    libraryItemIds: ['library-only'],
+    historyItemIds: ['history-a', 'history-b'],
+});
+assert.deepEqual([...unpromotedHistorySelection], ['history-a', 'history-b']);
+assert.equal(unpromotedHistorySelection.has('library-only'), false);
+
+const developRollSelection = getViewSelectableIds({
+    currentView: 'develop',
+    developFilmstripItemIds: ['frame-a', 'frame-b', 'frame-c'],
+    activeId: 'frame-b',
+});
+assert.deepEqual(
+    [...developRollSelection],
+    ['frame-a', 'frame-b', 'frame-c'],
+    'Develop Export Roll, filmstrip multi-select and non-active deletion must retain every frame'
+);
+
+const libraryAfterHistorySelection = getViewSelectableIds({
+    currentView: 'library',
+    libraryItemIds: ['library-a'],
+});
+assert.equal(
+    libraryAfterHistorySelection.has('history-a'),
+    false,
+    'History selection must not leak into Library deletion or export'
+);
+assert.match(
+    main,
+    /outgoingSaveError = error;\s*discardPendingImageWrites\(\);/,
+    'A failed outgoing save must warn and continue instead of locking navigation',
+);
+assert.match(
+    main,
+    /if \(String\(error\)\.includes\('STALE_DEVELOPMENT_OPERATION'\)\) \{\s*discardPendingImageWrites\(\);/,
+    'A stale outgoing save must also discard its queued thumbnail IPC'
+);
+assert.equal(
+    (main.match(/showSwitchSaveWarning\(outgoingSaveError\);/g) || []).length,
+    2,
+    'Both successful and missing-file switches must surface an outgoing save warning'
 );
 assert.match(
     main,
