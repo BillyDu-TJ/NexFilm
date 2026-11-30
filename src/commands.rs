@@ -9974,18 +9974,7 @@ mod history_contract_tests {
         mappings: Vec<(String, String)>,
         connection: &mut rusqlite::Connection,
     ) -> Result<RelocateApplyResult, String> {
-        let mut seen_old_paths = HashSet::new();
-        for (old_path, _) in &mappings {
-            if !seen_old_paths.insert(normalize_path(old_path)) {
-                return Err(format!(
-                    "Duplicate source path in relocation mapping: {old_path}"
-                ));
-            }
-        }
-        let mappings: Vec<(String, String)> = mappings
-            .into_iter()
-            .filter(|(old_path, new_path)| normalize_path(old_path) != normalize_path(new_path))
-            .collect();
+        let mappings = validated_relocation_mappings(mappings)?;
         if mappings.is_empty() {
             let roll = read_lock(&state.rolls)
                 .iter()
@@ -10374,6 +10363,61 @@ mod history_contract_tests {
             vec![old_path.clone()]
         );
         assert!(persistence::row_exists(&connection, "roll-a", &old_path).unwrap());
+    }
+
+    #[test]
+    fn case_only_relocation_still_rebinds_the_persisted_frame() {
+        let dir = RelocationTestDir::new("case-only");
+        let new_path = dir.write("Frame.DNG");
+        let old_path = new_path.replace("Frame.DNG", "FRAME.DNG");
+        assert_ne!(old_path, new_path);
+        assert_eq!(normalize_path(&old_path), normalize_path(&new_path));
+
+        let roll = relocation_test_roll("roll-a", vec![old_path.clone()]);
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        persistence::save_rolls(&mut connection, std::slice::from_ref(&roll)).unwrap();
+        connection
+            .execute(
+                "INSERT INTO image_states (roll_id, file_path) VALUES (?1, ?2)",
+                rusqlite::params!["roll-a", old_path],
+            )
+            .unwrap();
+        let state = EngineState::new();
+        *write_lock(&state.rolls) = vec![roll];
+        insert_history_item(&state, "frame-1", "roll-a", &old_path, None);
+
+        let result = apply_relocation_for_test(
+            &state,
+            "roll-a",
+            vec![(old_path.clone(), new_path.clone())],
+            &mut connection,
+        )
+        .unwrap();
+
+        assert_eq!(result.persisted_row_count, 1);
+        assert_eq!(result.relocated_count, 1);
+        assert!(!persistence::row_exists(&connection, "roll-a", &old_path).unwrap());
+        assert!(persistence::row_exists(&connection, "roll-a", &new_path).unwrap());
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE image_states SET params = '{}' WHERE roll_id = ?1 AND file_path = ?2",
+                    rusqlite::params!["roll-a", new_path],
+                )
+                .unwrap(),
+            1,
+            "later writes must find the case-corrected primary key",
+        );
+        let item_arc = state.items.get("frame-1").unwrap().clone();
+        assert_eq!(read_lock(&item_arc).file_path, new_path);
+    }
+
+    #[test]
+    fn locate_missing_file_routes_registered_loose_frames_through_roll_relocation() {
+        assert!(!locate_missing_file_uses_roll_relocation(true, false));
+        assert!(locate_missing_file_uses_roll_relocation(true, true));
+        assert!(locate_missing_file_uses_roll_relocation(false, false));
     }
 
     #[test]
@@ -20102,14 +20146,9 @@ fn invalidate_relocated_state_caches(
     state_updated_count
 }
 
-async fn apply_relocation_mappings(
-    state: &EngineState,
-    roll_id: &str,
+fn validated_relocation_mappings(
     mappings: Vec<(String, String)>,
-) -> Result<RelocateApplyResult, String> {
-    if IMPORT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
-        return Err("Cannot relocate source files while an import is running".to_string());
-    }
+) -> Result<Vec<(String, String)>, String> {
     let mut seen_old_paths = HashSet::new();
     for (old_path, _) in &mappings {
         if !seen_old_paths.insert(normalize_path(old_path)) {
@@ -20118,10 +20157,25 @@ async fn apply_relocation_mappings(
             ));
         }
     }
-    let mappings: Vec<(String, String)> = mappings
+    Ok(mappings
         .into_iter()
-        .filter(|(old_path, new_path)| normalize_path(old_path) != normalize_path(new_path))
-        .collect();
+        .filter(|(old_path, new_path)| old_path != new_path)
+        .collect())
+}
+
+fn locate_missing_file_uses_roll_relocation(is_loose: bool, roll_has_record: bool) -> bool {
+    !is_loose || roll_has_record
+}
+
+async fn apply_relocation_mappings(
+    state: &EngineState,
+    roll_id: &str,
+    mappings: Vec<(String, String)>,
+) -> Result<RelocateApplyResult, String> {
+    if IMPORT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
+        return Err("Cannot relocate source files while an import is running".to_string());
+    }
+    let mappings = validated_relocation_mappings(mappings)?;
     if mappings.is_empty() {
         let roll = read_lock(&state.rolls)
             .iter()
@@ -20259,7 +20313,7 @@ pub async fn relocate_roll_file(
         return Ok(None);
     };
     let new_path = path.to_string_lossy().to_string();
-    if normalize_path(&new_path) == normalize_path(&old_path) {
+    if new_path == old_path {
         if !Path::new(&new_path).is_file() {
             return Err(format!("Selected source file is unreadable: {new_path}"));
         }
@@ -20297,7 +20351,10 @@ pub async fn locate_missing_file(
             (item.file_path.clone(), item.roll_id.clone(), item.is_loose)
         };
 
-        if is_loose {
+        let roll_has_record = read_lock(&state.rolls)
+            .iter()
+            .any(|roll| roll.roll_id == roll_id);
+        if !locate_missing_file_uses_roll_relocation(is_loose, roll_has_record) {
             let _mutation = state.roll_mutation.lock().await;
             {
                 let item = read_lock(&item_arc);
@@ -20311,7 +20368,7 @@ pub async fn locate_missing_file(
             tokio::task::spawn_blocking(move || {
                 let connection = persistence::open_connection()
                     .map_err(|error| format!("Failed to open state database: {error}"))?;
-                let updated = persistence::relocate_image_state(
+                let updated = persistence::relocate_image_state_by_normalized_path(
                     &connection,
                     &db_roll_id,
                     &db_old_path,
@@ -20325,6 +20382,16 @@ pub async fn locate_missing_file(
             })
             .await
             .map_err(|error| format!("File relocation worker failed: {error}"))??;
+            let mapping = HashMap::from([(normalize_path(&old_path), new_path.clone())]);
+            invalidate_relocated_state_caches(state.inner(), &roll_id, &mapping);
+            return Ok(new_path);
+        }
+
+        if new_path == old_path {
+            if !Path::new(&new_path).is_file() {
+                return Err(format!("Selected source file is unreadable: {new_path}"));
+            }
+            let _mutation = state.roll_mutation.lock().await;
             let mapping = HashMap::from([(normalize_path(&old_path), new_path.clone())]);
             invalidate_relocated_state_caches(state.inner(), &roll_id, &mapping);
             return Ok(new_path);

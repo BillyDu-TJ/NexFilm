@@ -679,7 +679,10 @@ function forgetRollItems(rollIds) {
         liveThumbnailById.delete(id);
     });
     selectedLibraryIds = new Set([...selectedLibraryIds].filter(id => !removedItemIds.has(id)));
-    if (activeId && removedItemIds.has(activeId)) activeId = null;
+    if (activeId && removedItemIds.has(activeId)) {
+        activeId = null;
+    }
+    if (pendingSelectId && removedItemIds.has(pendingSelectId)) pendingSelectId = null;
 }
 
 function getImageDeletionTargets(ids) {
@@ -1406,6 +1409,7 @@ function setImportManagementBusy(busy) {
 function resetWorkingLibrary() {
     clearPreviewSamplingRefreshTimer();
     currentImageRequestToken++;
+    pendingSelectId = null;
     developOperationRevision++;
     calibrationRevision++;
     clearDevelopSamplingTools();
@@ -1742,6 +1746,7 @@ function pushUndoState() {
 async function restoreEditHistory(direction) {
     if (!activeId || historyRestoreInProgress) return;
     const imageId = activeId;
+    const requestToken = currentImageRequestToken;
     const sourceStacks = direction === 'redo' ? redoStacks : undoStacks;
     const targetStacks = direction === 'redo' ? undoStacks : redoStacks;
     const source = sourceStacks[imageId];
@@ -1750,7 +1755,7 @@ async function restoreEditHistory(direction) {
     historyRestoreInProgress = true;
     try {
         await flushPendingBackendSync();
-        if (activeId !== imageId) return;
+        if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
         const currentState = captureEditState();
         const nextState = source.pop();
         if (!targetStacks[imageId]) targetStacks[imageId] = [];
@@ -1765,7 +1770,11 @@ async function restoreEditHistory(direction) {
         updateCanvasTransform();
         requestRender();
         if (isCropMode) updateCropOverlay();
-        await restoreLutForImage(nextState.params);
+        await restoreLutForImage(nextState.params, {
+            targetId: imageId,
+            token: requestToken,
+        });
+        if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
         await persistGeometryQueued(imageId, current_geom);
         await updateBackendParams(imageId, nextState.params);
         requestRender();
@@ -1915,6 +1924,7 @@ async function requestImageDeletion(ids) {
             await flushPendingBackendSync();
             await flushPendingThumbnail();
             currentImageRequestToken++;
+            pendingSelectId = null;
             if (thumbnailSyncTimeout) {
                 clearTimeout(thumbnailSyncTimeout);
                 thumbnailSyncTimeout = null;
@@ -1938,6 +1948,7 @@ async function requestImageDeletion(ids) {
 
         if (activeTargeted) {
             activeId = null;
+            pendingSelectId = null; // force re-select
             activeProxyIsFull = false;
             hasProcessedActiveImage = false;
             proxyPixels = null;
@@ -3578,6 +3589,7 @@ function onWebGLContextLost(event) {
     webGLInitialized = false;
     renderRequested = false;
     webGLRestoreAttempts = 0;
+    previewResolutionAttempts.clear();
     previewCanvas.dataset.webglState = 'lost';
     // Hiding the canvas is what removes Chromium's white "Sad Canvas" surface
     // from the viewport. The thumbnail keeps the current frame visible until
@@ -3608,6 +3620,7 @@ function onWebGLContextRestored(event) {
     webGLContextLost = false;
     webGLInitialized = false;
     discardWebGLResourcesForRestore();
+    // initWebGL re-probes RGBA16F/mipmap support for this replacement context.
     const initialized = initWebGL({ quiet: true });
     if (!initialized) {
         webGLContextLost = true;
@@ -3734,7 +3747,7 @@ async function restorePreviewAfterWebGLRestore() {
             }
             if (activeWebGLFrameUsesPlaceholder()) return finishPlaceholderRecovery();
         }
-        const pendingDisplay = proxyDisplayPromises.get(targetId);
+        const pendingDisplay = proxyDisplayPromises.get(targetId)?.promise;
         if (pendingDisplay) {
             try {
                 restored = Boolean(await pendingDisplay);
@@ -3783,7 +3796,7 @@ async function restorePreviewAfterWebGLRestore() {
     const params = saveCurrentState();
     if (params?.lut_path) {
         try {
-            await restoreLutForImage(params);
+            await restoreLutForImage(params, { targetId, token });
         } catch (error) {
             console.warn('Could not restore the LUT after WebGL recovery', error);
         }
@@ -3802,6 +3815,7 @@ async function restorePreviewAfterWebGLRestore() {
     previewCanvas.dataset.webglState = 'ready';
     webGLRebuildAttempts = 0;
     webGLRestoreAttempts = 0;
+    schedulePreviewResolutionRefresh();
     return true;
 }
 
@@ -4510,8 +4524,14 @@ async function initBuiltins() {
 }
 initBuiltins();
 
-async function applyLUT(lutData, sourcePath = null, quiet = false) {
-    if (!webGLContextAvailable()) return;
+function lutRequestIsCurrent(options = {}) {
+    return options.token == null
+        || (options.token === currentImageRequestToken && options.targetId === activeId);
+}
+
+async function applyLUT(lutData, sourcePath = null, quiet = false, options = {}) {
+    if (!lutRequestIsCurrent(options)) return false;
+    if (!webGLContextAvailable()) return false;
     const size = lutData.size;
     is1DLUT = lutData.is_1d;
     const data = new Float32Array(new Uint8Array(lutData.data).buffer);
@@ -4546,10 +4566,16 @@ async function applyLUT(lutData, sourcePath = null, quiet = false) {
     if (!quiet) showToast(is1DLUT ? "1D LUT loaded." : "3D LUT loaded.", "success");
     requestRender();
     requestThumbnailSync();
-    if (activeId && !quiet) await updateBackendParams();
+    if (activeId && !quiet) {
+        const targetId = options.targetId ?? activeId;
+        const params = saveCurrentState();
+        await updateBackendParams(targetId, params);
+    }
+    return true;
 }
 
-async function restoreLutForImage(params) {
+async function restoreLutForImage(params, options = {}) {
+    if (!lutRequestIsCurrent(options)) return false;
     const path = params?.lut_path || null;
     sliders.lutOpacity.el.value = params?.lut_opacity ?? 1.0;
     sliders.lutOpacity.val.textContent = parseFloat(sliders.lutOpacity.el.value).toFixed(3);
@@ -4559,7 +4585,7 @@ async function restoreLutForImage(params) {
         currentLutPath = null;
         selectBuiltinLut.value = "";
         sliders.lutOpacity.el.disabled = true;
-        return;
+        return true;
     }
     const alreadyLoaded = hasLUT && currentLutPath === path;
     currentLutPath = path;
@@ -4568,15 +4594,18 @@ async function restoreLutForImage(params) {
         : "";
     if (alreadyLoaded) {
         sliders.lutOpacity.el.disabled = false;
-        return;
+        return true;
     }
     try {
         const lutData = await invoke('load_3d_lut', { path });
-        await applyLUT(lutData, path, true);
+        if (!lutRequestIsCurrent(options)) return false;
+        return await applyLUT(lutData, path, true, options);
     } catch (error) {
+        if (!lutRequestIsCurrent(options)) return false;
         releaseLutTexture();
         sliders.lutOpacity.el.disabled = true;
         showToast(`Failed to restore LUT: ${error}`, "error");
+        return false;
     }
 }
 
@@ -4591,10 +4620,14 @@ selectBuiltinLut.addEventListener('change', async (e) => {
         requestThumbnailSync();
         return;
     }
+    const targetId = activeId;
+    const token = currentImageRequestToken;
     try {
         const lutData = await invoke('load_3d_lut', { path: e.target.value });
-        await applyLUT(lutData, e.target.value);
+        if (targetId !== activeId || token !== currentImageRequestToken) return;
+        await applyLUT(lutData, e.target.value, false, { targetId, token });
     } catch(err) {
+        if (targetId !== activeId || token !== currentImageRequestToken) return;
         showToast("Failed to load built-in LUT", "error");
     }
 });
@@ -4605,8 +4638,11 @@ btnLoadLUT.addEventListener('click', async () => {
         if (path) {
             if (activeId) pushUndoState();
             selectBuiltinLut.value = "";
+            const targetId = activeId;
+            const token = currentImageRequestToken;
             const lutData = await invoke('load_3d_lut', { path });
-            await applyLUT(lutData, path);
+            if (targetId !== activeId || token !== currentImageRequestToken) return;
+            await applyLUT(lutData, path, false, { targetId, token });
         }
     } catch(e) {
         console.error(e);
@@ -5357,7 +5393,7 @@ function previewRenderTarget(sourceWidth, sourceHeight) {
     const wrapperRect = canvasWrapper.getBoundingClientRect();
     const useCanvasRect = canvasRect.width > 0 && canvasRect.height > 0;
     let maxLongEdge = maximumPreviewProxyLongEdge();
-    if (detailControlsAreActive()) {
+    if (detailControlsAreActive() || sharpeningPreviewMode() !== 0) {
         maxLongEdge = Math.min(maxLongEdge, DETAIL_MAX_TARGET_LONG_EDGE);
     }
     return NexFilmInteractions.getPreviewRenderTargetSize({
@@ -5580,7 +5616,12 @@ function probePreviewTextureSupport() {
             gl.generateMipmap(gl.TEXTURE_2D);
             previewTextureMipmap = gl.getError() === gl.NO_ERROR;
         } else {
-            previewTextureMipmap = false;
+            // RGBA8 mipmaps are part of core WebGL2; only the half-float
+            // allocation above is optional on the current driver.
+            previewTextureMipmap = true;
+            console.warn('RGBA16F preview textures are unavailable; using RGBA8', {
+                stage: 'preview_texture_rgba8_capability',
+            });
         }
     } finally {
         if (probe) gl.deleteTexture(probe);
@@ -5722,8 +5763,12 @@ function createPreviewTextureFromPixels(pixels, width, height, useHalfFloat = pr
             throw error;
         }
         if (useHalfFloat) {
-            previewTextureHalfFloat = false;
-            previewTextureMipmap = true;
+            console.warn('Preview texture upload failed; retrying with RGBA8 for this frame', {
+                stage: 'preview_texture_rgba8_fallback',
+                width,
+                height,
+                glError,
+            });
             return createPreviewTextureFromPixels(pixels, width, height, false);
         }
         throw error;
@@ -5835,6 +5880,7 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
         if (!isFullProxy) {
             activeProxyIsFull = false;
             readyProxyIds.delete(requestedId);
+            previewResolutionAttempts.delete(requestedId);
             const loadingMask = document.getElementById('loading-proxy-ui');
             if (loadingMask) loadingMask.classList.add('hidden');
             return false;
@@ -5908,6 +5954,9 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
         proxyWidth = width;
         proxyHeight = height;
         activeProxyIsFull = true;
+        if (Math.max(width, height) <= PREVIEW_PROXY_BASE_LONG_EDGE) {
+            previewResolutionAttempts.delete(requestedId);
+        }
         // The load is current: commit the frame's render metadata together with
         // its texture so the renderer never pairs one frame's pixels with
         // another frame's domain, base or flags.
@@ -8624,6 +8673,7 @@ document.getElementById('btn-history-back').addEventListener('click', () => {
 });
 
 let currentImageRequestToken = 0;
+let pendingSelectId = null;
 
 // ═══════════════════════════════════════════════════════════════════
 //  Optimistic UI: show a thumbnail placeholder while the source is decoded.
@@ -8844,8 +8894,9 @@ function showSwitchSaveWarning(error) {
 }
 
 async function selectImage(id, { force = false, skipSave = false } = {}) {
-    if (activeId === id && !force) return;
+    if ((pendingSelectId ?? activeId) === id && !force) return;
     const myToken = ++currentImageRequestToken;
+    pendingSelectId = id;
     const activeFrameMissing = skipSave
         || (Boolean(activeId) && missingFileId === activeId);
     activeFrameKeepsRollAnchorNegative = false;
@@ -8885,6 +8936,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
         previewResolutionTimer = null;
     }
     previewResolutionTarget = 0;
+    previewResolutionAttempts.delete(id);
     const selectedItem = findKnownItem(id);
     const hasRenderedPreview = !!selectedItem?.rendered_thumbnail_base64;
 
@@ -8956,6 +9008,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
                 canvasWrapper.style.width = '100%';
                 canvasWrapper.style.height = '100%';
                 activeId = id;
+                pendingSelectId = null;
                 activeFrameKeepsRollAnchorNegative = false;
                 showSwitchSaveWarning(outgoingSaveError);
                 btnDeleteDevelopImage.disabled = getImageDeletionTargets([activeId]).length === 0;
@@ -8971,6 +9024,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
         document.getElementById('missing-file-ui').classList.remove('flex');
 
         activeId = id;
+        pendingSelectId = null;
         showSwitchSaveWarning(outgoingSaveError);
         btnDeleteDevelopImage.disabled = getImageDeletionTargets([activeId]).length === 0;
         activeProxyIsFull = false;
@@ -9027,7 +9081,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
             updateDMinMaxDisplay();
         }
         updateThumbnailPlaceholderLayout(document.getElementById('thumbnail-placeholder'));
-        await restoreLutForImage(state.params);
+        await restoreLutForImage(state.params, { targetId: id, token: myToken });
         if (myToken !== currentImageRequestToken) return;
 
         if (previewCanvas) {
@@ -9099,6 +9153,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
 
     } catch(e) {
         if (myToken !== currentImageRequestToken) return;
+        pendingSelectId = null;
         hideThumbnailPlaceholder();
         const lu = document.getElementById('loading-proxy-ui');
         if (lu) { lu.classList.add('hidden'); lu.classList.remove('flex'); }
@@ -10758,16 +10813,26 @@ async function refreshActivePreviewResolution() {
     const targetLongEdge = previewResolutionTarget || activePreviewProxyTarget();
     previewResolutionTarget = 0;
     if (!targetLongEdge) return;
-    previewResolutionAttempts.set(targetId, Math.max(
-        previewResolutionAttempts.get(targetId) || 0,
-        targetLongEdge
-    ));
 
+    let upgraded = false;
     previewResolutionInFlight = (async () => {
         try {
             const preparedLongEdge = Number(await ensureProxyPrepared(targetId, targetLongEdge)) || 0;
-            if (token !== currentImageRequestToken || targetId !== activeId) return;
-            if (preparedLongEdge <= Math.max(proxyWidth, proxyHeight)) return;
+            if (token !== currentImageRequestToken || targetId !== activeId) {
+                previewResolutionAttempts.delete(targetId);
+                return;
+            }
+            if (preparedLongEdge <= Math.max(proxyWidth, proxyHeight)) {
+                if (preparedLongEdge > 0) {
+                    previewResolutionAttempts.set(targetId, Math.max(
+                        previewResolutionAttempts.get(targetId) || 0,
+                        targetLongEdge
+                    ));
+                } else {
+                    previewResolutionAttempts.delete(targetId);
+                }
+                return;
+            }
 
             proxyCache.delete(targetId);
             readyProxyIds.delete(targetId);
@@ -10775,16 +10840,24 @@ async function refreshActivePreviewResolution() {
                 isResolutionUpgrade: true,
             });
             if (loaded && token === currentImageRequestToken && targetId === activeId) {
+                previewResolutionAttempts.set(targetId, Math.max(
+                    previewResolutionAttempts.get(targetId) || 0,
+                    targetLongEdge
+                ));
+                upgraded = true;
                 requestRender();
+            } else {
+                previewResolutionAttempts.delete(targetId);
             }
         } catch (error) {
             // Adaptive resolution is an enhancement. Keep the already rendered
             // proxy usable when a full-resolution decode cannot be produced.
+            previewResolutionAttempts.delete(targetId);
             console.debug('High-resolution preview refresh skipped', error);
         }
     })().finally(() => {
         previewResolutionInFlight = null;
-        if (activePreviewProxyTarget()) schedulePreviewResolutionRefresh();
+        if (upgraded && activePreviewProxyTarget()) schedulePreviewResolutionRefresh();
     });
     await previewResolutionInFlight;
 }
@@ -10855,29 +10928,38 @@ async function drainProxyPrewarmQueue() {
 }
 
 function ensureProxyDisplayed(id, options = {}) {
+    const token = currentImageRequestToken;
     const existing = proxyDisplayPromises.get(id);
-    if (existing) return existing;
+    if (existing?.token === token) return existing.promise;
+    const entry = { token, promise: null };
     const promise = (async () => {
         // Reveal a lightweight proxy immediately. After zooming stops, the
         // adaptive path replaces it only when the sharper texture is ready.
         await ensureProxyPrepared(id, PREVIEW_PROXY_BASE_LONG_EDGE);
-        if (id !== activeId) return false;
+        if (id !== activeId || token !== currentImageRequestToken) return false;
         return reloadDevelopProxy(current_geom, {
             showLoading: false,
             persistThumbnail: options.persistThumbnail !== false,
+            expectedId: id,
+            expectedToken: token,
         });
     })().finally(() => {
-        if (proxyDisplayPromises.get(id) === promise) {
+        if (proxyDisplayPromises.get(id) === entry) {
             proxyDisplayPromises.delete(id);
         }
     });
-    proxyDisplayPromises.set(id, promise);
+    entry.promise = promise;
+    proxyDisplayPromises.set(id, entry);
     return promise;
 }
 
 async function reloadDevelopProxy(geomSnapshot = current_geom, options = {}) {
     if (!activeId || !webGLContextAvailable()) return false;
     const targetId = activeId;
+    if ((options.expectedId && targetId !== options.expectedId)
+        || (options.expectedToken != null && options.expectedToken !== currentImageRequestToken)) {
+        return false;
+    }
     const snapshot = JSON.parse(JSON.stringify(geomSnapshot));
     const token = currentImageRequestToken;
     const contextEpoch = webGLContextEpoch;
@@ -11242,7 +11324,7 @@ async function runAutoInvert() {
         proxyAnalyzedBaseIds.add(targetId);
         autoInvertAppliedActiveImage = true;
         proxyHasAnalyzedBase = true;
-        const pendingDisplay = proxyDisplayPromises.get(targetId);
+        const pendingDisplay = proxyDisplayPromises.get(targetId)?.promise;
         if (pendingDisplay) await pendingDisplay;
         if (token !== currentImageRequestToken || targetId !== activeId) return;
         // Base-density metadata is part of the response header. Reload once
@@ -12140,6 +12222,9 @@ btnConfirmCopySettings.addEventListener('click', () => {
 btnPasteSettings.addEventListener('click', async () => {
     if (!activeId || !copiedSettings) return;
     const targetId = activeId;
+    const targetToken = currentImageRequestToken;
+    const targetIsCurrent = () =>
+        targetId === activeId && targetToken === currentImageRequestToken;
     const previousParams = cloneSettingsValue(saveCurrentState());
     const previousGeom = cloneSettingsValue(current_geom);
     const { params: nextParams, geom: nextGeom } = mergeCopyPayload(
@@ -12150,12 +12235,17 @@ btnPasteSettings.addEventListener('click', async () => {
     const settings = new Set(copiedSettings.settings || copiedSettings.modules);
 
     const geometryChanged = ['crop', 'rotateFlip', 'perspective'].some(setting => settings.has(setting));
+    const sourceWasInverted = copiedSettings.extra?.invert_active !== false;
+    const wasKeepingRollAnchorNegative = activeFrameKeepsRollAnchorNegative;
     let filmBaseNotice = null;
     pushUndoState();
     try {
         current_geom = nextGeom;
         updateUIFromParams(nextParams, nextGeom);
-        if (settings.has('lut')) await restoreLutForImage(nextParams);
+        if (settings.has('lut')) {
+            await restoreLutForImage(nextParams, { targetId, token: targetToken });
+            if (!targetIsCurrent()) return;
+        }
         // updateUIFromParams migrates a retired target colour and registers the
         // upgraded value in memory. Persist the same values instead of the
         // pre-migration copy, otherwise the next render would migrate them a
@@ -12165,8 +12255,10 @@ btnPasteSettings.addEventListener('click', async () => {
         // installed: the backend measures this frame's own film base, and that
         // measurement has to use the Film Area the frame will render with.
         await updateBackendParams(targetId, synchronizedParams);
+        if (!targetIsCurrent()) return;
         if (geometryChanged) await persistGeometryQueued(targetId, nextGeom);
-        if (settings.has('filmBase') && copiedSettings.extra?.base_density) {
+        if (!targetIsCurrent()) return;
+        if (settings.has('filmBase') && copiedSettings.extra?.base_density && sourceWasInverted) {
             // The film base belongs to one frame's own clear film. A base
             // measured on another frame of the Roll can sit a fifth of a
             // density unit away and print the whole frame red or cyan, so the
@@ -12178,13 +12270,14 @@ btnPasteSettings.addEventListener('click', async () => {
             } catch (error) {
                 console.debug('Film base measurement skipped: the proxy is not ready yet', error);
             }
-            if (targetId !== activeId) return;
+            if (!targetIsCurrent()) return;
             const generation = developOperationRevision;
             const applied = await invoke('apply_film_base', {
                 id: targetId,
                 generation,
                 baseDensity: copiedSettings.extra.base_density.slice(),
             });
+            if (!targetIsCurrent()) return;
             const appliedDensity = Array.isArray(applied?.base_density) && applied.base_density.length >= 3
                 ? applied.base_density.slice(0, 3)
                 : copiedSettings.extra.base_density.slice();
@@ -12197,8 +12290,17 @@ btnPasteSettings.addEventListener('click', async () => {
             if (applied && applied.measured_on_frame === false) {
                 filmBaseNotice = i18nText('develop.pasteFilmBaseInherited');
             }
+            if (wasKeepingRollAnchorNegative) {
+                await reloadDevelopProxy(current_geom, {
+                    showLoading: false,
+                    expectedId: targetId,
+                    expectedToken: targetToken,
+                });
+                if (!targetIsCurrent()) return;
+            }
         }
 
+        if (!targetIsCurrent()) return;
         updateCanvasTransform();
         requestRender();
         setBatchApplyDisabled(false);
@@ -12208,16 +12310,20 @@ btnPasteSettings.addEventListener('click', async () => {
         }
         showToast(filmBaseNotice || "Settings pasted.", filmBaseNotice ? "info" : "success");
     } catch (error) {
+        if (!targetIsCurrent()) return;
         current_geom = previousGeom;
         updateUIFromParams(previousParams, previousGeom);
-        await restoreLutForImage(previousParams);
+        await restoreLutForImage(previousParams, { targetId, token: targetToken });
+        if (!targetIsCurrent()) return;
         const rollbackParams = saveCurrentState() || previousParams;
         try {
             await updateBackendParams(targetId, rollbackParams);
+            if (!targetIsCurrent()) return;
             if (geometryChanged) await persistGeometryQueued(targetId, previousGeom);
         } catch (rollbackError) {
             console.error("Failed to roll back pasted settings", rollbackError);
         }
+        if (!targetIsCurrent()) return;
         updateCanvasTransform();
         requestRender();
         showToast(`Could not paste settings: ${error}`, "error");
@@ -13063,6 +13169,7 @@ document.getElementById('btn-locate-file').addEventListener('click', async () =>
             }
             clearMissingFileState(id);
             activeId = null; // force re-select
+            pendingSelectId = null;
             await renderLibraryAndFilmstrip(false);
             await selectImage(id);
         }
@@ -13176,6 +13283,7 @@ listen('import_progress', (event) => {
         // committed item instead of leaving the stale temporary ID active.
         currentImageRequestToken++;
         activeId = null;
+        pendingSelectId = null;
         resetDevelopViewport();
         void selectImage(payload.id);
     }
@@ -13975,6 +14083,15 @@ async function copyUpdaterDiagnostic() {
 }
 
 async function runUpdaterCheck(manual = false) {
+    const previousView = updaterView ? { ...updaterView } : null;
+    const openCheckingOrReady = () => {
+        openUpdaterModal(previousView?.mode === 'ready'
+            ? previousView
+            : {
+                mode: 'checking',
+                currentVersion: updaterCurrentVersion,
+            });
+    };
     if (updaterView?.mode === 'downloading' || updaterView?.mode === 'installing') {
         if (manual) openUpdaterModal(updaterView);
         return;
@@ -13982,19 +14099,13 @@ async function runUpdaterCheck(manual = false) {
     if (updaterCheckInFlight) {
         if (manual) {
             updaterManualCheckQueued = true;
-            openUpdaterModal({
-                mode: 'checking',
-                currentVersion: updaterCurrentVersion,
-            });
+            openCheckingOrReady();
         }
         return;
     }
     updaterCheckInFlight = true;
     if (manual) {
-        openUpdaterModal({
-            mode: 'checking',
-            currentVersion: updaterCurrentVersion,
-        });
+        openCheckingOrReady();
     }
     try {
         const result = await invoke('check_for_update', { manual });
@@ -14028,8 +14139,15 @@ async function runUpdaterCheck(manual = false) {
             });
         }
     } catch (error) {
-        if (manual) {
-            const message = diagnosticErrorText(error);
+        const message = diagnosticErrorText(error);
+        if (previousView?.mode === 'ready') {
+            // A failed refresh must not hide the verified package that is
+            // already downloaded and waiting for a restart.
+            updaterView = previousView;
+            setUpdaterPill('ready', { version: previousView.version });
+            if (manual) openUpdaterModal(previousView);
+            console.warn('Update check failed; keeping the ready package', message);
+        } else if (manual) {
             setUpdaterPill('error', {});
             openUpdaterModal({
                 mode: 'error',

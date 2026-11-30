@@ -59,7 +59,10 @@ window.__TAURI__ = {
                 || command === 'get_user_films') {
                 return [];
             }
-            if (command === 'check_for_update') return window.__mockState.checkResult;
+            if (command === 'check_for_update') {
+                if (window.__mockState.checkError) throw new Error('mock check timeout');
+                return window.__mockState.checkResult;
+            }
             if (command === 'get_updater_busy_state') {
                 return {
                     busy: window.__mockState.busy,
@@ -362,6 +365,31 @@ async function main() {
         assert.equal(downloadRace.percent, 42);
         assert.match(downloadRace.pillText, /42%|42 %/);
         assert.equal(downloadRace.modalOpen, true);
+
+        const readySurvivesCheckError = await evaluate(`(async () => {
+            const readyView = {
+                mode: 'ready',
+                currentVersion: '1.2.2',
+                version: '1.2.3',
+                notes: 'Downloaded package'
+            };
+            openUpdaterModal(readyView);
+            window.__mockState.checkError = true;
+            await runUpdaterCheck(true);
+            window.__mockState.checkError = false;
+            return {
+                mode: updaterView.mode,
+                version: updaterView.version,
+                action: btnUpdatePrimary.dataset.action,
+                pillReady: updatePill.classList.contains('is-ready'),
+                modalOpen: updaterModal.classList.contains('is-open')
+            };
+        })()`);
+        assert.equal(readySurvivesCheckError.mode, 'ready');
+        assert.equal(readySurvivesCheckError.version, '1.2.3');
+        assert.equal(readySurvivesCheckError.action, 'install');
+        assert.equal(readySurvivesCheckError.pillReady, true);
+        assert.equal(readySurvivesCheckError.modalOpen, true);
 
         const busyState = await evaluate(`(() => {
             window.__mockState.busy = true;

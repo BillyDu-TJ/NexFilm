@@ -13,6 +13,12 @@ const root = path.join(__dirname, '..', 'ui');
 
 const stub = `<script>
 window.__uiErrors = [];
+window.__mockState = {
+    updateDelay: 0,
+    updateError: false,
+    lutDelay: 0,
+    applyFilmBaseCalls: 0
+};
 window.addEventListener('error', event => window.__uiErrors.push(
     String(event.message || event.error) + '@' + (event.filename || '') + ':' + event.lineno
 ));
@@ -115,6 +121,26 @@ window.__TAURI__ = {
             if (command === 'prepare_proxy') return true;
             if (command === 'get_embedded_preview' || command === 'get_density_calibration_preview') {
                 return previewThumb;
+            }
+            if (command === 'load_3d_lut') {
+                if (window.__mockState.lutDelay) {
+                    await new Promise(resolve => setTimeout(resolve, window.__mockState.lutDelay));
+                }
+                return null;
+            }
+            if (command === 'update_tuning_parameters') {
+                if (window.__mockState.updateDelay) {
+                    await new Promise(resolve => setTimeout(resolve, window.__mockState.updateDelay));
+                }
+                if (window.__mockState.updateError) throw new Error('mock stale paste failure');
+                return null;
+            }
+            if (command === 'apply_film_base') {
+                window.__mockState.applyFilmBaseCalls += 1;
+                return {
+                    base_density: [0.4, 0.5, 0.6],
+                    measured_on_frame: false
+                };
             }
             return null;
         }
@@ -465,6 +491,231 @@ setTimeout(async () => {
             bubbles: true, pointerId: 72, pointerType: 'mouse',
         }));
         results.sharpeningDragReleased = sharpeningDragKey === null;
+
+        const savedRect = previewCanvas.getBoundingClientRect;
+        const savedWrapperRect = canvasWrapper.getBoundingClientRect;
+        const savedDetailValues = Object.fromEntries(
+            ['sharpeningAmount', 'texture', 'clarity', 'dehaze']
+                .map(key => [key, sliders[key].el.value])
+        );
+        const savedDragKey = sharpeningDragKey;
+        const savedAlt = sharpeningPreviewAlt;
+        previewCanvas.getBoundingClientRect = () => ({
+            x: 0, y: 0, left: 0, top: 0,
+            width: 8192, height: 5461, right: 8192, bottom: 5461,
+        });
+        canvasWrapper.getBoundingClientRect = () => ({
+            x: 0, y: 0, left: 0, top: 0,
+            width: 8192, height: 5461, right: 8192, bottom: 5461,
+        });
+        for (const key of ['sharpeningAmount', 'texture', 'clarity', 'dehaze']) {
+            sliders[key].el.value = '0';
+        }
+        sharpeningDragKey = 'sharpeningAmount';
+        sharpeningPreviewAlt = true;
+        results.altLargeRenderTarget = previewRenderTarget(8192, 5461);
+        sharpeningDragKey = savedDragKey;
+        sharpeningPreviewAlt = savedAlt;
+        for (const [key, value] of Object.entries(savedDetailValues)) {
+            sliders[key].el.value = value;
+        }
+        previewCanvas.getBoundingClientRect = savedRect;
+        canvasWrapper.getBoundingClientRect = savedWrapperRect;
+
+        const originalEnsureProxyPrepared = ensureProxyPrepared;
+        const originalLoadProxyImage = loadProxyImage;
+        const originalActivePreviewProxyTarget = activePreviewProxyTarget;
+        const originalRequestRender = requestRender;
+        let releasePreparation = null;
+        let resolutionLoadSucceeds = false;
+        let resolutionLoadCalls = 0;
+        ensureProxyPrepared = () => new Promise(resolve => { releasePreparation = resolve; });
+        loadProxyImage = async () => {
+            resolutionLoadCalls += 1;
+            return resolutionLoadSucceeds;
+        };
+        activePreviewProxyTarget = () => null;
+        requestRender = () => {};
+        previewResolutionAttempts.delete(activeId);
+        previewResolutionTarget = 8192;
+        const failedUpgrade = refreshActivePreviewResolution();
+        results.resolutionAttemptBeforeSuccess = previewResolutionAttempts.has(activeId);
+        releasePreparation(8192);
+        await failedUpgrade;
+        results.resolutionAttemptAfterFailure = previewResolutionAttempts.has(activeId);
+
+        resolutionLoadSucceeds = true;
+        previewResolutionTarget = 8192;
+        const successfulUpgrade = refreshActivePreviewResolution();
+        releasePreparation(8192);
+        await successfulUpgrade;
+        results.resolutionAttemptAfterSuccess = previewResolutionAttempts.get(activeId) || 0;
+
+        const nativeLongEdge = Math.max(proxyWidth, proxyHeight);
+        previewResolutionAttempts.delete(activeId);
+        previewResolutionTarget = 8192;
+        resolutionLoadCalls = 0;
+        const nativeLimitUpgrade = refreshActivePreviewResolution();
+        releasePreparation(nativeLongEdge);
+        await nativeLimitUpgrade;
+        results.resolutionAttemptAtNativeLimit =
+            previewResolutionAttempts.get(activeId) || 0;
+        results.resolutionLoadCallsAtNativeLimit = resolutionLoadCalls;
+
+        previewResolutionAttempts.delete(activeId);
+        previewResolutionTarget = 4096;
+        const invalidLimitUpgrade = refreshActivePreviewResolution();
+        releasePreparation(0);
+        await invalidLimitUpgrade;
+        results.resolutionAttemptAfterInvalidLimit =
+            previewResolutionAttempts.has(activeId);
+
+        previewResolutionAttempts.delete(activeId);
+        previewResolutionTarget = 0;
+        ensureProxyPrepared = originalEnsureProxyPrepared;
+        loadProxyImage = originalLoadProxyImage;
+        activePreviewProxyTarget = originalActivePreviewProxyTarget;
+        requestRender = originalRequestRender;
+
+        const savedActiveId = activeId;
+        const savedToken = currentImageRequestToken;
+        const savedDisplayEntry = proxyDisplayPromises.get(activeId);
+        const originalReloadDevelopProxy = reloadDevelopProxy;
+        const preparationResolvers = [];
+        let reloadCalls = 0;
+        ensureProxyPrepared = () => new Promise(resolve => preparationResolvers.push(resolve));
+        reloadDevelopProxy = async () => {
+            reloadCalls += 1;
+            return true;
+        };
+        currentImageRequestToken = savedToken + 1;
+        const oldDisplay = ensureProxyDisplayed(activeId);
+        currentImageRequestToken = savedToken + 2;
+        const newDisplay = ensureProxyDisplayed(activeId);
+        results.displayPromiseIsScopedByToken = oldDisplay !== newDisplay
+            && proxyDisplayPromises.get(activeId)?.token === currentImageRequestToken;
+        preparationResolvers[0](2560);
+        results.staleDisplayResult = await oldDisplay;
+        preparationResolvers[1](2560);
+        results.currentDisplayResult = await newDisplay;
+        results.displayReloadCalls = reloadCalls;
+        ensureProxyPrepared = originalEnsureProxyPrepared;
+        reloadDevelopProxy = originalReloadDevelopProxy;
+        currentImageRequestToken = savedToken;
+        activeId = savedActiveId;
+        proxyDisplayPromises.delete(savedActiveId);
+        if (savedDisplayEntry) proxyDisplayPromises.set(savedActiveId, savedDisplayEntry);
+
+        const savedLutPath = currentLutPath;
+        const savedHasLut = hasLUT;
+        const savedIs1DLut = is1DLUT;
+        const savedAutoInvert = autoInvertAppliedActiveImage;
+        const savedProxyAnalyzed = proxyHasAnalyzedBase;
+        const savedAnalyzedBase = proxyAnalyzedBaseIds.has(savedActiveId);
+        const savedKeepRollAnchorNegative = activeFrameKeepsRollAnchorNegative;
+        const savedBaseDensity = currentBaseDensity.slice();
+        const savedCopiedSettings = copiedSettings;
+        const savedPasteDisabled = btnPasteSettings.disabled;
+        const savedPasteParams = cloneSettingsValue(saveCurrentState());
+        const savedPasteGeom = cloneSettingsValue(current_geom);
+
+        const staleLutToken = savedToken + 10;
+        currentImageRequestToken = staleLutToken;
+        window.__mockState.lutDelay = 60;
+        const staleLut = restoreLutForImage(
+            { lut_path: 'slow-a.cube', lut_opacity: 1 },
+            { targetId: savedActiveId, token: staleLutToken }
+        );
+        activeId = 'lut-race-next';
+        currentImageRequestToken = staleLutToken + 1;
+        await restoreLutForImage(
+            { lut_path: null, lut_opacity: 1 },
+            { targetId: 'lut-race-next', token: staleLutToken + 1 }
+        );
+        results.lutStaleResult = await staleLut;
+        results.lutRacePath = currentLutPath;
+        results.lutRaceHasLut = hasLUT;
+        window.__mockState.lutDelay = 0;
+        activeId = savedActiveId;
+        currentImageRequestToken = savedToken;
+        currentLutPath = savedLutPath;
+        hasLUT = savedHasLut;
+        is1DLUT = savedIs1DLut;
+
+        const autoBeforeUninvertedPaste = autoInvertAppliedActiveImage;
+        copiedSettings = {
+            settings: ['filmBase'],
+            params: {},
+            geom: {},
+            extra: {
+                base_density: [0.2, 0.3, 0.4],
+                invert_active: false,
+            },
+        };
+        window.__mockState.applyFilmBaseCalls = 0;
+        btnPasteSettings.disabled = false;
+        btnPasteSettings.click();
+        await wait(80);
+        results.pasteUninvertedApplyCalls = window.__mockState.applyFilmBaseCalls;
+        results.pasteUninvertedStateUnchanged =
+            autoInvertAppliedActiveImage === autoBeforeUninvertedPaste;
+
+        copiedSettings = {
+            settings: ['perspective'],
+            params: {},
+            geom: { angle: 7.5 },
+        };
+        window.__mockState.updateDelay = 60;
+        window.__mockState.updateError = true;
+        btnPasteSettings.click();
+        await wait(15);
+        activeId = 'paste-race-next';
+        currentImageRequestToken = savedToken + 20;
+        await wait(100);
+        results.pasteStaleKeptGeometry = Math.abs(current_geom.angle - 7.5) < 1e-9;
+        window.__mockState.updateDelay = 0;
+        window.__mockState.updateError = false;
+        activeId = savedActiveId;
+        currentImageRequestToken = savedToken;
+        current_geom = cloneSettingsValue(savedPasteGeom);
+        updateUIFromParams(savedPasteParams, current_geom);
+        saveCurrentState();
+
+        copiedSettings = {
+            settings: ['filmBase'],
+            params: {},
+            geom: {},
+            extra: {
+                base_density: [0.2, 0.3, 0.4],
+                invert_active: true,
+            },
+        };
+        activeFrameKeepsRollAnchorNegative = true;
+        const originalReloadForPaste = reloadDevelopProxy;
+        let pasteReloadCalls = 0;
+        reloadDevelopProxy = async () => {
+            pasteReloadCalls += 1;
+            return true;
+        };
+        window.__mockState.applyFilmBaseCalls = 0;
+        btnPasteSettings.click();
+        await wait(80);
+        results.pasteRollAnchorApplyCalls = window.__mockState.applyFilmBaseCalls;
+        results.pasteRollAnchorReloadCalls = pasteReloadCalls;
+        results.pasteRollAnchorIsPositive = autoInvertAppliedActiveImage;
+        reloadDevelopProxy = originalReloadForPaste;
+        activeFrameKeepsRollAnchorNegative = savedKeepRollAnchorNegative;
+        autoInvertAppliedActiveImage = savedAutoInvert;
+        proxyHasAnalyzedBase = savedProxyAnalyzed;
+        if (savedAnalyzedBase) proxyAnalyzedBaseIds.add(savedActiveId);
+        else proxyAnalyzedBaseIds.delete(savedActiveId);
+        currentBaseDensity = savedBaseDensity;
+        copiedSettings = savedCopiedSettings;
+        btnPasteSettings.disabled = savedPasteDisabled;
+        current_geom = cloneSettingsValue(savedPasteGeom);
+        updateUIFromParams(savedPasteParams, current_geom);
+        saveCurrentState();
+
         gl.drawArrays = originalDrawArrays;
 
         results.histogramAfter = (() => {
@@ -685,6 +936,107 @@ assert.equal(results.afterAltRelease?.mode, 0, 'releasing Alt must leave the pre
 assert.ok(results.afterAltRelease?.spread > 0, 'releasing Alt must bring the colour back');
 assert.equal(results.sharpeningDragReleased, true, 'the Sharpening drag state must be released');
 assert.ok(
+    results.altLargeRenderTarget?.width <= 4096
+        && results.altLargeRenderTarget?.height <= 4096,
+    `Alt preview must keep the 4096px Detail ceiling: ${JSON.stringify(
+        results.altLargeRenderTarget)}`
+);
+assert.equal(
+    results.resolutionAttemptBeforeSuccess,
+    false,
+    'an adaptive resolution request must not be recorded before its texture succeeds'
+);
+assert.equal(
+    results.resolutionAttemptAfterFailure,
+    false,
+    'a failed adaptive resolution request must be retryable'
+);
+assert.equal(
+    results.resolutionAttemptAfterSuccess,
+    8192,
+    'a successful adaptive resolution request must be recorded'
+);
+assert.equal(
+    results.resolutionAttemptAtNativeLimit,
+    8192,
+    'a positive native-resolution limit must record the requested tier and stop retrying'
+);
+assert.equal(
+    results.resolutionLoadCallsAtNativeLimit,
+    0,
+    'a native-resolution limit must not reload the same proxy texture'
+);
+assert.equal(
+    results.resolutionAttemptAfterInvalidLimit,
+    false,
+    'an invalid prepared-proxy limit must remain retryable'
+);
+assert.equal(
+    results.displayPromiseIsScopedByToken,
+    true,
+    're-selecting the same frame must not reuse a stale proxy display promise'
+);
+assert.equal(
+    results.staleDisplayResult,
+    false,
+    'the stale proxy display request must stop before it reveals the canvas'
+);
+assert.equal(
+    results.currentDisplayResult,
+    true,
+    'the newest proxy display request must complete'
+);
+assert.equal(
+    results.displayReloadCalls,
+    1,
+    'only the newest proxy display request may reload the frame'
+);
+assert.equal(
+    results.lutStaleResult,
+    false,
+    'a LUT that finishes after the active frame changed must be discarded'
+);
+assert.equal(
+    results.lutRacePath,
+    null,
+    'a stale LUT must not replace the current frame LUT path'
+);
+assert.equal(
+    results.lutRaceHasLut,
+    false,
+    'a stale LUT must not install a texture on the current frame'
+);
+assert.equal(
+    results.pasteUninvertedApplyCalls,
+    0,
+    'Paste Settings must not force inversion from an un-inverted source'
+);
+assert.equal(
+    results.pasteUninvertedStateUnchanged,
+    true,
+    'Paste Settings must leave the target inversion state unchanged'
+);
+assert.equal(
+    results.pasteStaleKeptGeometry,
+    true,
+    'a failed paste must not roll back a frame selected after it started'
+);
+assert.equal(
+    results.pasteRollAnchorApplyCalls,
+    1,
+    'Paste Settings must apply a film base from an inverted source'
+);
+assert.equal(
+    results.pasteRollAnchorReloadCalls,
+    1,
+    'Paste Settings must reveal a staged Roll frame after applying its film base'
+);
+assert.equal(
+    results.pasteRollAnchorIsPositive,
+    true,
+    'Paste Settings must activate the positive preview for a staged Roll frame'
+);
+assert.ok(
     results.altPreviewThumbnail?.spread > 0,
     `the stored thumbnail must keep the finished frame: ${JSON.stringify(
         results.altPreviewThumbnail)}`
@@ -708,5 +1060,47 @@ assert.ok(
 );
 assert.deepEqual(results.glFailures, [], 'the WebGL passes reported errors');
 assert.equal(results.glErrorAfter, 0, 'the WebGL context reported an error after the drag');
+
+const mainSource = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
+assert.match(
+    mainSource,
+    /detailControlsAreActive\(\) \|\| sharpeningPreviewMode\(\) !== 0/,
+    'the preview render target must apply the Detail ceiling to Alt sharpening views'
+);
+assert.doesNotMatch(
+    mainSource,
+    /previewTextureHalfFloat\s*=\s*false/,
+    'a single texture upload failure must not disable RGBA16F for the whole session'
+);
+assert.match(
+    mainSource,
+    /previewResolutionAttempts\.clear\(\);/,
+    'WebGL context loss must release stale adaptive-resolution attempts'
+);
+assert.match(
+    mainSource,
+    /if \(\(pendingSelectId \?\? activeId\) === id && !force\) return;/,
+    'selectImage must de-duplicate against the newest requested frame'
+);
+assert.match(
+    mainSource,
+    /if \(existing\?\.token === token\) return existing\.promise;/,
+    'proxy display promises must be scoped by image request token'
+);
+assert.match(
+    mainSource,
+    /const sourceWasInverted = copiedSettings\.extra\?\.invert_active !== false;/,
+    'Paste Settings must not force inversion from an un-inverted source'
+);
+assert.match(
+    mainSource,
+    /wasKeepingRollAnchorNegative[\s\S]{0,700}?reloadDevelopProxy\(current_geom/,
+    'pasting a film base into a staged Roll frame must reveal the developed proxy'
+);
+assert.match(
+    mainSource,
+    /await invoke\('load_3d_lut', \{ path \}\);[\s\S]{0,220}?if \(!lutRequestIsCurrent\(options\)\) return false;/,
+    'an asynchronously loaded LUT must be discarded after the active frame changes'
+);
 
 console.log('Develop Detail UI, tone curve editor and WebGL pass chain verified.');

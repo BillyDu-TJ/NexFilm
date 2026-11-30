@@ -178,6 +178,44 @@ fn set_runtime_error(runtime: &mut UpdaterRuntime, error: &str) {
     runtime.last_error = Some(error.to_string());
 }
 
+fn ready_update_payload_is_present(runtime: &UpdaterRuntime) -> bool {
+    runtime.phase == UpdatePhase::ReadyToInstall
+        && runtime
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.bytes.is_some())
+}
+
+fn restore_ready_after_check_failure(
+    runtime: &mut UpdaterRuntime,
+    had_ready_update: bool,
+    error: &str,
+) {
+    if had_ready_update
+        && runtime
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.bytes.is_some())
+    {
+        runtime.phase = UpdatePhase::ReadyToInstall;
+        runtime.last_error = Some(error.to_string());
+    } else {
+        set_runtime_error(runtime, error);
+    }
+}
+
+fn take_install_payload(runtime: &mut UpdaterRuntime) -> Result<(PendingUpdate, Vec<u8>), String> {
+    let mut pending = runtime
+        .pending
+        .take()
+        .ok_or_else(|| "No downloaded update is ready to install".to_string())?;
+    let Some(bytes) = pending.bytes.take() else {
+        runtime.pending = Some(pending);
+        return Err("The update has not been downloaded yet".to_string());
+    };
+    Ok((pending, bytes))
+}
+
 fn clear_pending_update(runtime: &mut UpdaterRuntime) {
     runtime.pending = None;
     runtime.pending_version = None;
@@ -227,19 +265,20 @@ pub async fn check_for_update(
         }
     };
     let _operation = operation_guard;
-    {
+    let had_ready_update = {
         let mut runtime = state.runtime.lock().await;
+        let had_ready_update = ready_update_payload_is_present(&runtime);
         runtime.phase = UpdatePhase::Checking;
         runtime.last_error = None;
-    }
+        had_ready_update
+    };
 
     let updater = match app.updater_builder().timeout(UPDATE_CHECK_TIMEOUT).build() {
         Ok(updater) => updater,
         Err(error) => {
             let message = format!("Failed to initialize the updater: {error}");
-            if let Ok(mut runtime) = state.runtime.try_lock() {
-                set_runtime_error(&mut runtime, &message);
-            }
+            let mut runtime = state.runtime.lock().await;
+            restore_ready_after_check_failure(&mut runtime, had_ready_update, &message);
             return Err(message);
         }
     };
@@ -248,7 +287,7 @@ pub async fn check_for_update(
         Err(error) => {
             let message = format!("Update check failed: {error}");
             let mut runtime = state.runtime.lock().await;
-            set_runtime_error(&mut runtime, &message);
+            restore_ready_after_check_failure(&mut runtime, had_ready_update, &message);
             return Err(message);
         }
     };
@@ -272,7 +311,15 @@ pub async fn check_for_update(
     let notes = update.body.clone();
     let date = update.date.as_ref().map(ToString::to_string);
     if !manual {
-        let preferences = read_preferences()?;
+        let preferences = match read_preferences() {
+            Ok(preferences) => preferences,
+            Err(error) => {
+                let message = format!("Update check failed: {error}");
+                let mut runtime = state.runtime.lock().await;
+                restore_ready_after_check_failure(&mut runtime, had_ready_update, &message);
+                return Err(message);
+            }
+        };
         if let Some(reason) = suppression_reason(&version, &preferences) {
             let mut runtime = state.runtime.lock().await;
             clear_pending_update(&mut runtime);
@@ -415,17 +462,10 @@ pub async fn install_and_relaunch_update(
 ) -> Result<(), String> {
     let _operation = state.operation.lock().await;
     let install_guard = begin_update_install()?;
-    let mut pending = {
+    let (mut pending, bytes) = {
         let mut runtime = state.runtime.lock().await;
-        runtime
-            .pending
-            .take()
-            .ok_or_else(|| "No downloaded update is ready to install".to_string())?
+        take_install_payload(&mut runtime)?
     };
-    let bytes = pending
-        .bytes
-        .take()
-        .ok_or_else(|| "The update has not been downloaded yet".to_string())?;
     let version = pending.update.version.clone();
     {
         let mut runtime = state.runtime.lock().await;
@@ -889,6 +929,66 @@ mod tests {
             assert_eq!(result.date.as_deref(), Some("2026-11-24"));
             assert_eq!(result.notes.as_deref(), Some("Release notes"));
         }
+    }
+
+    #[test]
+    fn ready_install_payload_survives_check_errors_and_missing_install_bytes() {
+        let server = TestUpdateServer::start();
+        let app = test_app();
+        tauri::async_runtime::block_on(async {
+            let update = test_updater(
+                &app,
+                &server.endpoint("updater-1.2.3.json"),
+                "windows-x86_64",
+            )
+            .check()
+            .await
+            .expect("check ready update")
+            .expect("test update should be available");
+            let mut runtime = UpdaterRuntime {
+                phase: UpdatePhase::ReadyToInstall,
+                pending: Some(PendingUpdate {
+                    update,
+                    bytes: Some(TEST_PAYLOAD.to_vec()),
+                }),
+                pending_version: Some("1.2.3".to_string()),
+                ..UpdaterRuntime::default()
+            };
+
+            assert!(ready_update_payload_is_present(&runtime));
+            restore_ready_after_check_failure(&mut runtime, true, "network timeout");
+            assert_eq!(runtime.phase, UpdatePhase::ReadyToInstall);
+            assert_eq!(runtime.last_error.as_deref(), Some("network timeout"));
+            assert!(runtime
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.bytes.as_deref() == Some(TEST_PAYLOAD)));
+
+            let (_, bytes) = take_install_payload(&mut runtime).expect("take install payload");
+            assert_eq!(bytes, TEST_PAYLOAD);
+            assert!(runtime.pending.is_none());
+
+            let update = test_updater(
+                &app,
+                &server.endpoint("updater-1.2.3.json"),
+                "windows-x86_64",
+            )
+            .check()
+            .await
+            .expect("check update without bytes")
+            .expect("test update should still be available");
+            runtime.phase = UpdatePhase::ReadyToInstall;
+            runtime.pending = Some(PendingUpdate {
+                update,
+                bytes: None,
+            });
+            assert!(take_install_payload(&mut runtime).is_err());
+            assert_eq!(runtime.phase, UpdatePhase::ReadyToInstall);
+            assert!(runtime
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.bytes.is_none()));
+        });
     }
 
     #[test]

@@ -664,6 +664,41 @@ pub fn relocate_image_state(
     )
 }
 
+pub fn relocate_image_state_by_normalized_path(
+    connection: &Connection,
+    roll_id: &str,
+    old_path: &str,
+    new_path: &str,
+) -> rusqlite::Result<usize> {
+    let stored_paths: Vec<(String, i64)> = {
+        let mut statement = connection
+            .prepare("SELECT file_path, updated_at FROM image_states WHERE roll_id = ?1")?;
+        let rows = statement.query_map([roll_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let normalized_old = crate::app_state::normalize_frame_path(old_path);
+    let actual_path = stored_paths
+        .iter()
+        .find(|(stored, _)| stored == old_path)
+        .or_else(|| {
+            stored_paths
+                .iter()
+                .filter(|(stored, _)| {
+                    crate::app_state::normalize_frame_path(stored) == normalized_old
+                })
+                .max_by_key(|(_, updated_at)| *updated_at)
+        })
+        .map(|(stored, _)| stored.as_str());
+    let Some(actual_path) = actual_path else {
+        return Ok(0);
+    };
+    connection.execute(
+        "UPDATE image_states SET file_path = ?1, updated_at = ?2
+         WHERE roll_id = ?3 AND file_path = ?4",
+        rusqlite::params![new_path, now_timestamp(), roll_id, actual_path],
+    )
+}
+
 fn insert_roll(connection: &Connection, roll: &Roll, sort_order: usize) -> rusqlite::Result<()> {
     let image_paths = serde_json::to_string(&roll.image_paths)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -2084,6 +2119,31 @@ mod tests {
         );
         assert!(!row_exists(&connection, "roll-a", "missing.dng").unwrap());
         assert!(row_exists(&connection, "roll-a", "found.dng").unwrap());
+    }
+
+    #[test]
+    fn normalized_relocation_updates_a_loose_state_and_supports_case_only_changes() {
+        let connection = Connection::open_in_memory().unwrap();
+        init_schema(&connection).unwrap();
+        connection
+            .execute(
+                "INSERT INTO image_states (roll_id, file_path) VALUES (?1, ?2)",
+                rusqlite::params!["LOOSE_DEFAULT", "C:\\Scans\\FRAME.DNG"],
+            )
+            .unwrap();
+
+        assert_eq!(
+            relocate_image_state_by_normalized_path(
+                &connection,
+                "LOOSE_DEFAULT",
+                "c:\\scans\\frame.dng",
+                "C:\\Scans\\frame.dng",
+            )
+            .unwrap(),
+            1
+        );
+        assert!(!row_exists(&connection, "LOOSE_DEFAULT", "C:\\Scans\\FRAME.DNG").unwrap());
+        assert!(row_exists(&connection, "LOOSE_DEFAULT", "C:\\Scans\\frame.dng").unwrap());
     }
 
     fn sample_roll(id: &str, paths: &[&str]) -> Roll {
