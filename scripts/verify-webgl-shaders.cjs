@@ -18,6 +18,9 @@ function extractTemplate(name) {
 
 const vertex = extractTemplate('vsSource');
 const fragment = extractTemplate('fsSource');
+if (!fragment.includes('!insideFilmArea(oriented_uv)')) {
+    throw new Error('The sprocket mask must use the perspective/lens-warped Film Area coordinates');
+}
 // The Develop Detail stage is a second pass chain of its own; a shader that does
 // not compile there would leave the preview without sharpening or clarity.
 const detailVertex = extractTemplate('detailVertexSource');

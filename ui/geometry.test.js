@@ -110,6 +110,160 @@ const croppedConstrainedScale = geometry.getConstrainedPerspectiveScale({
 });
 assert.ok(Math.abs(croppedConstrainedScale - 0.5) < 1e-12);
 
+// --- Mirror parity ---------------------------------------------------------
+assert.equal(geometry.getMirrorParity({ flip_h: false, flip_v: false }), 1);
+assert.equal(geometry.getMirrorParity({ flip_h: true, flip_v: true }), 1);
+assert.equal(geometry.getMirrorParity({ flip_h: true, flip_v: false }), -1);
+assert.equal(geometry.getMirrorParity({ flip_h: false, flip_v: true }), -1);
+const mirroredAngle = { angle: 12.5, flip_h: true, flip_v: false };
+assert.equal(geometry.getVisualRotationAngle(mirroredAngle), -12.5);
+assert.equal(geometry.getStoredRotationAngle(-12.5, mirroredAngle), 12.5);
+
+for (const flipH of [false, true]) {
+    for (const flipV of [false, true]) {
+        const before = {
+            crop_rect: { x: 0.1, y: 0.2, width: 0.6, height: 0.5 },
+            angle: 0,
+            rotate_90_count: 1,
+            flip_h: flipH,
+            flip_v: flipV,
+        };
+        const parity = geometry.getMirrorParity(before);
+        for (const clockwise of [true, false]) {
+            const delta = clockwise ? 1 : -1;
+            const after = {
+                ...before,
+                rotate_90_count: before.rotate_90_count + delta * parity,
+            };
+            const turn = geometry.transformGeometryForQuarterTurn(before, clockwise);
+            for (const point of [[0, 0], [1, 0], [1, 1], [0, 1], [0.2, 0.7]]) {
+                const sourceBefore = geometry.mapOrientedPointToSource(
+                    point,
+                    6000,
+                    4000,
+                    before
+                );
+                const sourceAfter = geometry.mapOrientedPointToSource(
+                    turn.transformPoint(point),
+                    6000,
+                    4000,
+                    after
+                );
+                assert.ok(Math.abs(sourceAfter[0] - sourceBefore[0]) < 1e-9);
+                assert.ok(Math.abs(sourceAfter[1] - sourceBefore[1]) < 1e-9);
+            }
+        }
+    }
+}
+
+for (const flipH of [false, true]) {
+    const calibration = [[0.12, 0.18], [0.88, 0.16], [0.84, 0.86], [0.16, 0.82]];
+    const before = {
+        crop_rect: { x: 0.1, y: 0.2, width: 0.6, height: 0.5 },
+        calibration_points: calibration,
+        angle: 0,
+        rotate_90_count: 1,
+        flip_h: flipH,
+        flip_v: false,
+    };
+    const after = {
+        ...before,
+        rotate_90_count: before.rotate_90_count + geometry.getMirrorParity(before),
+    };
+    const turn = geometry.transformGeometryForQuarterTurn(before, true);
+    const sourcesAfter = turn.calibrationPoints.map(point =>
+        geometry.mapOrientedPointToSource(point, 6000, 4000, after)
+    );
+    calibration.forEach(point => {
+        const sourceBefore = geometry.mapOrientedPointToSource(
+            point, 6000, 4000, before
+        );
+        assert.ok(sourcesAfter.some(sourceAfter =>
+            Math.abs(sourceAfter[0] - sourceBefore[0]) < 1e-9
+            && Math.abs(sourceAfter[1] - sourceBefore[1]) < 1e-9
+        ));
+    });
+}
+
+for (const flipH of [false, true]) {
+    let geom = {
+        crop_rect: { x: 0.1, y: 0.2, width: 0.6, height: 0.5 },
+        angle: 0,
+        rotate_90_count: 0,
+        flip_h: flipH,
+        flip_v: false,
+    };
+    const sourcePoint = [0.2, 0.7];
+    const source = geometry.mapOrientedPointToSource(sourcePoint, 6000, 4000, geom);
+    let point = sourcePoint;
+    for (let step = 0; step < 4; step++) {
+        const turn = geometry.transformGeometryForQuarterTurn(geom, true);
+        point = turn.transformPoint(point);
+        geom = {
+            ...geom,
+            rotate_90_count: geom.rotate_90_count + geometry.getMirrorParity(geom),
+        };
+        const mapped = geometry.mapOrientedPointToSource(point, 6000, 4000, geom);
+        assert.ok(Math.abs(mapped[0] - source[0]) < 1e-9);
+        assert.ok(Math.abs(mapped[1] - source[1]) < 1e-9);
+    }
+    assert.ok(Math.abs(point[0] - sourcePoint[0]) < 1e-9);
+    assert.ok(Math.abs(point[1] - sourcePoint[1]) < 1e-9);
+}
+
+for (const flipH of [false, true]) {
+    const before = {
+        angle: 0,
+        rotate_90_count: 0,
+        flip_h: flipH,
+        flip_v: false,
+    };
+    const visualAngle = 5;
+    const after = {
+        ...before,
+        angle: geometry.getStoredRotationAngle(visualAngle, before),
+    };
+    const sourcePoint = [0.65, 0.5];
+    const beforePoint = geometry.mapSourcePointToOriented(
+        sourcePoint, 1000, 1000, before
+    );
+    const afterPoint = geometry.mapSourcePointToOriented(
+        sourcePoint, 1000, 1000, after
+    );
+    const beforeHeading = Math.atan2(beforePoint[1] - 0.5, beforePoint[0] - 0.5);
+    const afterHeading = Math.atan2(afterPoint[1] - 0.5, afterPoint[0] - 0.5);
+    let headingDelta = afterHeading - beforeHeading;
+    while (headingDelta <= -Math.PI) headingDelta += Math.PI * 2;
+    while (headingDelta > Math.PI) headingDelta -= Math.PI * 2;
+    assert.ok(
+        headingDelta > 0,
+        'a positive visual straighten angle must rotate the picture clockwise in every mirror state'
+    );
+}
+
+for (const flipH of [false, true]) {
+    const before = {
+        crop_rect: { x: 0.1, y: 0.2, width: 0.6, height: 0.5 },
+        angle: 7.5,
+        rotate_90_count: 1,
+        flip_h: flipH,
+        flip_v: false,
+    };
+    const flippedGeom = { ...before, flip_h: !before.flip_h };
+    const after = { ...flippedGeom };
+    const flip = geometry.transformGeometryForFlip(before, true, false);
+    for (const point of [[0.2, 0.3], [0.8, 0.6]]) {
+        const sourceBefore = geometry.mapOrientedPointToSource(
+            point, 6000, 4000, before
+        );
+        const sourceAfter = geometry.mapOrientedPointToSource(
+            flip.transformPoint(point), 6000, 4000, after
+        );
+        assert.ok(Math.abs(sourceAfter[0] - sourceBefore[0]) < 1e-9);
+        assert.ok(Math.abs(sourceAfter[1] - sourceBefore[1]) < 1e-9);
+    }
+}
+
 // --- Picture-anchored rotation -------------------------------------------
 // The oriented frame is normalised by the rotated bounding box. Anything placed
 // in it has to be re-placed when the fine angle changes, or the crop box and the
@@ -178,6 +332,20 @@ filmArea.forEach((point, index) => {
     assert.ok(Math.abs(after[1] - before[1]) < 1e-9, 'film-area corner stays on the picture');
 });
 assert.equal(geometry.isValidCalibrationQuad(anchoredFilmArea), true);
+const edgeFilmArea = [[0, 0.2], [1, 0.2], [1, 0.8], [0, 0.8]];
+const anchoredEdgeFilmArea = geometry.anchorQuadForAngleChange(
+    edgeFilmArea,
+    anchorWidth,
+    anchorHeight,
+    flattened,
+    tilted
+);
+assert.ok(anchoredEdgeFilmArea.flat().every(value => value >= 0 && value <= 1));
+assert.equal(
+    geometry.isValidCalibrationQuad(anchoredEdgeFilmArea),
+    true,
+    'a film area touching the frame edge must survive angle anchoring'
+);
 
 // --- Display frame -------------------------------------------------------
 assert.deepEqual(geometry.getDisplayFrame(placedCrop, true), { x: 0, y: 0, width: 1, height: 1 });

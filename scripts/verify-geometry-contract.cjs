@@ -11,6 +11,9 @@ const {
     mapPerspectivePoint,
     getConstrainedPerspectiveScale,
     getOrientedDimensions,
+    getMirrorParity,
+    getVisualRotationAngle,
+    getStoredRotationAngle,
     transformGeometryForQuarterTurn,
     transformGeometryForFlip,
     mapOrientedPointToSource,
@@ -124,6 +127,41 @@ const identity = {
 assert.deepEqual(transformGeometryForQuarterTurn(identity, true).calibrationPoints, identity.calibration_points);
 assert.deepEqual(transformGeometryForFlip(identity, true, false).calibrationPoints, identity.calibration_points);
 
+assert.equal(getMirrorParity({ flip_h: true, flip_v: false }), -1);
+assert.equal(getVisualRotationAngle({ angle: 12.5, flip_h: true, flip_v: false }), -12.5);
+assert.equal(
+    getStoredRotationAngle(-12.5, { flip_h: true, flip_v: false }),
+    12.5
+);
+for (const flipH of [false, true]) {
+    for (const flipV of [false, true]) {
+        const before = {
+            crop_rect: { x: 0.1, y: 0.2, width: 0.6, height: 0.5 },
+            angle: 0,
+            rotate_90_count: 1,
+            flip_h: flipH,
+            flip_v: flipV,
+        };
+        const parity = getMirrorParity(before);
+        const clockwise = true;
+        const after = {
+            ...before,
+            rotate_90_count: before.rotate_90_count + parity,
+        };
+        const turn = transformGeometryForQuarterTurn(before, clockwise);
+        const point = [0.2, 0.7];
+        const sourceBefore = mapOrientedPointToSource(point, 6000, 4000, before);
+        const sourceAfter = mapOrientedPointToSource(
+            turn.transformPoint(point),
+            6000,
+            4000,
+            after
+        );
+        assertClose(sourceAfter[0], sourceBefore[0], 1e-9);
+        assertClose(sourceAfter[1], sourceBefore[1], 1e-9);
+    }
+}
+
 const flipped = transformGeometryForFlip(geometry, true, false);
 assertRectClose(flipped.cropRect, { x: 0.6, y: 0.2, width: 0.3, height: 0.4 });
 assert.deepEqual(flipped.calibrationPoints, [[0.19999999999999996, 0.1], [0.9, 0.2], [0.8, 0.9], [0.09999999999999998, 0.75]]);
@@ -223,8 +261,24 @@ for (const [pattern, message] of [
     [/if \(isCalibrationMode\) updateCalibrationPolygon\(\);/, 'the canvas layout must refresh the film-area overlay'],
     [/imageSizeIsProvisional/, 'a cached thumbnail must not resize a canvas the proxy already measured'],
     [/renderDevelopFrame\(\s*'thumbnail',\s*thumbnailFbo,\s*width,\s*height,\s*crop,\s*0,\s*0,/, 'captured thumbnails must carry the finished framing'],
+    [/function currentFineRotationAngle\(\) \{\s*return roundRotationDegrees\(NexFilmGeometry\.getVisualRotationAngle\(current_geom\)\);/, 'the fine-rotation readout must use the screen-visible angle'],
+    [/if \(Math\.abs\(Number\(current_geom\.angle\) \|\| 0\) > 1e-9\) \{\s*applyGeometryAngle\(0\);/, 'resetting perspective must re-anchor the geometry before clearing the angle'],
+    [/function updateSpatialSamples\(transform, draftTransform = null\) \{\n\s+if \(current_geom\.calibration_points && transform\.calibrationPoints\) \{\n\s+current_geom\.calibration_points = cloneCalibrationPoints\(transform\.calibrationPoints\);/, 'only a confirmed film area may be transformed into current_geom'],
+    [/if \(isCalibrationMode && draftTransform\?\.calibrationPoints\) \{\n\s+calibrationPoints = cloneCalibrationPoints\(draftTransform\.calibrationPoints\);/, 'the calibration draft must follow rotation separately'],
+    [/const transformed = NexFilmGeometry\.transformGeometryForQuarterTurn\(\s*current_geom,\s*turn\.clockwise\s*\);/, 'quarter turns must transform the confirmed geometry directly'],
+    [/const draftTransformed = isCalibrationMode[\s\S]*?calibration_points: cloneCalibrationPoints\(\),[\s\S]*?\}, turn\.clockwise\)/, 'quarter turns must transform the unsaved calibration draft separately'],
+    [/const transformed = NexFilmGeometry\.transformGeometryForFlip\(current_geom, true, false\);/, 'horizontal flip must transform the confirmed geometry directly'],
+    [/const transformed = NexFilmGeometry\.transformGeometryForFlip\(current_geom, false, true\);/, 'vertical flip must transform the confirmed geometry directly'],
+    [/if \(isPerspectiveMode\) setPerspectiveMode\(false\);/, 'entering calibration must close the perspective overlay'],
+    [/cropAspectPreset\.value = 'free';/, 'switching frames must clear the previous crop preset'],
+    [/!insideFilmArea\(oriented_uv\)/, 'the sprocket mask must test the warped Film Area coordinates'],
 ]) {
     assert.match(frontend, pattern, message);
 }
+assert.doesNotMatch(
+    frontend,
+    /current_geom\.calibration_points = cloneCalibrationPoints\(points\);/,
+    'an unsaved calibration draft must never be copied into current_geom'
+);
 
 console.log('Geometry preview contract verified.');

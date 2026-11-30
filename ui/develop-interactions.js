@@ -165,14 +165,24 @@
         });
     }
 
-    function getNormalizedCropAspect(preset, imageWidth, imageHeight) {
+    function getNormalizedCropAspect(
+        preset,
+        orientedWidth,
+        orientedHeight,
+        naturalWidth = orientedWidth,
+        naturalHeight = orientedHeight
+    ) {
         if (!preset || preset === 'free') return null;
-        if (preset === 'original') return 1;
+        const width = Math.max(1, finite(orientedWidth));
+        const height = Math.max(1, finite(orientedHeight));
+        if (preset === 'original') {
+            const naturalAspect = Math.max(1, finite(naturalWidth))
+                / Math.max(1, finite(naturalHeight));
+            return naturalAspect * height / width;
+        }
         const match = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(String(preset));
         if (!match) return null;
         const outputAspect = Number(match[1]) / Number(match[2]);
-        const width = Math.max(1, finite(imageWidth));
-        const height = Math.max(1, finite(imageHeight));
         return outputAspect * height / width;
     }
 

@@ -2253,6 +2253,41 @@ fn normalize_path(path: &str) -> String {
     path.replace('\\', "/").to_lowercase()
 }
 
+fn film_border_cache_prefix(roll_id: &str, file_path: &str) -> String {
+    format!("{}::{}::", roll_id, normalize_path(file_path))
+}
+
+fn film_border_cache_key(roll_id: &str, file_path: &str, geom: Option<&GeometryState>) -> String {
+    let orientation = geom
+        .map(|geom| {
+            let angle = if geom.angle.abs() > 0.01 {
+                geom.angle
+            } else {
+                0.0
+            };
+            format!(
+                "a{:08x}:r{}:h{}:v{}",
+                angle.to_bits(),
+                geom.rotate_90_count.rem_euclid(4),
+                u8::from(geom.flip_h),
+                u8::from(geom.flip_v),
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "{}{}",
+        film_border_cache_prefix(roll_id, file_path),
+        orientation
+    )
+}
+
+fn clear_film_border_cache_for_file(state: &EngineState, roll_id: &str, file_path: &str) {
+    let prefix = film_border_cache_prefix(roll_id, file_path);
+    state
+        .film_border_cache
+        .retain(|key, _| !key.starts_with(&prefix));
+}
+
 fn is_direct_image_extension(path: &str) -> bool {
     matches!(
         std::path::Path::new(path)
@@ -3881,7 +3916,7 @@ fn collect_content_density_samples(
             else {
                 continue;
             };
-            if inside_calibration_only && !point_in_film_area(crop_uv, &points, 0.0) {
+            if inside_calibration_only && !point_in_film_area(oriented_uv, &points, 0.0) {
                 continue;
             }
             let source_uv =
@@ -5427,7 +5462,7 @@ fn compute_auto_color_limits(
                 else {
                     continue;
                 };
-                if inside_calibration_only && !point_in_film_area(crop_uv, &points, 0.0) {
+                if inside_calibration_only && !point_in_film_area(oriented_uv, &points, 0.0) {
                     continue;
                 }
                 let source_uv =
@@ -10233,11 +10268,11 @@ mod history_contract_tests {
             item.runtime_pipeline_key = Some("stale-key".into());
         }
         state.film_border_cache.insert(
-            format!("roll-a::{}", normalize_path(&old_path)),
+            film_border_cache_key("roll-a", &old_path, None),
             crate::film_border::FilmBorderDetection::fallback(),
         );
         state.film_border_cache.insert(
-            format!("roll-a::{}", normalize_path(&new_path)),
+            film_border_cache_key("roll-a", &new_path, None),
             crate::film_border::FilmBorderDetection::fallback(),
         );
         {
@@ -10284,11 +10319,11 @@ mod history_contract_tests {
         );
         assert!(state
             .film_border_cache
-            .get(&format!("roll-a::{}", normalize_path(&old_path)))
+            .get(&film_border_cache_key("roll-a", &old_path, None))
             .is_none());
         assert!(state
             .film_border_cache
-            .get(&format!("roll-a::{}", normalize_path(&new_path)))
+            .get(&film_border_cache_key("roll-a", &new_path, None))
             .is_none());
         let updated_roll = read_lock(&state.rolls)[0].clone();
         assert_eq!(
@@ -10353,7 +10388,7 @@ mod history_contract_tests {
             item.runtime_pipeline_key = Some("stale-key".into());
         }
         state.film_border_cache.insert(
-            format!("roll-a::{}", normalize_path(&old_path)),
+            film_border_cache_key("roll-a", &old_path, None),
             crate::film_border::FilmBorderDetection::fallback(),
         );
         write_lock(&state.proxy_loaded_order).push_back("frame-1".to_string());
@@ -10369,7 +10404,7 @@ mod history_contract_tests {
         assert!(item.runtime_pipeline_key.is_none());
         assert!(state
             .film_border_cache
-            .get(&format!("roll-a::{}", normalize_path(&item.file_path)))
+            .get(&film_border_cache_key("roll-a", &item.file_path, None))
             .is_none());
         assert!(read_lock(&state.proxy_loaded_order).is_empty());
     }
@@ -11643,11 +11678,7 @@ pub async fn apply_film_base(
     let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
     {
         let item = read_lock(&item_arc);
-        state.film_border_cache.remove(&format!(
-            "{}::{}",
-            item.roll_id,
-            normalize_path(&item.file_path)
-        ));
+        clear_film_border_cache_for_file(&state, &item.roll_id, &item.file_path);
     }
     tokio::task::spawn_blocking(move || {
         ensure_current_development_generation(&epoch, generation)?;
@@ -12564,6 +12595,11 @@ pub async fn update_geometry(
 ) -> Result<(), String> {
     let epoch = claim_development_generation(&state, &id, generation)?;
     let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
+    let (roll_id, file_path) = {
+        let item = read_lock(&item_arc);
+        (item.roll_id.clone(), item.file_path.clone())
+    };
+    clear_film_border_cache_for_file(&state, &roll_id, &file_path);
     tokio::task::spawn_blocking(move || {
         let mut item = write_lock(&item_arc);
         ensure_current_development_generation(&epoch, generation)?;
@@ -12654,8 +12690,10 @@ fn clear_stored_rendered_thumbnail(item: &mut crate::app_state::FilmItem) -> Res
 
 #[cfg(test)]
 mod geometry_thumbnail_invalidation_tests {
-    use super::geometry_framing_changed;
-    use crate::app_state::{CropRect, GeometryState};
+    use super::{
+        clear_film_border_cache_for_file, film_border_cache_key, geometry_framing_changed,
+    };
+    use crate::app_state::{CropRect, EngineState, GeometryState};
 
     #[test]
     fn crop_and_angles_invalidate_the_stored_render() {
@@ -12731,6 +12769,39 @@ mod geometry_thumbnail_invalidation_tests {
         assert_eq!(oriented.get_pixel(0, 1).0, [255, 255, 255]);
         assert_eq!(oriented.get_pixel(1, 1).0, [0, 0, 255]);
     }
+
+    #[test]
+    fn film_border_cache_tracks_orientation_and_clears_every_variant() {
+        let base = GeometryState::default();
+        let mut rotated = base.clone();
+        rotated.rotate_90_count = 1;
+        rotated.flip_h = true;
+
+        let base_key = film_border_cache_key("roll-a", "C:\\frames\\one.dng", Some(&base));
+        let rotated_key = film_border_cache_key("roll-a", "c:/frames/one.dng", Some(&rotated));
+        let other_key = film_border_cache_key("roll-b", "C:\\frames\\one.dng", Some(&base));
+        assert_ne!(base_key, rotated_key);
+
+        let state = EngineState::new();
+        state.film_border_cache.insert(
+            base_key.clone(),
+            crate::film_border::FilmBorderDetection::fallback(),
+        );
+        state.film_border_cache.insert(
+            rotated_key.clone(),
+            crate::film_border::FilmBorderDetection::fallback(),
+        );
+        state.film_border_cache.insert(
+            other_key.clone(),
+            crate::film_border::FilmBorderDetection::fallback(),
+        );
+
+        clear_film_border_cache_for_file(&state, "roll-a", "c:\\frames\\ONE.dng");
+
+        assert!(!state.film_border_cache.contains_key(&base_key));
+        assert!(!state.film_border_cache.contains_key(&rotated_key));
+        assert!(state.film_border_cache.contains_key(&other_key));
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -12792,11 +12863,6 @@ pub async fn auto_detect_film_border(
     file_path: String,
     state: State<'_, EngineState>,
 ) -> Result<crate::film_border::FilmBorderDetection, String> {
-    let cache_key = format!("{}::{}", roll_id, normalize_path(&file_path));
-    if let Some(cached) = state.film_border_cache.get(&cache_key) {
-        return Ok(cached.clone());
-    }
-
     let normalized_path = normalize_path(&file_path);
     let roll_format = state.rolls.read().ok().and_then(|rolls| {
         rolls
@@ -12814,17 +12880,19 @@ pub async fn auto_detect_film_border(
         })
     });
 
-    let result = tokio::task::spawn_blocking(move || {
-        let (encoded, geom) = match in_memory_thumbnail {
-            Some(value) => value,
-            None => {
+    let (encoded, geom) = match in_memory_thumbnail {
+        Some(value) => value,
+        None => {
+            let query_roll_id = roll_id.clone();
+            let query_file_path = file_path.clone();
+            tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let connection = persistence::open_connection()
                     .map_err(|error| format!("Failed to open state database: {error}"))?;
                 let (encoded, geometry) = connection
                     .query_row(
                         "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom
                          FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
-                        rusqlite::params![roll_id, file_path],
+                        rusqlite::params![query_roll_id, query_file_path],
                         |row| {
                             Ok((
                                 row.get::<_, Option<String>>(0)?,
@@ -12838,9 +12906,19 @@ pub async fn auto_detect_film_border(
                 let encoded = encoded.ok_or_else(|| "CACHED_THUMBNAIL_NOT_FOUND".to_string())?;
                 let geom = geometry
                     .and_then(|geometry| serde_json::from_str::<GeometryState>(&geometry).ok());
-                (encoded, geom)
-            }
-        };
+                Ok((encoded, geom))
+            })
+            .await
+            .map_err(|error| format!("Film-border state worker failed: {error}"))??
+        }
+    };
+
+    let cache_key = film_border_cache_key(&roll_id, &file_path, geom.as_ref());
+    if let Some(cached) = state.film_border_cache.get(&cache_key) {
+        return Ok(cached.clone());
+    }
+
+    let result = tokio::task::spawn_blocking(move || {
         detect_film_border_from_encoded(&encoded, roll_format.as_deref(), geom.as_ref())
     })
     .await
@@ -13098,7 +13176,7 @@ fn should_apply_sprocket_mask(crop_uv: [f32; 2], bounds: [f32; 4], sprocket_uv: 
 
 #[inline]
 fn should_apply_sprocket_mask_for_area(
-    crop_uv: [f32; 2],
+    oriented_uv: [f32; 2],
     points: &[[f32; 2]; 4],
     sprocket_uv: [f32; 2],
 ) -> bool {
@@ -13109,10 +13187,10 @@ fn should_apply_sprocket_mask_for_area(
             (actual[0] - expected[0]).abs() <= 0.001 && (actual[1] - expected[1]).abs() <= 0.001
         });
     if !full_frame {
-        return !point_in_film_area(crop_uv, points, 0.0);
+        return !point_in_film_area(oriented_uv, points, 0.0);
     }
 
-    should_apply_sprocket_mask(crop_uv, [0.0, 0.0, 1.0, 1.0], sprocket_uv)
+    should_apply_sprocket_mask(oriented_uv, [0.0, 0.0, 1.0, 1.0], sprocket_uv)
 }
 
 fn apply_batch_geometry_to_item(
@@ -13200,6 +13278,7 @@ pub async fn batch_copy_settings(
                             "[Batch Settings] committed geometry cache refresh failed: {error}"
                         );
                     }
+                    clear_film_border_cache_for_file(&state, &item.roll_id, &item.file_path);
                 }
                 if inherited.contains(&key) {
                     if let Some(base_color) = parsed_base_color.as_ref() {
@@ -14161,13 +14240,20 @@ fn collect_film_area_rgb32(
         geom.calibration_points
             .unwrap_or([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
     let has_film_area = geom.calibration_points.is_some();
-    collect_mapped_rgb32(proxy, quality, geom, reject_saturated, |uv| {
-        // Do not let nearest-neighbour samples exactly on the selected edge pick
-        // up a one-pixel lamp-panel/sprocket fringe. The margin is sub-pixel on a
-        // normal proxy and scales with the source resolution.
-        let region_margin = 1.0 / proxy.width().max(proxy.height()).max(1) as f32;
-        !has_film_area || point_in_film_area(uv, &points, region_margin)
-    })
+    collect_mapped_rgb32(
+        proxy,
+        quality,
+        geom,
+        reject_saturated,
+        [0.0, 0.0, 1.0, 1.0],
+        |uv| {
+            // Do not let nearest-neighbour samples exactly on the selected edge pick
+            // up a one-pixel lamp-panel/sprocket fringe. The margin is sub-pixel on a
+            // normal proxy and scales with the source resolution.
+            let region_margin = 1.0 / proxy.width().max(proxy.height()).max(1) as f32;
+            !has_film_area || point_in_film_area(uv, &points, region_margin)
+        },
+    )
     .into_iter()
     .map(|(_, pixel)| pixel)
     .collect()
@@ -14185,7 +14271,7 @@ fn collect_film_area_band_rgb32(
     let Some(points) = geom.calibration_points else {
         return Vec::new();
     };
-    collect_mapped_rgb32(proxy, quality, geom, true, |uv| {
+    collect_mapped_rgb32(proxy, quality, geom, true, [0.0, 0.0, 1.0, 1.0], |uv| {
         let inside = point_in_film_area(uv, &points, band);
         let outside = point_in_film_area(uv, &points, -band);
         outside && !inside
@@ -14197,7 +14283,10 @@ fn collect_mapped_rgb32(
     quality: Option<&crate::raw_backend::QualityMask>,
     geom: &GeometryState,
     reject_saturated: bool,
-    in_region: impl Fn([f32; 2]) -> bool,
+    // Film-area analysis passes the full frame; the region callback receives
+    // the perspective/lens-warped UV that the renderer uses for its overlay.
+    sample_rect: [f32; 4],
+    mut in_region: impl FnMut([f32; 2]) -> bool,
 ) -> Vec<([f32; 2], [f32; 3])> {
     const SAMPLE_EDGE: u32 = 512;
     let (source_width, source_height) = proxy.dimensions();
@@ -14215,12 +14304,12 @@ fn collect_mapped_rgb32(
                 x as f32 / (sample_width - 1) as f32,
                 y as f32 / (sample_height - 1) as f32,
             ];
-            let crop_uv = [
-                geom.crop_rect.x + base_uv[0] * geom.crop_rect.width,
-                geom.crop_rect.y + base_uv[1] * geom.crop_rect.height,
+            let sample_uv = [
+                sample_rect[0] + base_uv[0] * sample_rect[2],
+                sample_rect[1] + base_uv[1] * sample_rect[3],
             ];
             let Some(perspective_uv) = apply_perspective_uv(
-                crop_uv,
+                sample_uv,
                 geom.perspective_vertical,
                 geom.perspective_horizontal,
                 geom.perspective_aspect,
@@ -14232,7 +14321,7 @@ fn collect_mapped_rgb32(
             else {
                 continue;
             };
-            if !in_region(crop_uv) {
+            if !in_region(oriented_uv) {
                 continue;
             }
             let source_uv =
@@ -14245,7 +14334,7 @@ fn collect_mapped_rgb32(
             }) {
                 continue;
             }
-            values.push((crop_uv, pixel));
+            values.push((oriented_uv, pixel));
         }
     }
     values
@@ -14637,7 +14726,7 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                     .map(|(value, coefficient)| value * coefficient)
                     .sum::<f32>();
                 let effective_sprocket_uv = sprocket_uv.unwrap_or([0.5, 0.05]);
-                if should_apply_sprocket_mask_for_area(crop_uv, &points, effective_sprocket_uv) {
+                if should_apply_sprocket_mask_for_area(warped_uv, &points, effective_sprocket_uv) {
                     let mask = sprocket_white_mask(raw_luma - target_luma, tolerance, feather);
                     mask_slot[0] = (mask.clamp(0.0, 1.0) * 255.0).round() as u8;
                     for channel in &mut rendered {
@@ -20007,12 +20096,8 @@ fn invalidate_relocated_state_caches(
         write_lock(&state.proxy_loaded_order).retain(|id| !relocated_ids.contains(id));
     }
     for (old_path, new_path) in mapping_by_old {
-        state
-            .film_border_cache
-            .remove(&format!("{roll_id}::{old_path}"));
-        state
-            .film_border_cache
-            .remove(&format!("{roll_id}::{}", normalize_path(new_path)));
+        clear_film_border_cache_for_file(state, roll_id, old_path);
+        clear_film_border_cache_for_file(state, roll_id, new_path);
     }
     state_updated_count
 }
@@ -34977,10 +35062,11 @@ mod library_management_contract_tests {
 mod export_contract_tests {
     use super::{
         build_response_buffer_from_proxy, build_response_buffer_from_proxy_with_state,
-        co_sited_density_extremes, compute_auto_color_limits,
-        decode_uncompressed_linear_dng_reduced, density_histogram_extremes, embedded_input_profile,
-        encode_export_buffer, encode_export_buffer_linear, export_dimensions,
-        export_profile_for_output, gaussian_blur_rgb16_parallel, insert_png_icc,
+        co_sited_density_extremes, collect_content_density_samples, collect_film_area_band_rgb32,
+        collect_mapped_rgb32, compute_auto_color_limits, decode_uncompressed_linear_dng_reduced,
+        density_histogram_extremes, embedded_input_profile, encode_export_buffer,
+        encode_export_buffer_linear, export_dimensions, export_profile_for_output,
+        gaussian_blur_rgb16_parallel, insert_png_icc, map_oriented_uv_to_source,
         normalize_persisted_geometry_for_rendered_image, png_crc32, point_in_film_area,
         read_classic_tiff_directory, render_f32_shader_equivalent, render_shader_equivalent,
         reserve_export_path, sanitize_export_file_stem, should_apply_sprocket_mask,
@@ -34993,6 +35079,7 @@ mod export_contract_tests {
         DensityAnchors, FilmMode, GeometryState, PipelineState, ProcessingContract, TuningParams,
     };
     use crate::color_science::ColorSpaceId;
+    use crate::core_math::{apply_lens_distortion_uv, apply_perspective_uv};
     use image::{ColorType, GenericImageView, ImageBuffer, Rgb};
     use std::collections::HashSet;
 
@@ -35208,6 +35295,111 @@ mod export_contract_tests {
             &area,
             [0.12, 0.12],
         ));
+    }
+
+    #[test]
+    fn film_area_band_ignores_the_composition_crop() {
+        let proxy = ImageBuffer::from_pixel(48, 32, Rgb([0.5, 0.5, 0.5]));
+        let mut geom = GeometryState::default();
+        geom.calibration_points = Some([[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]]);
+        geom.crop_rect = crate::app_state::CropRect {
+            x: 0.45,
+            y: 0.45,
+            width: 0.1,
+            height: 0.1,
+        };
+
+        let band = collect_film_area_band_rgb32(&proxy, None, &geom, 0.02);
+
+        assert!(!band.is_empty());
+        assert!(band.iter().any(|(uv, _)| {
+            uv[0] < geom.crop_rect.x
+                || uv[0] > geom.crop_rect.x + geom.crop_rect.width
+                || uv[1] < geom.crop_rect.y
+                || uv[1] > geom.crop_rect.y + geom.crop_rect.height
+        }));
+    }
+
+    #[test]
+    fn mapped_sampling_region_uses_the_warped_coordinates() {
+        let proxy = ImageBuffer::from_pixel(8, 8, Rgb([0.5, 0.5, 0.5]));
+        let mut geom = GeometryState::default();
+        geom.perspective_horizontal = 30.0;
+        geom.perspective_vertical = -20.0;
+        geom.lens_distortion = 15.0;
+        let mut sampled = Vec::new();
+
+        let _ = collect_mapped_rgb32(&proxy, None, &geom, false, [0.0, 0.0, 1.0, 1.0], |uv| {
+            sampled.push(uv);
+            true
+        });
+
+        assert_eq!(sampled.len(), 512 * 512);
+        for index in [0, 257 * 512 + 257, 511 * 512 + 511] {
+            let x = index % 512;
+            let y = index / 512;
+            let base = [x as f32 / 511.0, y as f32 / 511.0];
+            let perspective = apply_perspective_uv(
+                base,
+                geom.perspective_vertical,
+                geom.perspective_horizontal,
+                geom.perspective_aspect,
+                geom.perspective_scale,
+            )
+            .unwrap();
+            let expected = apply_lens_distortion_uv(perspective, geom.lens_distortion).unwrap();
+            assert!((sampled[index][0] - expected[0]).abs() < 1e-6);
+            assert!((sampled[index][1] - expected[1]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn content_density_filter_uses_oriented_uv_after_perspective_and_lens_warp() {
+        let proxy = ImageBuffer::from_pixel(8, 8, Rgb([0.5, 0.5, 0.5]));
+        let mut geom = GeometryState::default();
+        geom.perspective_horizontal = 45.0;
+        geom.perspective_vertical = -30.0;
+        geom.lens_distortion = 25.0;
+        geom.calibration_points = Some([[0.15, 0.15], [0.65, 0.15], [0.65, 0.65], [0.15, 0.65]]);
+        let points = geom.calibration_points.unwrap();
+
+        let samples = collect_content_density_samples(&proxy, None, &geom, [0.0; 3], None, true);
+        let mut oriented_expected = 0usize;
+        let mut crop_expected = 0usize;
+        for y in 0..512u32 {
+            for x in 0..512u32 {
+                let base_uv = [x as f32 / 511.0, y as f32 / 511.0];
+                let crop_uv = [
+                    geom.crop_rect.x + base_uv[0] * geom.crop_rect.width,
+                    geom.crop_rect.y + base_uv[1] * geom.crop_rect.height,
+                ];
+                let perspective = apply_perspective_uv(
+                    crop_uv,
+                    geom.perspective_vertical,
+                    geom.perspective_horizontal,
+                    geom.perspective_aspect,
+                    geom.perspective_scale,
+                )
+                .unwrap();
+                let oriented = apply_lens_distortion_uv(perspective, geom.lens_distortion).unwrap();
+                let source = map_oriented_uv_to_source(oriented, 8, 8, &geom);
+                if source[0] < 0.0 || source[0] > 1.0 || source[1] < 0.0 || source[1] > 1.0 {
+                    continue;
+                }
+                if point_in_film_area(oriented, &points, 0.0) {
+                    oriented_expected += 1;
+                }
+                if point_in_film_area(crop_uv, &points, 0.0) {
+                    crop_expected += 1;
+                }
+            }
+        }
+
+        assert_ne!(
+            oriented_expected, crop_expected,
+            "the synthetic warp must distinguish pre- and post-warp Film Area filtering"
+        );
+        assert_eq!(samples.len(), oriented_expected);
     }
 
     #[test]

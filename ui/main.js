@@ -3283,7 +3283,7 @@ function initWebGL({ quiet = false } = {}) {
                 || distance(u_calib_pts[3], vec2(0.0, 1.0)) > 0.001;
             bool apply_sprocket_mask = false;
             if (has_visible_border) {
-                apply_sprocket_mask = !insideFilmArea(v_texcoord);
+                apply_sprocket_mask = !insideFilmArea(oriented_uv);
             } else {
                 vec2 effective_sprocket_uv = u_sprocket_uv.x >= 0.0 ? u_sprocket_uv : vec2(0.5, 0.05);
                 float horizontal_edge = min(effective_sprocket_uv.x, 1.0 - effective_sprocket_uv.x);
@@ -3292,8 +3292,8 @@ function initWebGL({ quiet = false } = {}) {
                 float sampled_edge = sampled_horizontal_edge ? vertical_edge : horizontal_edge;
                 float edge_band = clamp(sampled_edge * 1.75, 0.16, 0.24);
                 float pixel_edge = sampled_horizontal_edge
-                    ? min(v_texcoord.y, 1.0 - v_texcoord.y)
-                    : min(v_texcoord.x, 1.0 - v_texcoord.x);
+                    ? min(oriented_uv.y, 1.0 - oriented_uv.y)
+                    : min(oriented_uv.x, 1.0 - oriented_uv.x);
                 apply_sprocket_mask = pixel_edge <= edge_band;
             }
             if (apply_sprocket_mask) {
@@ -9005,6 +9005,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
         proxyHasAnalyzedBase = false;
         currentBaseDensity = [0, 0, 0];
         current_geom = NexFilmGeometry.normalizeGeometryState(state.geom);
+        cropAspectPreset.value = 'free';
         const needsFilmAreaConfirmation = NexFilmGeometry.needsFilmAreaConfirmation(current_geom);
         if (needsFilmAreaConfirmation) {
             current_geom.calibration_points = null;
@@ -10096,7 +10097,7 @@ let activeFineRotationDrag = null;
 let cropRotationInputUndoPushed = false;
 
 function currentFineRotationAngle() {
-    return roundRotationDegrees(current_geom.angle);
+    return roundRotationDegrees(NexFilmGeometry.getVisualRotationAngle(current_geom));
 }
 
 function updateCropRotationUI() {
@@ -10113,10 +10114,14 @@ function updateCropRotationUI() {
 // across an angle change would slide and rescale them over the picture, which is
 // what makes a crop box and the image look detached. Re-place them through the
 // picture's own frame so only the angle changes.
-function applyGeometryAngle(nextAngle) {
+function applyGeometryAngle(nextVisualAngle) {
     const width = Math.max(1, currentImageWidth);
     const height = Math.max(1, currentImageHeight);
-    const angle = Math.max(-45, Math.min(45, roundRotationDegrees(Number(nextAngle) || 0)));
+    const visualAngle = Math.max(
+        -45,
+        Math.min(45, roundRotationDegrees(Number(nextVisualAngle) || 0))
+    );
+    const angle = NexFilmGeometry.getStoredRotationAngle(visualAngle, current_geom);
     const from = { ...current_geom };
     const to = { ...current_geom, angle };
     if (Math.abs((Number(from.angle) || 0) - angle) > 1e-9) {
@@ -10334,10 +10339,17 @@ function activeNormalizedCropAspect() {
         currentImageHeight,
         current_geom
     );
+    const naturalSize = NexFilmGeometry.getOrientedDimensions(
+        currentImageWidth,
+        currentImageHeight,
+        { ...current_geom, angle: 0 }
+    );
     return getNormalizedCropAspect(
         cropAspectPreset.value,
         orientedSize.width,
-        orientedSize.height
+        orientedSize.height,
+        naturalSize.width,
+        naturalSize.height
     );
 }
 
@@ -10376,7 +10388,9 @@ function updateLensDistortionUI() {
 function updatePerspectiveUI() {
     current_geom = NexFilmGeometry.normalizeGeometryState(current_geom);
     Object.entries(perspectiveControls).forEach(([key, control]) => {
-        const value = current_geom[key];
+        const value = key === 'angle'
+            ? NexFilmGeometry.getVisualRotationAngle(current_geom)
+            : current_geom[key];
         control.el.value = key === 'perspective_scale' ? String(value * 100) : String(value);
         control.val.textContent = formatPerspectiveValue(key, value);
         updateSliderTrack(control.el);
@@ -10466,6 +10480,9 @@ perspectiveConstrain.addEventListener('change', () => {
 btnResetPerspective.addEventListener('click', () => {
     if (!activeId) return;
     pushUndoState();
+    if (Math.abs(Number(current_geom.angle) || 0) > 1e-9) {
+        applyGeometryAngle(0);
+    }
     Object.assign(current_geom, {
         angle: 0,
         perspective_vertical: 0,
@@ -10476,15 +10493,18 @@ btnResetPerspective.addEventListener('click', () => {
         constrain_crop: false,
     });
     updatePerspectiveUI();
+    updateCanvasTransform();
+    requestRender();
     sendGeometrySync();
 });
 
 
-function updateSpatialSamples(transform) {
-    if (isCalibrationMode && transform.calibrationPoints) {
-        calibrationPoints = cloneCalibrationPoints(transform.calibrationPoints);
-    } else if (current_geom.calibration_points) {
-        current_geom.calibration_points = transform.calibrationPoints;
+function updateSpatialSamples(transform, draftTransform = null) {
+    if (current_geom.calibration_points && transform.calibrationPoints) {
+        current_geom.calibration_points = cloneCalibrationPoints(transform.calibrationPoints);
+    }
+    if (isCalibrationMode && draftTransform?.calibrationPoints) {
+        calibrationPoints = cloneCalibrationPoints(draftTransform.calibrationPoints);
     }
     if (currentSprocketUV[0] >= 0 && currentSprocketUV[1] >= 0) {
         currentSprocketUV = new Float32Array(transform.transformPoint(currentSprocketUV));
@@ -10538,13 +10558,19 @@ function applyQuarterTurn(action) {
     const turn = getQuarterTurnAction(action);
     if (!turn) return;
     pushUndoState();
-    const transformSource = isCalibrationMode
-        ? { ...current_geom, calibration_points: cloneCalibrationPoints() }
-        : current_geom;
-    const transformed = NexFilmGeometry.transformGeometryForQuarterTurn(transformSource, turn.clockwise);
-    current_geom.rotate_90_count += turn.turnDelta;
+    const transformed = NexFilmGeometry.transformGeometryForQuarterTurn(
+        current_geom,
+        turn.clockwise
+    );
+    const draftTransformed = isCalibrationMode
+        ? NexFilmGeometry.transformGeometryForQuarterTurn({
+            crop_rect: current_geom.crop_rect,
+            calibration_points: cloneCalibrationPoints(),
+        }, turn.clockwise)
+        : null;
+    current_geom.rotate_90_count += turn.turnDelta * NexFilmGeometry.getMirrorParity(current_geom);
     current_geom.crop_rect = transformed.cropRect;
-    updateSpatialSamples(transformed);
+    updateSpatialSamples(transformed, draftTransformed);
     refitCropToActiveAspect();
     updatePerspectiveUI();
     sendGeometrySync();
@@ -10555,25 +10581,33 @@ btnRotateRight.addEventListener('click', () => applyQuarterTurn('right'));
 
 btnFlipH.addEventListener('click', () => {
     if (!activeId) return; pushUndoState();
-    const transformSource = isCalibrationMode
-        ? { ...current_geom, calibration_points: cloneCalibrationPoints() }
-        : current_geom;
-    const transformed = NexFilmGeometry.transformGeometryForFlip(transformSource, true, false);
+    const transformed = NexFilmGeometry.transformGeometryForFlip(current_geom, true, false);
+    const draftTransformed = isCalibrationMode
+        ? NexFilmGeometry.transformGeometryForFlip({
+            crop_rect: current_geom.crop_rect,
+            calibration_points: cloneCalibrationPoints(),
+        }, true, false)
+        : null;
     current_geom.flip_h = !current_geom.flip_h;
     current_geom.crop_rect = transformed.cropRect;
-    updateSpatialSamples(transformed);
+    updateSpatialSamples(transformed, draftTransformed);
+    updatePerspectiveUI();
     sendGeometrySync();
 });
 
 btnFlipV.addEventListener('click', () => {
     if (!activeId) return; pushUndoState();
-    const transformSource = isCalibrationMode
-        ? { ...current_geom, calibration_points: cloneCalibrationPoints() }
-        : current_geom;
-    const transformed = NexFilmGeometry.transformGeometryForFlip(transformSource, false, true);
+    const transformed = NexFilmGeometry.transformGeometryForFlip(current_geom, false, true);
+    const draftTransformed = isCalibrationMode
+        ? NexFilmGeometry.transformGeometryForFlip({
+            crop_rect: current_geom.crop_rect,
+            calibration_points: cloneCalibrationPoints(),
+        }, false, true)
+        : null;
     current_geom.flip_v = !current_geom.flip_v;
     current_geom.crop_rect = transformed.cropRect;
-    updateSpatialSamples(transformed);
+    updateSpatialSamples(transformed, draftTransformed);
+    updatePerspectiveUI();
     sendGeometrySync();
 });
 
@@ -11279,6 +11313,7 @@ document.getElementById('btn-reset-crop').addEventListener('click', async () => 
 function enterCalibrationMode() {
     calibrationRevision++;
     isCalibrationMode = true;
+    if (isPerspectiveMode) setPerspectiveMode(false);
     // Film-area editing needs the whole oriented frame on the canvas; the crop
     // box would narrow it to the finished view and shift the quad.
     if (isCropMode) setCropMode(false);
@@ -11751,7 +11786,8 @@ cropOverlay.addEventListener('pointerdown', (e) => {
     pushUndoState();
     isDraggingCrop = true; dragStartPos = { x: e.clientX, y: e.clientY };
     if (dragType === 'rotate') sliderDragActive = true;
-    dragStartRect = clampCropRect(current_geom.crop_rect); dragStartAngle = current_geom.angle;
+    dragStartRect = clampCropRect(current_geom.crop_rect);
+    dragStartAngle = currentFineRotationAngle();
     // Rotating re-anchors the crop and the film area, so a cancelled drag has to
     // put back the whole geometry, not just the angle.
     dragStartGeom = JSON.parse(JSON.stringify(current_geom));
@@ -11787,7 +11823,7 @@ window.addEventListener('pointermove', (e) => {
         const currentRad = Math.atan2(e.clientY - dragCenter.y, e.clientX - dragCenter.x);
         if (e.shiftKey !== cropRotateShiftFine) {
             cropRotateAnchorRad = currentRad;
-            cropRotateAnchorAngle = current_geom.angle;
+            cropRotateAnchorAngle = currentFineRotationAngle();
             cropRotateShiftFine = e.shiftKey;
         }
         let deltaDeg = (currentRad - cropRotateAnchorRad) * (180 / Math.PI);

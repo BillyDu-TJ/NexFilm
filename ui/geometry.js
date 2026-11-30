@@ -13,6 +13,19 @@
         return ((turns % 4) + 4) % 4;
     }
 
+    function getMirrorParity(geom) {
+        const state = geom || {};
+        return Boolean(state.flip_h) !== Boolean(state.flip_v) ? -1 : 1;
+    }
+
+    function getVisualRotationAngle(geom) {
+        return numberOrZero(geom && geom.angle) * getMirrorParity(geom);
+    }
+
+    function getStoredRotationAngle(visualAngle, geom) {
+        return numberOrZero(visualAngle) * getMirrorParity(geom);
+    }
+
     function getRotationLayout(width, height, angleDegrees) {
         const sourceWidth = Math.max(1, numberOrZero(width));
         const sourceHeight = Math.max(1, numberOrZero(height));
@@ -291,9 +304,13 @@
 
     function anchorQuadForAngleChange(points, width, height, fromGeom, toGeom) {
         if (!Array.isArray(points)) return points;
-        return points.map(point =>
-            anchorPointForAngleChange(point, width, height, fromGeom, toGeom)
-        );
+        return points.map(point => {
+            const anchored = anchorPointForAngleChange(point, width, height, fromGeom, toGeom);
+            return [
+                Math.max(0, Math.min(1, anchored[0])),
+                Math.max(0, Math.min(1, anchored[1])),
+            ];
+        });
     }
 
     // Keep the picture point under the crop centre and the physical crop size.
@@ -465,11 +482,9 @@
         };
     }
 
-    function transformPointForQuarterTurn(point, clockwise, flipH, flipV) {
+    function transformPointForQuarterTurn(point, clockwise) {
         let x = numberOrZero(point[0]);
         let y = numberOrZero(point[1]);
-        if (flipV) y = 1 - y;
-        if (flipH) x = 1 - x;
         if (clockwise) {
             const oldX = x;
             x = 1 - y;
@@ -479,8 +494,6 @@
             x = y;
             y = 1 - oldX;
         }
-        if (flipH) x = 1 - x;
-        if (flipV) y = 1 - y;
         return [x, y];
     }
 
@@ -746,9 +759,7 @@
     }
 
     function transformGeometryForQuarterTurn(geom, clockwise) {
-        const flipH = !!geom.flip_h;
-        const flipV = !!geom.flip_v;
-        const transformPoint = point => transformPointForQuarterTurn(point, clockwise, flipH, flipV);
+        const transformPoint = point => transformPointForQuarterTurn(point, clockwise);
         return {
             cropRect: transformRect(geom.crop_rect, transformPoint),
             calibrationPoints: reorderCalibrationPoints(geom.calibration_points, transformPoint),
@@ -767,6 +778,9 @@
 
     return {
         normalizeGeometryState,
+        getMirrorParity,
+        getVisualRotationAngle,
+        getStoredRotationAngle,
         needsFilmAreaConfirmation,
         getFilmAreaCalibrationDraft,
         mapPerspectivePoint,

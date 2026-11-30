@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const interactions = require('./develop-interactions.js');
+const geometry = require('./geometry.js');
 
 assert.deepEqual(
     interactions.normalizeWheelDelta({ deltaX: 2, deltaY: -3, deltaMode: 1 }, 900, 18),
@@ -143,6 +144,26 @@ assert.deepEqual(
 const normalized23 = interactions.getNormalizedCropAspect('2:3', 6000, 4000);
 assert.ok(Math.abs(normalized23 - 4 / 9) < 1e-12);
 assert.equal(interactions.getNormalizedCropAspect('original', 6000, 4000), 1);
+assert.ok(Math.abs(
+    interactions.getNormalizedCropAspect('original', 7072, 7072, 6000, 4000) - 1.5
+) < 1e-12);
+assert.ok(Math.abs(
+    interactions.getNormalizedCropAspect('original', 6580, 5460, 6000, 4000) - (1.5 * 5460 / 6580)
+) < 1e-12);
+for (const angle of [15, 45]) {
+    const oriented = geometry.getOrientedDimensions(6000, 4000, { angle });
+    const natural = geometry.getOrientedDimensions(6000, 4000, { angle: 0 });
+    const normalized = interactions.getNormalizedCropAspect(
+        'original',
+        oriented.width,
+        oriented.height,
+        natural.width,
+        natural.height
+    );
+    assert.ok(Math.abs(
+        normalized * oriented.width / oriented.height - 1.5
+    ) < 1e-12, `original crop aspect stays natural at ${angle} degrees`);
+}
 assert.equal(interactions.getNormalizedCropAspect('free', 6000, 4000), null);
 
 const fitted = interactions.fitCropRectToAspect(
