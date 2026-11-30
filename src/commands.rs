@@ -5131,81 +5131,6 @@ fn apply_roll_anchor_report(state: &mut PipelineState) {
     report.uses_physical_anchors = true;
 }
 
-fn compute_pristine_proxy(
-    proxy: &ImageBuffer<Rgb<u16>, Vec<u16>>,
-    prophoto_estimate_proxy: Option<&ImageBuffer<Rgb<f32>, Vec<f32>>>,
-    relative_transmission_proxy: Option<&ImageBuffer<Rgb<f32>, Vec<f32>>>,
-    relative_transmission_quality: Option<&crate::raw_backend::QualityMask>,
-    base_color: &BaseColor,
-    pipeline_state: &PipelineState,
-    mode: FilmMode,
-) -> ImageBuffer<Rgb<f32>, Vec<f32>> {
-    let pipeline = if is_smart_auto_compatibility(pipeline_state) {
-        FilmPipeline::new(
-            [base_color.base_r, base_color.base_g, base_color.base_b],
-            [0.0, 0.0, 0.0],
-            mode,
-        )
-    } else {
-        FilmPipeline::from_state(pipeline_state, base_color, [0.0, 0.0, 0.0], mode)
-    };
-    let (width, height) = proxy.dimensions();
-    let mut pristine = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(width, height);
-
-    let out_pixels: &mut [f32] = pristine.as_mut();
-
-    if pipeline_state.contract == ProcessingContract::CaptureCorrectedV11 {
-        if let (Some(measured), Some(quality)) = (
-            relative_transmission_proxy.filter(|image| image.dimensions() == proxy.dimensions()),
-            relative_transmission_quality,
-        ) {
-            measured
-                .as_raw()
-                .par_chunks_exact(3)
-                .zip(quality.valid.par_iter())
-                .zip(out_pixels.par_chunks_exact_mut(3))
-                .for_each(|((in_px, valid), out_px)| {
-                    let density =
-                        pipeline.compute_relative_density(&[in_px[0], in_px[1], in_px[2]], *valid);
-                    out_px.copy_from_slice(&density.unwrap_or([f32::NAN; 3]));
-                });
-            return pristine;
-        }
-    }
-
-    if !is_smart_auto_compatibility(pipeline_state) {
-        if let Some(prophoto_estimate) =
-            prophoto_estimate_proxy.filter(|image| image.dimensions() == proxy.dimensions())
-        {
-            prophoto_estimate
-                .as_raw()
-                .par_chunks_exact(3)
-                .zip(out_pixels.par_chunks_exact_mut(3))
-                .for_each(|(in_px, out_px)| {
-                    out_px.copy_from_slice(
-                        &pipeline.compute_true_density(&[in_px[0], in_px[1], in_px[2]]),
-                    );
-                });
-            return pristine;
-        }
-    }
-    {
-        proxy
-            .as_raw()
-            .par_chunks_exact(3)
-            .zip(out_pixels.par_chunks_exact_mut(3))
-            .for_each(|(in_px, out_px)| {
-                out_px.copy_from_slice(&pipeline.compute_true_density(&[
-                    in_px[0] as f32 / 65535.0,
-                    in_px[1] as f32 / 65535.0,
-                    in_px[2] as f32 / 65535.0,
-                ]));
-            });
-    }
-
-    pristine
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct AutoColorLimits {
     pub d_min: [f32; 3],
@@ -5252,6 +5177,70 @@ fn map_oriented_uv_to_source(
     map_oriented_uv_to_source_impl(uv, source_width, source_height, geom)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RotationLayout {
+    width: f32,
+    height: f32,
+    diagonal: f32,
+    source_offset_x: f32,
+    source_offset_y: f32,
+    crop_offset_x: f32,
+    crop_offset_y: f32,
+}
+
+/// The rotated bounding box `ui/geometry.js` places the frame in.
+///
+/// `map_oriented_uv_to_source` maps through this box, so the renderer's output
+/// dimensions have to come from the same numbers. Otherwise a fine angle
+/// stretches the render while the preview keeps the photograph's aspect.
+fn rotation_layout(source_width: f32, source_height: f32, angle_degrees: f32) -> RotationLayout {
+    let source_width = source_width.max(1.0);
+    let source_height = source_height.max(1.0);
+    if angle_degrees.abs() <= 0.01 {
+        return RotationLayout {
+            width: source_width,
+            height: source_height,
+            diagonal: 0.0,
+            source_offset_x: 0.0,
+            source_offset_y: 0.0,
+            crop_offset_x: 0.0,
+            crop_offset_y: 0.0,
+        };
+    }
+    let sine = angle_degrees.to_radians().sin();
+    let cosine = angle_degrees.to_radians().cos();
+    let width = (source_width * cosine.abs() + source_height * sine.abs()).ceil();
+    let height = (source_width * sine.abs() + source_height * cosine.abs()).ceil();
+    let diagonal = source_width.hypot(source_height).ceil();
+    RotationLayout {
+        width,
+        height,
+        diagonal,
+        source_offset_x: ((diagonal - source_width) / 2.0).trunc(),
+        source_offset_y: ((diagonal - source_height) / 2.0).trunc(),
+        crop_offset_x: ((diagonal - width) / 2.0).trunc(),
+        crop_offset_y: ((diagonal - height) / 2.0).trunc(),
+    }
+}
+
+fn oriented_image_dimensions(
+    source_width: u32,
+    source_height: u32,
+    geom: &GeometryState,
+) -> (u32, u32) {
+    let layout = rotation_layout(
+        source_width.max(1) as f32,
+        source_height.max(1) as f32,
+        geom.angle,
+    );
+    let (width, height) = if geom.rotate_90_count.rem_euclid(2) == 1 {
+        (layout.height, layout.width)
+    } else {
+        (layout.width, layout.height)
+    };
+    (width.max(1.0) as u32, height.max(1.0) as u32)
+}
+
 /// Apply the frame's quarter turns and flips to a display-referred image.
 ///
 /// This is the image-space counterpart of `map_oriented_uv_to_source`: rotating
@@ -5260,6 +5249,7 @@ fn map_oriented_uv_to_source(
 /// show the frame the user graded; without it a flipped frame looked upside down
 /// in the Library and the filmstrip while the preview and the export were the
 /// other way up.
+#[cfg(test)]
 fn orient_display_image(image: image::RgbImage, geom: &GeometryState) -> image::RgbImage {
     let mut current = image;
     match geom.rotate_90_count.rem_euclid(4) {
@@ -5286,42 +5276,12 @@ fn map_oriented_uv_to_source_impl(
 ) -> [f32; 2] {
     let source_width = source_width.max(1) as f32;
     let source_height = source_height.max(1) as f32;
-    let angle = if geom.angle.abs() > 0.01 {
-        geom.angle.to_radians()
-    } else {
-        0.0
-    };
-    let (
-        layout_width,
-        layout_height,
-        diagonal,
-        source_offset_x,
-        source_offset_y,
-        crop_offset_x,
-        crop_offset_y,
-    ) = if angle == 0.0 {
-        (source_width, source_height, 0.0, 0.0, 0.0, 0.0, 0.0)
-    } else {
-        let sine = angle.sin();
-        let cosine = angle.cos();
-        let width = (source_width * cosine.abs() + source_height * sine.abs()).ceil();
-        let height = (source_width * sine.abs() + source_height * cosine.abs()).ceil();
-        let diagonal = source_width.hypot(source_height).ceil();
-        (
-            width,
-            height,
-            diagonal,
-            ((diagonal - source_width) / 2.0).trunc(),
-            ((diagonal - source_height) / 2.0).trunc(),
-            ((diagonal - width) / 2.0).trunc(),
-            ((diagonal - height) / 2.0).trunc(),
-        )
-    };
+    let layout = rotation_layout(source_width, source_height, geom.angle);
     let turns = geom.rotate_90_count.rem_euclid(4);
     let (oriented_width, oriented_height) = if turns % 2 == 0 {
-        (layout_width, layout_height)
+        (layout.width, layout.height)
     } else {
-        (layout_height, layout_width)
+        (layout.height, layout.width)
     };
     let mut x = uv[0] * oriented_width;
     let mut y = uv[1] * oriented_height;
@@ -5332,22 +5292,23 @@ fn map_oriented_uv_to_source_impl(
         y = oriented_height - y;
     }
     let (rotated_x, rotated_y) = match turns {
-        1 => (y, layout_height - x),
-        2 => (layout_width - x, layout_height - y),
-        3 => (layout_width - y, x),
+        1 => (y, layout.height - x),
+        2 => (layout.width - x, layout.height - y),
+        3 => (layout.width - y, x),
         _ => (x, y),
     };
-    if angle == 0.0 {
+    if layout.diagonal == 0.0 {
         return [rotated_x / source_width, rotated_y / source_height];
     }
 
-    let dx = rotated_x + crop_offset_x - diagonal / 2.0;
-    let dy = rotated_y + crop_offset_y - diagonal / 2.0;
+    let dx = rotated_x + layout.crop_offset_x - layout.diagonal / 2.0;
+    let dy = rotated_y + layout.crop_offset_y - layout.diagonal / 2.0;
+    let angle = geom.angle.to_radians();
     let sine = angle.sin();
     let cosine = angle.cos();
     [
-        (cosine * dx + sine * dy + diagonal / 2.0 - source_offset_x) / source_width,
-        (-sine * dx + cosine * dy + diagonal / 2.0 - source_offset_y) / source_height,
+        (cosine * dx + sine * dy + layout.diagonal / 2.0 - layout.source_offset_x) / source_width,
+        (-sine * dx + cosine * dy + layout.diagonal / 2.0 - layout.source_offset_y) / source_height,
     ]
 }
 
@@ -12098,15 +12059,6 @@ pub async fn auto_invert_roll(
                 item.base_color = base_color;
                 item.pipeline_state = pipeline.clone();
                 item.runtime_pipeline_state = Some(pipeline);
-                item.pristine_proxy = Some(compute_pristine_proxy(
-                    item.proxy_image.as_ref().expect("checked above"),
-                    item.prophoto_estimate_proxy.as_ref(),
-                    item.relative_transmission_proxy.as_ref(),
-                    item.relative_transmission_quality.as_ref(),
-                    &item.base_color,
-                    item.effective_pipeline_state(),
-                    item.params.film_mode.clone(),
-                ));
                 let thumbnail = generate_processed_thumbnail(&item)
                     .ok_or_else(|| "THUMBNAIL_RENDER_FAILED".to_string())?;
                 persist_rendered_thumbnail(&item.roll_id, &item.file_path, &thumbnail)?;
@@ -12528,22 +12480,6 @@ pub async fn sync_thumbnail_buffer(
         if !frame_has_display_endpoints(&read_lock(&item_arc).params) {
             return Ok(());
         }
-        {
-            let mut item = write_lock(&item_arc);
-            if item.pristine_proxy.is_none() {
-                if let Some(proxy) = item.proxy_image.as_ref() {
-                    item.pristine_proxy = Some(compute_pristine_proxy(
-                        proxy,
-                        item.prophoto_estimate_proxy.as_ref(),
-                        item.relative_transmission_proxy.as_ref(),
-                        item.relative_transmission_quality.as_ref(),
-                        &item.base_color,
-                        item.effective_pipeline_state(),
-                        item.params.film_mode.clone(),
-                    ));
-                }
-            }
-        }
         let new_thumbnail = {
             let item = read_lock(&item_arc);
             generate_processed_thumbnail(&item)
@@ -12556,11 +12492,6 @@ pub async fn sync_thumbnail_buffer(
         ensure_current_development_generation(&epoch, generation)?;
         persist_rendered_thumbnail(&item.roll_id, &item.file_path, &new_thumbnail)?;
         item.rendered_thumbnail_base64 = Some(new_thumbnail);
-        if item.effective_pipeline_state().contract != ProcessingContract::LegacyV1
-            && !is_smart_auto_compatibility(item.effective_pipeline_state())
-        {
-            item.pristine_proxy = None;
-        }
         Ok(())
     })
     .await
@@ -14078,6 +14009,124 @@ fn sample_rgb32_nearest_checked(
     Some(pixel)
 }
 
+/// Bilinear read of a 16-bit source for the export sampler.
+///
+/// Texture coordinates use pixel centres (`uv * size - 0.5`), matching the
+/// WebGL preview. At an unrotated, untransformed pixel centre the result is the
+/// source pixel exactly, so the identity export path stays lossless.
+#[inline]
+fn sample_rgb16_linear(image: &ImageBuffer<Rgb<u16>, Vec<u16>>, uv: [f32; 2]) -> Option<[u16; 3]> {
+    if !uv[0].is_finite()
+        || !uv[1].is_finite()
+        || uv[0] < 0.0
+        || uv[0] > 1.0
+        || uv[1] < 0.0
+        || uv[1] > 1.0
+    {
+        return None;
+    }
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let x = (uv[0] * width as f32 - 0.5).clamp(0.0, (width - 1) as f32);
+    let y = (uv[1] * height as f32 - 0.5).clamp(0.0, (height - 1) as f32);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let tx = x - x0 as f32;
+    let ty = y - y0 as f32;
+    let top_left = image.get_pixel(x0, y0);
+    let top_right = image.get_pixel(x1, y0);
+    let bottom_left = image.get_pixel(x0, y1);
+    let bottom_right = image.get_pixel(x1, y1);
+    let mut out = [0u16; 3];
+    for channel in 0..3 {
+        let top =
+            top_left[channel] as f32 + (top_right[channel] as f32 - top_left[channel] as f32) * tx;
+        let bottom = bottom_left[channel] as f32
+            + (bottom_right[channel] as f32 - bottom_left[channel] as f32) * tx;
+        out[channel] = (top + (bottom - top) * ty).clamp(0.0, 65535.0).round() as u16;
+    }
+    Some(out)
+}
+
+/// Bilinear read of an f32 source. Invalid quality-mask neighbours are dropped
+/// and the remaining weights are renormalized; a pixel whose nearest centre is
+/// marked invalid is rejected instead of being invented from its neighbours.
+#[inline]
+fn sample_rgb32_linear_checked(
+    image: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    uv: [f32; 2],
+) -> Option<[f32; 3]> {
+    if !uv[0].is_finite()
+        || !uv[1].is_finite()
+        || uv[0] < 0.0
+        || uv[0] > 1.0
+        || uv[1] < 0.0
+        || uv[1] > 1.0
+    {
+        return None;
+    }
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let x = (uv[0] * width as f32 - 0.5).clamp(0.0, (width - 1) as f32);
+    let y = (uv[1] * height as f32 - 0.5).clamp(0.0, (height - 1) as f32);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let tx = x - x0 as f32;
+    let ty = y - y0 as f32;
+    let taps = [
+        (x0, y0, (1.0 - tx) * (1.0 - ty)),
+        (x1, y0, tx * (1.0 - ty)),
+        (x0, y1, (1.0 - tx) * ty),
+        (x1, y1, tx * ty),
+    ];
+
+    if let Some(quality) = quality {
+        let nearest_x = (uv[0] * width as f32).floor().min((width - 1) as f32) as usize;
+        let nearest_y = (uv[1] * height as f32).floor().min((height - 1) as f32) as usize;
+        if !quality
+            .valid
+            .get(nearest_y * width as usize + nearest_x)
+            .copied()
+            .unwrap_or(false)
+        {
+            return None;
+        }
+    }
+
+    let mut sum = [0.0f32; 3];
+    let mut total_weight = 0.0f32;
+    for (tap_x, tap_y, weight) in taps {
+        if weight <= 0.0 {
+            continue;
+        }
+        if let Some(quality) = quality {
+            if !quality
+                .valid
+                .get(tap_y as usize * width as usize + tap_x as usize)
+                .copied()
+                .unwrap_or(false)
+            {
+                continue;
+            }
+        }
+        let pixel = image.get_pixel(tap_x, tap_y);
+        for channel in 0..3 {
+            sum[channel] += pixel[channel] * weight;
+        }
+        total_weight += weight;
+    }
+    (total_weight > 0.0).then(|| sum.map(|value| value / total_weight))
+}
+
 fn point_in_film_area(point: [f32; 2], points: &[[f32; 2]; 4], margin: f32) -> bool {
     let signed_area = points
         .iter()
@@ -14380,12 +14429,30 @@ fn render_shader_equivalent_core_with_camera_rolloff(
         .then(|| {
             camera_native_matrix.unwrap_or_else(|| positive_to_display_matrix(pipeline_state))
         });
-    let (bw_dmin, bw_dmax) = neutral_density_bounds(params.density.d_min, params.density.d_max);
     // The Master D-Min/D-Max sliders shift whichever endpoints the active
     // route derived. Keeping the shift separate lets a sampled Roll keep its
     // fixed mapping while a frame is still trimmable.
     let density_min_offset = params.density.d_min_offset;
     let density_max_offset = params.density.d_max_offset;
+    // The WebGL shader picks the Roll-Anchored endpoints first and only then
+    // folds them into one neutral BW pair. Doing it in the opposite order
+    // normalises the grey density against three different colour spans.
+    let (base_dmin, base_dmax) = if roll_anchored {
+        (
+            pipeline_state.render_mapping.density_low,
+            pipeline_state.render_mapping.density_high,
+        )
+    } else {
+        (params.density.d_min, params.density.d_max)
+    };
+    let (d_min, d_max) = if params.film_mode == FilmMode::BW {
+        let (bw_low, bw_high) = neutral_density_bounds(base_dmin, base_dmax);
+        ([bw_low; 3], [bw_high; 3])
+    } else {
+        (base_dmin, base_dmax)
+    };
+    let (d_min, d_max) =
+        trim_density_endpoints(d_min, d_max, density_min_offset, density_max_offset);
     // The Tone Curve sits between the Printer Lights and the Aesthetics stage,
     // so it reads the display-referred print and hands the graded value on.
     let tone_curves = ToneCurveSet::new(
@@ -14456,18 +14523,6 @@ fn render_shader_equivalent_core_with_camera_rolloff(
             } else {
                 pipeline.process_pixel(&raw)
             };
-            let (d_min, d_max) = if roll_anchored {
-                (
-                    pipeline_state.render_mapping.density_low,
-                    pipeline_state.render_mapping.density_high,
-                )
-            } else if params.film_mode == FilmMode::BW {
-                ([bw_dmin; 3], [bw_dmax; 3])
-            } else {
-                (params.density.d_min, params.density.d_max)
-            };
-            let (d_min, d_max) =
-                trim_density_endpoints(d_min, d_max, density_min_offset, density_max_offset);
             let working_gamma = if legacy_compatibility {
                 params.density.gamma
             } else {
@@ -14615,7 +14670,7 @@ fn render_shader_equivalent(
         source.width(),
         source.height(),
         |uv| {
-            sample_rgb16_nearest(source, uv).map(|pixel| {
+            sample_rgb16_linear(source, uv).map(|pixel| {
                 [
                     pixel[0] as f32 / 65535.0,
                     pixel[1] as f32 / 65535.0,
@@ -14644,7 +14699,7 @@ fn render_shader_equivalent_with_state(
         source.width(),
         source.height(),
         |uv| {
-            sample_rgb16_nearest(source, uv).map(|pixel| {
+            sample_rgb16_linear(source, uv).map(|pixel| {
                 [
                     pixel[0] as f32 / 65535.0,
                     pixel[1] as f32 / 65535.0,
@@ -14694,20 +14749,17 @@ fn render_f32_shader_equivalent_with_camera_rolloff(
     // The core renderer crops and samples, but it does not place the frame: the
     // WebGL preview applies the quarter turns, flips and angle through its
     // geometry matrix, and this renderer has to do the same or a flipped frame
-    // exports upside down. A quarter turn also swaps the output's aspect.
+    // exports upside down. A quarter turn swaps the output's aspect, and a fine
+    // angle expands it to the same rotated bounding box the preview uses.
     let (source_width, source_height) = (source.width(), source.height());
-    let turned = geom.rotate_90_count.rem_euclid(2) == 1;
-    let (layout_width, layout_height) = if turned {
-        (source_height, source_width)
-    } else {
-        (source_width, source_height)
-    };
+    let (layout_width, layout_height) =
+        oriented_image_dimensions(source_width, source_height, geom);
     render_shader_equivalent_core_with_camera_rolloff(
         layout_width,
         layout_height,
         |uv| {
             let source_uv = map_oriented_uv_to_source(uv, source_width, source_height, geom);
-            sample_rgb32_nearest_checked(source, quality, source_uv)
+            sample_rgb32_linear_checked(source, quality, source_uv)
         },
         params,
         geom,
@@ -15379,21 +15431,12 @@ fn insert_png_icc(encoded: &mut Vec<u8>, profile: &[u8]) -> Result<(), String> {
     if !encoded.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("PNG encoder returned invalid data".to_string());
     }
-    let mut compressed = ZlibEncoder::new(Vec::new(), Compression::default());
-    compressed
-        .write_all(profile)
-        .map_err(|error| format!("ICC profile compression failed: {error}"))?;
-    let compressed = compressed
-        .finish()
-        .map_err(|error| format!("ICC profile compression failed: {error}"))?;
-    let mut payload = b"NexFilm\0".to_vec();
-    payload.push(0);
-    payload.extend_from_slice(&compressed);
-    let mut offset = 8usize;
-    while offset
-        .checked_add(12)
-        .is_some_and(|end| end <= encoded.len())
-    {
+    // ISO/IEC 15948 requires iCCP after IHDR and before the first PLTE/IDAT.
+    // Strict decoders discard an iCCP that follows the image data.
+    let parse_chunk = |offset: usize| -> Result<(usize, [u8; 4], usize), String> {
+        if offset.checked_add(12).is_none_or(|end| end > encoded.len()) {
+            return Err("PNG output has a truncated chunk".to_string());
+        }
         let length = u32::from_be_bytes(
             encoded[offset..offset + 4]
                 .try_into()
@@ -15404,22 +15447,47 @@ fn insert_png_icc(encoded: &mut Vec<u8>, profile: &[u8]) -> Result<(), String> {
             .and_then(|value| value.checked_add(length))
             .ok_or_else(|| "Invalid PNG chunk length".to_string())?;
         if chunk_end > encoded.len() {
-            break;
+            return Err("PNG output has a truncated chunk".to_string());
         }
-        if &encoded[offset + 4..offset + 8] == b"IEND" {
-            let mut chunk = Vec::with_capacity(payload.len() + 12);
-            chunk.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-            chunk.extend_from_slice(b"iCCP");
-            chunk.extend_from_slice(&payload);
-            let mut crc_input = b"iCCP".to_vec();
-            crc_input.extend_from_slice(&payload);
-            chunk.extend_from_slice(&png_crc32(&crc_input).to_be_bytes());
-            encoded.splice(offset..offset, chunk);
+        let chunk_type = encoded[offset + 4..offset + 8]
+            .try_into()
+            .map_err(|_| "Invalid PNG chunk type")?;
+        Ok((length, chunk_type, chunk_end))
+    };
+    let (_, ihdr_type, ihdr_end) = parse_chunk(8)?;
+    if &ihdr_type != b"IHDR" {
+        return Err("PNG output does not start with an IHDR chunk".to_string());
+    }
+    let mut offset = ihdr_end;
+    while offset < encoded.len() {
+        let (_, chunk_type, chunk_end) = parse_chunk(offset)?;
+        if &chunk_type == b"iCCP" {
             return Ok(());
+        }
+        if &chunk_type == b"PLTE" || &chunk_type == b"IDAT" || &chunk_type == b"IEND" {
+            break;
         }
         offset = chunk_end;
     }
-    Err("PNG output does not contain an IEND chunk".to_string())
+    let mut compressed = ZlibEncoder::new(Vec::new(), Compression::default());
+    compressed
+        .write_all(profile)
+        .map_err(|error| format!("ICC profile compression failed: {error}"))?;
+    let compressed = compressed
+        .finish()
+        .map_err(|error| format!("ICC profile compression failed: {error}"))?;
+    let mut payload = b"NexFilm\0".to_vec();
+    payload.push(0);
+    payload.extend_from_slice(&compressed);
+    let mut chunk = Vec::with_capacity(payload.len() + 12);
+    chunk.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    chunk.extend_from_slice(b"iCCP");
+    chunk.extend_from_slice(&payload);
+    let mut crc_input = b"iCCP".to_vec();
+    crc_input.extend_from_slice(&payload);
+    chunk.extend_from_slice(&png_crc32(&crc_input).to_be_bytes());
+    encoded.splice(ihdr_end..ihdr_end, chunk);
+    Ok(())
 }
 
 fn insert_tiff_exif(encoded: &mut Vec<u8>, metadata: &ExportMetadata) -> Result<(), String> {
@@ -21031,251 +21099,553 @@ pub async fn add_user_film(film: String) -> Result<(), String> {
     .map_err(|error| format!("Film database worker failed: {error}"))?
 }
 
-pub fn generate_processed_thumbnail(item: &FilmItem) -> Option<String> {
-    if item.pristine_proxy.is_none() {
-        return None;
-    }
-    let params = &item.params;
-    let base_color = &item.base_color;
-    let master_exposure = params.exposure.exposure;
-    let channel_exposure_offsets = if params.film_mode == FilmMode::BW {
-        [0.0; 3]
-    } else {
-        [
-            params.exposure.exp_r * CHANNEL_CONTROL_SCALE,
-            params.exposure.exp_g * CHANNEL_CONTROL_SCALE,
-            params.exposure.exp_b * CHANNEL_CONTROL_SCALE,
-        ]
+const THUMBNAIL_LONG_EDGE: u32 = 1024;
+const THUMBNAIL_WORKING_LONG_EDGE: u32 = 2048;
+
+/// Clamp a persisted crop before a thumbnail render. The UI normally keeps the
+/// rectangle inside the frame, but a malformed record must not turn the crop
+/// into a zero-width resize.
+fn sanitize_thumbnail_geometry(mut geom: GeometryState) -> GeometryState {
+    let finite = |value: f32, fallback: f32| {
+        if value.is_finite() {
+            value
+        } else {
+            fallback
+        }
     };
+    geom.angle = finite(geom.angle, 0.0);
+    geom.crop_rect.width = finite(geom.crop_rect.width, 1.0).clamp(0.01, 1.0);
+    geom.crop_rect.height = finite(geom.crop_rect.height, 1.0).clamp(0.01, 1.0);
+    geom.crop_rect.x = finite(geom.crop_rect.x, 0.0).clamp(0.0, 1.0 - geom.crop_rect.width);
+    geom.crop_rect.y = finite(geom.crop_rect.y, 0.0).clamp(0.0, 1.0 - geom.crop_rect.height);
+    geom
+}
+
+fn thumbnail_working_u16(
+    source: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+    let (width, height) = source.dimensions();
+    let ratio = (THUMBNAIL_WORKING_LONG_EDGE as f32 / width.max(height).max(1) as f32).min(1.0);
+    if ratio >= 0.999 {
+        return source.clone();
+    }
+    image::imageops::resize(
+        source,
+        (width as f32 * ratio).max(1.0) as u32,
+        (height as f32 * ratio).max(1.0) as u32,
+        FilterType::Triangle,
+    )
+}
+
+fn thumbnail_working_f32(
+    source: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+) -> ImageBuffer<Rgb<f32>, Vec<f32>> {
+    let (width, height) = source.dimensions();
+    let ratio = (THUMBNAIL_WORKING_LONG_EDGE as f32 / width.max(height).max(1) as f32).min(1.0);
+    if ratio >= 0.999 {
+        return source.clone();
+    }
+    image::imageops::resize(
+        source,
+        (width as f32 * ratio).max(1.0) as u32,
+        (height as f32 * ratio).max(1.0) as u32,
+        FilterType::Triangle,
+    )
+}
+
+/// Legacy rendering takes a display-referred source, so fine rotation and
+/// quarter turns are applied before the shader-equivalent pass. Modern renders
+/// map those transforms inside the renderer.
+fn orient_legacy_thumbnail_source(
+    source: ImageBuffer<Rgb<u16>, Vec<u16>>,
+    geom: &GeometryState,
+) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+    let mut transformed = source;
+    if geom.angle.abs() > 0.01 {
+        let angle_rad = geom.angle.to_radians();
+        let (width, height) = transformed.dimensions();
+        let cos_a = angle_rad.cos();
+        let sin_a = angle_rad.sin();
+        let new_width = (width as f32 * cos_a.abs() + height as f32 * sin_a.abs()).ceil() as u32;
+        let new_height = (width as f32 * sin_a.abs() + height as f32 * cos_a.abs()).ceil() as u32;
+        let diagonal = ((width as f32).hypot(height as f32)).ceil() as u32;
+        let mut expanded = ImageBuffer::from_pixel(diagonal, diagonal, Rgb([0, 0, 0]));
+        image::imageops::overlay(
+            &mut expanded,
+            &transformed,
+            (diagonal as i64 - width as i64) / 2,
+            (diagonal as i64 - height as i64) / 2,
+        );
+        let rotated = imageproc::geometric_transformations::rotate_about_center(
+            &expanded,
+            angle_rad,
+            imageproc::geometric_transformations::Interpolation::Bicubic,
+            Rgb([0, 0, 0]),
+        );
+        transformed = image::imageops::crop_imm(
+            &rotated,
+            diagonal.saturating_sub(new_width) / 2,
+            diagonal.saturating_sub(new_height) / 2,
+            new_width.max(1),
+            new_height.max(1),
+        )
+        .to_image();
+    }
+    transformed = match geom.rotate_90_count.rem_euclid(4) {
+        1 => image::imageops::rotate90(&transformed),
+        2 => image::imageops::rotate180(&transformed),
+        3 => image::imageops::rotate270(&transformed),
+        _ => transformed,
+    };
+    if geom.flip_h {
+        transformed = image::imageops::flip_horizontal(&transformed);
+    }
+    if geom.flip_v {
+        transformed = image::imageops::flip_vertical(&transformed);
+    }
+    transformed
+}
+
+fn render_processed_thumbnail_image(item: &FilmItem) -> Option<ImageBuffer<Rgb<u16>, Vec<u16>>> {
     let mut effective_pipeline = item.effective_pipeline_state().clone();
     clear_retired_legacy_domain(&mut effective_pipeline);
-    let smart_auto_compatibility = is_smart_auto_compatibility(&effective_pipeline);
-    let legacy_compatibility =
-        effective_pipeline.contract == ProcessingContract::LegacyV1 || smart_auto_compatibility;
-    let modern_pipeline = !legacy_compatibility
-        && effective_pipeline.contract != ProcessingContract::CaptureCorrectedV11;
-    let pipeline_exposure_offsets = if legacy_compatibility {
-        channel_exposure_offsets.map(|value| value + master_exposure)
-    } else {
-        channel_exposure_offsets
-    };
-    let pipeline = if smart_auto_compatibility {
-        FilmPipeline::new(
-            [base_color.base_r, base_color.base_g, base_color.base_b],
-            pipeline_exposure_offsets,
-            params.film_mode.clone(),
-        )
-    } else {
-        FilmPipeline::from_state(
+    let geom = sanitize_thumbnail_geometry(item.geom.clone());
+    let params = &item.params;
+    let lut_path = params
+        .lut
+        .lut_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let lut = lut_path.and_then(|path| match parse_lut(path) {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            eprintln!("[Thumbnail] LUT ignored for {path}: {error}");
+            None
+        }
+    });
+
+    // A loose Smart Auto frame whose retained proxy is the historical
+    // linear-sRGB u16 source has no f32 estimate to render. Every other modern
+    // contract carries the domain-typed source the export path consumes.
+    let legacy_source = effective_pipeline.contract == ProcessingContract::LegacyV1
+        || is_smart_auto_compatibility(&effective_pipeline)
+        || (effective_pipeline.contract == ProcessingContract::SmartAutoProPhotoV11
+            && item.prophoto_estimate_proxy.is_none());
+    let rendered = if legacy_source {
+        let source = item.proxy_image.as_ref()?;
+        let source = thumbnail_working_u16(source);
+        let transformed = orient_legacy_thumbnail_source(source, &geom);
+        render_shader_equivalent(&transformed, params, &geom, &item.base_color, lut.as_ref())
+    } else if effective_pipeline.contract == ProcessingContract::CaptureCorrectedV11 {
+        let source = item.relative_transmission_proxy.as_ref()?;
+        let (width, height) = source.dimensions();
+        let quality = item.relative_transmission_quality.as_ref()?;
+        if quality.valid.len() != width as usize * height as usize {
+            return None;
+        }
+        render_f32_shader_equivalent_with_camera_rolloff(
+            source,
+            Some(quality),
+            params,
+            &geom,
+            &item.base_color,
             &effective_pipeline,
-            base_color,
-            pipeline_exposure_offsets,
-            params.film_mode.clone(),
+            lut.as_ref(),
+            true,
+        )
+    } else {
+        let source = item.prophoto_estimate_proxy.as_ref()?;
+        let source = thumbnail_working_f32(source);
+        render_f32_shader_equivalent_with_camera_rolloff(
+            &source,
+            None,
+            params,
+            &geom,
+            &item.base_color,
+            &effective_pipeline,
+            lut.as_ref(),
+            true,
         )
     };
 
-    let pristine = item.pristine_proxy.as_ref()?;
-    let (width, height) = pristine.dimensions();
+    let (width, height) = rendered.dimensions();
+    let ratio = THUMBNAIL_LONG_EDGE as f32 / width.max(height).max(1) as f32;
+    if (ratio - 1.0).abs() < 0.001 {
+        return Some(rendered);
+    }
+    Some(image::imageops::resize(
+        &rendered,
+        (width as f32 * ratio).max(1.0) as u32,
+        (height as f32 * ratio).max(1.0) as u32,
+        FilterType::Triangle,
+    ))
+}
+
+pub fn generate_processed_thumbnail(item: &FilmItem) -> Option<String> {
+    let thumb = render_processed_thumbnail_image(item)?;
+    let (width, height) = thumb.dimensions();
     let mut thumb_8bit = RgbImage::new(width, height);
+    for (target, source) in thumb_8bit
+        .as_mut()
+        .chunks_exact_mut(3)
+        .zip(thumb.as_raw().chunks_exact(3))
+    {
+        target[0] = (source[0] >> 8) as u8;
+        target[1] = (source[1] >> 8) as u8;
+        target[2] = (source[2] >> 8) as u8;
+    }
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    thumb_8bit
+        .write_to(&mut cursor, image::ImageOutputFormat::Jpeg(70))
+        .ok()?;
+    Some(general_purpose::STANDARD.encode(cursor.into_inner()))
+}
 
-    let pristine_pixels: &[f32] = pristine.as_raw().as_slice();
-    let out_pixels: &mut [u8] = thumb_8bit.as_mut();
-
-    let roll_anchored = effective_pipeline.render_mapping.mode == RenderMode::RollAnchored;
-    let (d_min, d_max) = if roll_anchored {
-        (
-            effective_pipeline.render_mapping.density_low,
-            effective_pipeline.render_mapping.density_high,
-        )
-    } else {
-        (params.density.d_min, params.density.d_max)
+#[cfg(test)]
+mod phase_b_render_tests {
+    use super::{
+        generate_processed_thumbnail, oriented_image_dimensions, render_f32_shader_equivalent,
+        render_f32_shader_equivalent_with_camera_rolloff, render_processed_thumbnail_image,
+        sample_rgb16_linear, sanitize_thumbnail_geometry,
     };
-    let gamma = params.density.gamma;
-    let highlights = params.tone.highlights;
-    let shadows = params.tone.shadows;
-    let (bw_dmin, bw_dmax) = neutral_density_bounds(d_min, d_max);
-    let density_min_offset = params.density.d_min_offset;
-    let density_max_offset = params.density.d_max_offset;
-    let (saturation, temperature, tint) = if params.film_mode == FilmMode::Color {
-        (
-            params.tone.saturation,
-            params.tone.temperature,
-            params.tone.tint,
-        )
-    } else {
-        (0.0, 0.0, 0.0)
+    use crate::app_state::{
+        BaseColor, CropRect, FilmItem, FilmMode, GeometryState, PipelineState, ProcessingContract,
+        RenderMapping, RenderMode, TuningParams,
     };
-    let luma_coefficients = DENSITY_LUMA_COEFFICIENTS;
-    let prophoto_to_srgb = (effective_pipeline.contract != ProcessingContract::LegacyV1
-        && effective_pipeline.contract != ProcessingContract::CaptureCorrectedV11
-        && !smart_auto_compatibility
-        && params.film_mode == FilmMode::Color)
-        .then(|| linear_conversion_matrix(ColorSpaceId::ProPhotoRgb, ColorSpaceId::SRgb));
-    let tone_curves = ToneCurveSet::new(
-        &params.curve.curve_rgb,
-        &params.curve.curve_red,
-        &params.curve.curve_green,
-        &params.curve.curve_blue,
-    );
+    use crate::core_math::neutral_density_bounds;
+    use image::{ImageBuffer, Rgb};
 
-    pristine_pixels
-        .par_chunks(3)
-        .zip(out_pixels.par_chunks_mut(3))
-        .for_each(|(in_px, out_px)| {
-            let true_density = [in_px[0], in_px[1], in_px[2]];
-            let density = pipeline.apply_exposure(&true_density);
-
-            let (effective_dmin, effective_dmax) = if roll_anchored {
-                (d_min, d_max)
-            } else if params.film_mode == FilmMode::BW {
-                ([bw_dmin; 3], [bw_dmax; 3])
-            } else {
-                (d_min, d_max)
-            };
-            let (effective_dmin, effective_dmax) = trim_density_endpoints(
-                effective_dmin,
-                effective_dmax,
-                density_min_offset,
-                density_max_offset,
-            );
-            let working_gamma = if legacy_compatibility { gamma } else { 1.0 };
-            let normalize = |value: f32, low: f32, high: f32| {
-                if modern_pipeline {
-                    normalize_density_channel_unclamped_high(value, low, high)
-                } else {
-                    normalize_density_channel(value, low, high, highlights, shadows, working_gamma)
-                }
-            };
-            let normalized = [
-                normalize(density[0], effective_dmin[0], effective_dmax[0]),
-                normalize(density[1], effective_dmin[1], effective_dmax[1]),
-                normalize(density[2], effective_dmin[2], effective_dmax[2]),
-            ];
-            let gamma_corrected = if legacy_compatibility {
-                prophoto_to_srgb
-                    .map(|matrix| apply_linear_matrix(normalized, matrix))
-                    .unwrap_or(normalized)
-            } else if modern_pipeline {
-                let exposure_gain = 2.0f32.powf(master_exposure);
-                let work = normalized.map(|value| value.max(0.0) * exposure_gain);
-                let work = apply_linear_highlight_adjustment_rgb(work, highlights);
-                let work = finite_soft_clip_highlights_rgb(work, 0.88);
-                let positive_linear = prophoto_to_srgb
-                    .map(|matrix| apply_linear_matrix(work, matrix))
-                    .unwrap_or(work);
-                positive_linear.map(|value| value.clamp(0.0, 1.0).powf(1.0 / gamma.max(1e-6)))
-            } else {
-                let exposure_gain = 2.0f32.powf(master_exposure);
-                normalized.map(|value| {
-                    (value * exposure_gain)
-                        .clamp(0.0, 1.0)
-                        .powf(1.0 / gamma.max(1e-6))
-                })
-            };
-            // A fallback thumbnail still has to show the curve the user drew.
-            let gamma_corrected = tone_curves.apply(gamma_corrected);
-            let mut final_rgb = apply_post_gamma_adjustments_with_luma(
-                gamma_corrected,
-                0.0,
-                if modern_pipeline { shadows } else { 0.0 },
-                params.tone.contrast,
-                saturation,
-                temperature,
-                tint,
-                luma_coefficients,
-            );
-            if params.film_mode == FilmMode::BW {
-                let luma = final_rgb
-                    .iter()
-                    .zip(luma_coefficients)
-                    .map(|(value, coefficient)| value * coefficient)
-                    .sum();
-                final_rgb = [luma; 3];
-            }
-
-            // `final_rgb` is already the display-referred sRGB grading signal.
-            // Encoding it again would lift midtones and wash out the image.
-            out_px[0] = (final_rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out_px[1] = (final_rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out_px[2] = (final_rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-        });
-
-    // The Detail stage runs on the framed display pixels, exactly like the
-    // preview proxy and the export: a Roll inverted in one batch must not look
-    // unsharpened next to the frame that was graded in Develop. The working
-    // buffer widens to 16 bits for the spatial passes and returns to 8 below.
-    let detail_settings = DetailSettings {
-        sharpening_amount: params.detail.sharpening_amount,
-        sharpening_radius: params.detail.sharpening_radius,
-        sharpening_detail: params.detail.sharpening_detail,
-        sharpening_masking: params.detail.sharpening_masking,
-        texture: params.detail.texture,
-        clarity: params.detail.clarity,
-        dehaze: params.detail.dehaze,
-        scale: (width.max(height) as f32 / DETAIL_REFERENCE_LONG_EDGE).clamp(0.1, 8.0),
-    };
-    if !detail_settings.is_neutral() {
-        let mut detail_buffer =
-            ImageBuffer::<Rgb<u16>, Vec<u16>>::from_fn(width, height, |x, y| {
-                let pixel = thumb_8bit.get_pixel(x, y);
-                Rgb([
-                    pixel[0] as u16 * 257,
-                    pixel[1] as u16 * 257,
-                    pixel[2] as u16 * 257,
-                ])
-            });
-        // No sprocket overlay exists on this compact path, so nothing is masked.
-        apply_detail_stage(&mut detail_buffer, &[], &detail_settings);
-        for (target, source) in thumb_8bit
-            .as_mut()
-            .chunks_exact_mut(3)
-            .zip(detail_buffer.as_raw().chunks_exact(3))
-        {
-            for channel in 0..3 {
-                target[channel] = (source[channel] as f32 / 257.0).round().clamp(0.0, 255.0) as u8;
-            }
+    fn base_color() -> BaseColor {
+        BaseColor {
+            base_r: u16::MAX,
+            base_g: u16::MAX,
+            base_b: u16::MAX,
         }
     }
 
-    // The filmstrip and the Cards show this thumbnail: it has to carry the same
-    // geometry as the Develop preview and the export, otherwise a flipped frame
-    // looks upside down everywhere except in the renderer the user graded.
-    let oriented_thumb = orient_display_image(thumb_8bit, &item.geom);
-    let (oriented_width, oriented_height) = oriented_thumb.dimensions();
-    let cx = (item.geom.crop_rect.x * oriented_width as f32)
-        .max(0.0)
-        .min(oriented_width as f32) as u32;
-    let cy = (item.geom.crop_rect.y * oriented_height as f32)
-        .max(0.0)
-        .min(oriented_height as f32) as u32;
-    let cw = (item.geom.crop_rect.width * oriented_width as f32)
-        .max(1.0)
-        .min((oriented_width - cx) as f32) as u32;
-    let ch = (item.geom.crop_rect.height * oriented_height as f32)
-        .max(1.0)
-        .min((oriented_height - cy) as f32) as u32;
-
-    let mut cropped_thumb = oriented_thumb;
-    if cw < oriented_width || ch < oriented_height {
-        cropped_thumb = image::imageops::crop(&mut cropped_thumb, cx, cy, cw, ch).to_image();
+    fn modern_state() -> PipelineState {
+        let mut state = PipelineState::smart_auto();
+        state.contract = ProcessingContract::RollBaseProPhotoV11;
+        state.processing_report.analysis_data_domain = "linear_prophoto_estimate".to_string();
+        state
     }
 
-    let ratio_thumb = 1024.0 / (cw.max(ch) as f32);
-    let thumb_width = (cw as f32 * ratio_thumb).max(1.0) as u32;
-    let thumb_height = (ch as f32 * ratio_thumb).max(1.0) as u32;
-    let thumb = image::imageops::resize(
-        &cropped_thumb,
-        thumb_width,
-        thumb_height,
-        FilterType::Nearest,
-    );
-
-    let mut cursor = std::io::Cursor::new(Vec::new());
-    if let Ok(_) = thumb.write_to(&mut cursor, image::ImageOutputFormat::Jpeg(70)) {
-        use base64::{engine::general_purpose, Engine as _};
-        return Some(general_purpose::STANDARD.encode(cursor.into_inner()));
+    fn modern_params() -> TuningParams {
+        let mut params = TuningParams::default();
+        params.density.d_min = [0.2; 3];
+        params.density.d_max = [1.6; 3];
+        params
     }
-    None
+
+    fn source_image(width: u32, height: u32) -> ImageBuffer<Rgb<f32>, Vec<f32>> {
+        ImageBuffer::from_fn(width, height, |x, y| {
+            let amount = (x as f32 / width.max(1) as f32) * 0.55
+                + (y as f32 / height.max(1) as f32) * 0.3
+                + 0.05;
+            Rgb([amount, amount * 0.9, amount * 0.75])
+        })
+    }
+
+    fn film_item(
+        source: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        state: PipelineState,
+        params: TuningParams,
+        geom: GeometryState,
+    ) -> FilmItem {
+        FilmItem {
+            id: "phase-b-thumbnail".to_string(),
+            roll_id: "roll-b".to_string(),
+            file_path: "target/phase-b-thumbnail.raw".to_string(),
+            embedded_thumbnail_base64: String::new(),
+            rendered_thumbnail_base64: None,
+            original_proxy: None,
+            proxy_image: Some(ImageBuffer::from_pixel(
+                source.width(),
+                source.height(),
+                Rgb([32768, 32768, 32768]),
+            )),
+            prophoto_estimate_proxy: Some(source.clone()),
+            relative_transmission_proxy: None,
+            relative_transmission_quality: None,
+            pristine_proxy: None,
+            base_color: base_color(),
+            runtime_pipeline_state: Some(state.clone()),
+            runtime_density_provenance: None,
+            runtime_pipeline_key: None,
+            runtime_frame_base: None,
+            runtime_frame_highlight: None,
+            pipeline_state: state,
+            params,
+            geom,
+            is_loose: true,
+            in_library: false,
+        }
+    }
+
+    #[test]
+    fn modern_export_dimensions_include_the_rotated_bounding_box() {
+        let source = source_image(60, 40);
+        let params = modern_params();
+        let state = modern_state();
+        for (angle, turns, expected) in [
+            (0.0, 0, (60, 40)),
+            (15.0, 0, (69, 55)),
+            (45.0, 0, (71, 71)),
+            (15.0, 1, (55, 69)),
+            (45.0, 2, (71, 71)),
+            (12.5, 3, (53, 68)),
+        ] {
+            let mut geom = GeometryState::default();
+            geom.angle = angle;
+            geom.rotate_90_count = turns;
+            assert_eq!(oriented_image_dimensions(60, 40, &geom), expected);
+            let rendered = render_f32_shader_equivalent(
+                &source,
+                None,
+                &params,
+                &geom,
+                &base_color(),
+                &state,
+                None,
+            );
+            assert_eq!(
+                rendered.dimensions(),
+                expected,
+                "angle {angle}, turns {turns}"
+            );
+        }
+    }
+
+    #[test]
+    fn roll_anchored_bw_folds_the_active_endpoints_before_normalization() {
+        let source = source_image(48, 32);
+        let mut state = modern_state();
+        let mapping = RenderMapping {
+            mode: RenderMode::RollAnchored,
+            density_low: [0.05, 0.40, 0.80],
+            density_high: [1.10, 1.80, 2.60],
+            exposure: 0.0,
+            gamma: 1.0,
+            channel_offsets: [0.0; 3],
+        };
+        state.render_mapping = mapping.clone();
+        let mut params = modern_params();
+        params.film_mode = FilmMode::BW;
+
+        let rendered = render_f32_shader_equivalent(
+            &source,
+            None,
+            &params,
+            &GeometryState::default(),
+            &base_color(),
+            &state,
+            None,
+        );
+
+        let (bw_low, bw_high) = neutral_density_bounds(mapping.density_low, mapping.density_high);
+        let mut scalar_state = state;
+        scalar_state.render_mapping.mode = RenderMode::PreserveTone;
+        let mut scalar_params = params;
+        scalar_params.density.d_min = [bw_low; 3];
+        scalar_params.density.d_max = [bw_high; 3];
+        let expected = render_f32_shader_equivalent(
+            &source,
+            None,
+            &scalar_params,
+            &GeometryState::default(),
+            &base_color(),
+            &scalar_state,
+            None,
+        );
+
+        assert_eq!(
+            rendered.as_raw(),
+            expected.as_raw(),
+            "Roll-Anchored BW must use the neutralized Roll endpoints"
+        );
+    }
+
+    #[test]
+    fn bilinear_sampling_removes_the_nearest_neighbour_staircase() {
+        let source = ImageBuffer::from_fn(16, 16, |x, _| {
+            if x < 8 {
+                Rgb([1000u16, 1000, 1000])
+            } else {
+                Rgb([60000u16, 60000, 60000])
+            }
+        });
+        let midpoint = sample_rgb16_linear(&source, [0.5, 0.5]).expect("interpolated sample");
+        assert!(midpoint[0] > 1000 && midpoint[0] < 60000);
+
+        let params = {
+            let mut params = modern_params();
+            params.film_mode = FilmMode::BW;
+            params
+        };
+        let mut source_f32 = ImageBuffer::new(32, 32);
+        for (x, _, pixel) in source_f32.enumerate_pixels_mut() {
+            let value = if x < 16 { 0.08 } else { 0.8 };
+            *pixel = Rgb([value, value, value]);
+        }
+        let mut geom = GeometryState::default();
+        geom.angle = 15.0;
+        let rendered = render_f32_shader_equivalent(
+            &source_f32,
+            None,
+            &params,
+            &geom,
+            &base_color(),
+            &modern_state(),
+            None,
+        );
+        let mut levels = std::collections::BTreeSet::new();
+        for pixel in rendered.pixels() {
+            levels.insert(pixel[0]);
+        }
+        assert!(
+            levels.len() > 4,
+            "bilinear resampling must create intermediate edge values, got {}",
+            levels.len()
+        );
+    }
+
+    #[test]
+    fn processed_thumbnail_uses_the_export_renderer() {
+        let source = source_image(160, 120);
+        let mut params = modern_params();
+        params.tone.contrast = 15.0;
+        params.detail.sharpening_amount = 25.0;
+        let state = modern_state();
+        let mut geom = GeometryState::default();
+        geom.angle = 12.0;
+        geom.rotate_90_count = 1;
+        geom.crop_rect = CropRect {
+            x: 0.15,
+            y: 0.1,
+            width: 0.65,
+            height: 0.7,
+        };
+        let item = film_item(&source, state.clone(), params.clone(), geom.clone());
+        let thumbnail = render_processed_thumbnail_image(&item).expect("thumbnail");
+
+        let rendered = render_f32_shader_equivalent_with_camera_rolloff(
+            &source,
+            None,
+            &params,
+            &geom,
+            &base_color(),
+            &state,
+            None,
+            true,
+        );
+        let (width, height) = rendered.dimensions();
+        let ratio = super::THUMBNAIL_LONG_EDGE as f32 / width.max(height) as f32;
+        let expected = image::imageops::resize(
+            &rendered,
+            (width as f32 * ratio).max(1.0) as u32,
+            (height as f32 * ratio).max(1.0) as u32,
+            image::imageops::FilterType::Triangle,
+        );
+        assert_eq!(thumbnail.dimensions(), expected.dimensions());
+        assert_eq!(thumbnail.as_raw(), expected.as_raw());
+        assert!(generate_processed_thumbnail(&item).is_some());
+    }
+
+    #[test]
+    fn processed_thumbnail_applies_bw_and_lut_and_survives_extreme_crops() {
+        let source = source_image(96, 64);
+        let mut params = modern_params();
+        params.film_mode = FilmMode::BW;
+        let item = film_item(
+            &source,
+            modern_state(),
+            params.clone(),
+            GeometryState::default(),
+        );
+        let bw = render_processed_thumbnail_image(&item).expect("B&W thumbnail");
+        assert!(bw
+            .pixels()
+            .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]));
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("phase-b-thumbnail-tests");
+        std::fs::create_dir_all(&root).unwrap();
+        let lut_path = root.join("invert-mid.json");
+        std::fs::write(
+            &lut_path,
+            r#"{"R":[[0,1],[1,0]],"G":[[0,1],[1,0]],"B":[[0,1],[1,0]]}"#,
+        )
+        .unwrap();
+        let mut lut_item = film_item(
+            &source,
+            modern_state(),
+            params.clone(),
+            GeometryState::default(),
+        );
+        lut_item.params.lut.lut_path = Some(lut_path.to_string_lossy().to_string());
+        let neutral = render_processed_thumbnail_image(&item).expect("neutral thumbnail");
+        let with_lut = render_processed_thumbnail_image(&lut_item).expect("LUT thumbnail");
+        assert_ne!(neutral.as_raw(), with_lut.as_raw(), "LUT was not applied");
+
+        let mut extreme = film_item(
+            &source,
+            modern_state(),
+            params.clone(),
+            GeometryState::default(),
+        );
+        extreme.geom.crop_rect = CropRect {
+            x: 1.0,
+            y: 1.0,
+            width: 0.01,
+            height: 0.01,
+        };
+        let sanitized = sanitize_thumbnail_geometry(extreme.geom.clone());
+        assert!(sanitized.crop_rect.x <= 0.99);
+        assert!(sanitized.crop_rect.y <= 0.99);
+        let cropped = render_processed_thumbnail_image(&extreme).expect("extreme crop thumbnail");
+        assert!(cropped.width() > 0 && cropped.height() > 0);
+
+        let mut perspective = item;
+        perspective.geom.perspective_vertical = 30.0;
+        perspective.geom.lens_distortion = -20.0;
+        let warped = render_processed_thumbnail_image(&perspective).expect("perspective thumbnail");
+        assert!(warped.width() > 0 && warped.height() > 0);
+    }
+
+    #[test]
+    fn missing_or_blank_thumbnail_lut_falls_back_without_failing() {
+        let source = source_image(64, 48);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("phase-b-thumbnail-tests");
+        std::fs::create_dir_all(&root).unwrap();
+
+        for lut_path in [
+            root.join("missing-thumbnail-lut.json")
+                .to_string_lossy()
+                .to_string(),
+            String::new(),
+            "   ".to_string(),
+        ] {
+            let mut item = film_item(
+                &source,
+                modern_state(),
+                modern_params(),
+                GeometryState::default(),
+            );
+            item.params.lut.lut_path = Some(lut_path.clone());
+            assert!(
+                render_processed_thumbnail_image(&item).is_some(),
+                "thumbnail must ignore an unusable LUT path: {lut_path:?}"
+            );
+            assert!(
+                generate_processed_thumbnail(&item).is_some(),
+                "JPEG thumbnail generation must survive an unusable LUT path: {lut_path:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -34610,8 +34980,8 @@ mod export_contract_tests {
         co_sited_density_extremes, compute_auto_color_limits,
         decode_uncompressed_linear_dng_reduced, density_histogram_extremes, embedded_input_profile,
         encode_export_buffer, encode_export_buffer_linear, export_dimensions,
-        export_profile_for_output, gaussian_blur_rgb16_parallel,
-        normalize_persisted_geometry_for_rendered_image, point_in_film_area,
+        export_profile_for_output, gaussian_blur_rgb16_parallel, insert_png_icc,
+        normalize_persisted_geometry_for_rendered_image, png_crc32, point_in_film_area,
         read_classic_tiff_directory, render_f32_shader_equivalent, render_shader_equivalent,
         reserve_export_path, sanitize_export_file_stem, should_apply_sprocket_mask,
         should_apply_sprocket_mask_for_area, validate_export_color_space, write_export_image,
@@ -35103,6 +35473,91 @@ mod export_contract_tests {
             assert_eq!(image::open(&path).unwrap().dimensions(), (2, 2));
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn append_png_chunk(encoded: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) {
+        encoded.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        encoded.extend_from_slice(chunk_type);
+        encoded.extend_from_slice(payload);
+        let mut crc_input = chunk_type.to_vec();
+        crc_input.extend_from_slice(payload);
+        encoded.extend_from_slice(&png_crc32(&crc_input).to_be_bytes());
+    }
+
+    fn png_chunk_types(encoded: &[u8]) -> Vec<[u8; 4]> {
+        let mut types = Vec::new();
+        let mut offset = 8usize;
+        while offset + 12 <= encoded.len() {
+            let length =
+                u32::from_be_bytes(encoded[offset..offset + 4].try_into().unwrap()) as usize;
+            let chunk_end = offset + 12 + length;
+            assert!(chunk_end <= encoded.len(), "truncated PNG chunk");
+            let chunk_type: [u8; 4] = encoded[offset + 4..offset + 8].try_into().unwrap();
+            types.push(chunk_type);
+            if &chunk_type == b"IEND" {
+                break;
+            }
+            offset = chunk_end;
+        }
+        types
+    }
+
+    #[test]
+    fn png_icc_precedes_palette_and_image_data() {
+        let mut encoded = b"\x89PNG\r\n\x1a\n".to_vec();
+        append_png_chunk(
+            &mut encoded,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 3, 0, 0, 0],
+        );
+        append_png_chunk(&mut encoded, b"PLTE", &[0, 0, 0]);
+        append_png_chunk(&mut encoded, b"IDAT", &[0x78, 0x9c, 0x03]);
+        append_png_chunk(&mut encoded, b"IEND", &[]);
+        insert_png_icc(&mut encoded, b"fake-profile").unwrap();
+
+        let types = png_chunk_types(&encoded);
+        assert_eq!(types[0], *b"IHDR");
+        assert_eq!(types[1], *b"iCCP");
+        let icc = types.iter().position(|kind| kind == b"iCCP").unwrap();
+        let palette = types.iter().position(|kind| kind == b"PLTE").unwrap();
+        let idat = types.iter().position(|kind| kind == b"IDAT").unwrap();
+        assert!(icc < palette, "iCCP must precede PLTE");
+        assert!(icc < idat, "iCCP must precede IDAT");
+
+        // Re-inserting must not create a second iCCP.
+        insert_png_icc(&mut encoded, b"fake-profile").unwrap();
+        assert_eq!(
+            png_chunk_types(&encoded)
+                .iter()
+                .filter(|kind| **kind == *b"iCCP")
+                .count(),
+            1
+        );
+
+        // A real encode/decode round trip: the profile must survive the PNG
+        // encoder and sit before the first IDAT, not merely in synthetic bytes.
+        let source = ImageBuffer::from_pixel(2, 2, Rgb([32768u16, 16384, 49152]));
+        let display_p3 =
+            encode_export_buffer(source, crate::color_science::ColorSpaceId::DisplayP3).unwrap();
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb16(display_p3)
+            .write_to(&mut cursor, image::ImageOutputFormat::Png)
+            .unwrap();
+        let mut encoded_png = cursor.into_inner();
+        let profile =
+            crate::color_science::build_icc_profile(crate::color_science::ColorSpaceId::DisplayP3);
+        insert_png_icc(&mut encoded_png, &profile).unwrap();
+
+        let decoded = image::load_from_memory_with_format(&encoded_png, image::ImageFormat::Png)
+            .expect("PNG with a real iCCP chunk must decode");
+        assert_eq!(decoded.dimensions(), (2, 2));
+
+        let real_types = png_chunk_types(&encoded_png);
+        assert_eq!(real_types[0], *b"IHDR");
+        assert_eq!(real_types[1], *b"iCCP");
+        let real_icc = real_types.iter().position(|kind| kind == b"iCCP").unwrap();
+        let real_idat = real_types.iter().position(|kind| kind == b"IDAT").unwrap();
+        assert!(real_icc < real_idat, "iCCP must precede IDAT");
     }
 
     /// Linear intermediates must not carry the display transfer function: that

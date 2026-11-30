@@ -440,7 +440,58 @@ drawContactSheet(portraitContext, {
 });
 assert.ok(
     Math.abs(portraitRotation - Math.PI / 2) < 1e-12,
-    'portrait frames must still turn clockwise 90 degrees in borderless mode'
+    'a portrait source must turn into the landscape full-strip 135 cell'
+);
+
+// 120 645 frames are drawn along the film, so their slots are 3:4 portrait.
+// Both capture orientations must keep their aspect ratio without a 1.78x
+// squash; only a landscape source in a portrait slot gets a quarter turn.
+function draw645Frame(sourceWidth, sourceHeight) {
+    let rotation = 0;
+    let draw = null;
+    const context = recordingContext();
+    context.rotate = angle => { rotation += angle; };
+    context.drawImage = (...args) => { draw = args; };
+    const page = drawContactSheet(context, {
+        format: '120 (645)',
+        canvasWidth: 3000,
+        frameCount: 1,
+        images: [{ width: sourceWidth, height: sourceHeight }],
+        roll: { roll_id: 'roll_645', format: '120 (645)', film_stock: 'Kodak Portra 400' },
+    });
+    return { rotation, draw, page };
+}
+
+const portrait645 = draw645Frame(600, 800);
+const portraitSlot = portrait645.page.slots[0];
+assert.ok(portraitSlot.height > portraitSlot.width, 'a 645 slot must be portrait');
+assert.ok(Math.abs(portrait645.rotation) < 1e-12, 'portrait 645 must not be rotated');
+assert.ok(
+    Math.abs(portrait645.draw[3] / portrait645.draw[4] - 600 / 800) < 1e-9,
+    'portrait 645 must keep its 3:4 aspect'
+);
+assert.ok(portrait645.draw[3] <= portraitSlot.width + 1e-9);
+assert.ok(portrait645.draw[4] <= portraitSlot.height + 1e-9);
+
+const landscape645 = draw645Frame(800, 600);
+assert.ok(
+    Math.abs(landscape645.rotation - Math.PI / 2) < 1e-12,
+    'landscape 645 must turn clockwise for the portrait slot'
+);
+const rotated645Width = landscape645.draw[4];
+const rotated645Height = landscape645.draw[3];
+assert.ok(
+    Math.abs(rotated645Width / rotated645Height - 600 / 800) < 1e-9,
+    'rotated landscape 645 must keep its 3:4 aspect'
+);
+assert.ok(rotated645Width <= portraitSlot.width + 1e-9);
+assert.ok(rotated645Height <= portraitSlot.height + 1e-9);
+
+const square645 = draw645Frame(700, 700);
+assert.ok(Math.abs(square645.rotation) < 1e-12, 'a square source must not be rotated');
+assert.ok(
+    Math.abs(square645.draw[3] / square645.draw[4] - 1) < 1e-9,
+    'a square source must stay square in a 645 slot'
 );
 
 const borderedContext = recordingContext();

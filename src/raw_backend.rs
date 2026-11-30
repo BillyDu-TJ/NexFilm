@@ -97,6 +97,15 @@ impl QualityMask {
         }
     }
 
+    /// Record a diagnostic condition without discarding the sample. Saturated
+    /// highlights remain usable pixels: they are clipped to the sensor's white
+    /// level, not treated as missing data.
+    pub(crate) fn mark_flag(&mut self, index: usize, flag: QualityFlag) {
+        if let Some(flags) = self.flags.get_mut(index) {
+            flags.insert(flag);
+        }
+    }
+
     pub(crate) fn summary(&self) -> QualitySummary {
         let mut summary = QualitySummary {
             total_samples: self.valid.len(),

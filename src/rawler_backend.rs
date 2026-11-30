@@ -140,7 +140,7 @@ pub(crate) fn decode_camera_rgb<P: AsRef<Path>>(
     let corrected = normalize_camera_native(&mosaic, gains);
     let demosaiced = demosaic_bayer_fixed(&corrected)?;
     let oriented = orient_camera_native(demosaiced, mosaic.metadata.orientation);
-    let (width, height, pixels) = if half_size {
+    let (width, height, mut pixels) = if half_size {
         downsample_half(&oriented)
     } else {
         (
@@ -153,6 +153,7 @@ pub(crate) fn decode_camera_rgb<P: AsRef<Path>>(
                 .collect::<Vec<f32>>(),
         )
     };
+    stabilize_transport_pixels(&mut pixels, width, height);
     if width > u16::MAX as u32 || height > u16::MAX as u32 {
         return Err(format!(
             "rawler mosaic {width}x{height} exceeds the 16-bit transport"
@@ -160,7 +161,7 @@ pub(crate) fn decode_camera_rgb<P: AsRef<Path>>(
     }
     let mut data = Vec::with_capacity(pixels.len() * 2);
     for value in &pixels {
-        data.extend_from_slice(&((*value * 65535.0).round() as u16).to_ne_bytes());
+        data.extend_from_slice(&transport_sample_to_u16(*value).to_ne_bytes());
     }
 
     let (camera_to_srgb, source) = rawler_camera_to_srgb(&image)
@@ -178,6 +179,17 @@ pub(crate) fn decode_camera_rgb<P: AsRef<Path>>(
         camera_to_srgb,
         camera_to_srgb_source: source,
     })
+}
+
+fn transport_sample_to_u16(value: f32) -> u16 {
+    let value = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        // Defensive: stabilize_transport_pixels should have removed every
+        // non-finite sample. Never let one become a 0u16 black spot again.
+        1.0
+    };
+    (value * 65535.0).round() as u16
 }
 
 /// Already-demosaiced linear RGB decoded by rawler at the full stored IFD
@@ -572,18 +584,26 @@ fn normalize_camera_native(mosaic: &RawMosaic, gains: [f32; 4]) -> CorrectedCfaF
             f32::NAN
         } else {
             let transmission = (*sample as f32 - black) / denominator * gains[channel.min(3)];
+            let saturated = (*sample as f32) >= white;
             if (*sample as f32) < black {
                 quality.invalidate(index, QualityFlag::NegativeSample);
             }
-            if (*sample as f32) >= white {
-                quality.invalidate(index, QualityFlag::SaturatedSample);
+            if saturated {
+                quality.mark_flag(index, QualityFlag::SaturatedSample);
             }
             if !transmission.is_finite() || transmission <= 0.0 {
                 quality.invalidate(index, QualityFlag::NegativeSample);
             } else if transmission > 1.0 + DENSITY_EPSILON {
-                quality.invalidate(index, QualityFlag::OutOfRange);
+                quality.mark_flag(index, QualityFlag::OutOfRange);
             }
-            transmission
+            // A sensor pixel at or above its white level is a clipped highlight,
+            // not missing data. Leaving it as NaN used to turn the whole 2x2
+            // downsample block, and finally the u16 transport, into pure black.
+            if saturated {
+                1.0
+            } else {
+                transmission.clamp(0.0, 1.0)
+            }
         };
         if quality.valid[index] {
             samples[index] = value;
@@ -592,8 +612,9 @@ fn normalize_camera_native(mosaic: &RawMosaic, gains: [f32; 4]) -> CorrectedCfaF
     corrected_capture(mosaic, samples, quality)
 }
 
-/// Even-numbered 2×2 box reduction for the Develop proxy. A target sample is
-/// valid only when all four sources are.
+/// Even-numbered 2×2 box reduction for the Develop proxy. Invalid source
+/// samples are excluded rather than poisoning the whole block, so one masked
+/// pixel cannot become a black hole after the f32-to-u16 transport.
 fn downsample_half(
     source: &crate::raw_backend::CameraNativeTransmissionRgbF32,
 ) -> (u32, u32, Vec<f32>) {
@@ -612,16 +633,23 @@ fn downsample_half(
                     if !source.quality.valid[source_index] {
                         continue;
                     }
+                    let values = &source.pixels[source_index * 3..source_index * 3 + 3];
+                    if !values.iter().all(|value| value.is_finite()) {
+                        continue;
+                    }
                     for channel in 0..3 {
-                        sums[channel] += source.pixels[source_index * 3 + channel];
+                        sums[channel] += values[channel];
                     }
                     count += 1;
                 }
             }
             let target_index = target_y * width as usize + target_x;
-            if count == 4 {
+            if count > 0 {
                 for channel in 0..3 {
-                    pixels[target_index * 3 + channel] = sums[channel] / 4.0;
+                    pixels[target_index * 3 + channel] = sums[channel] / count as f32;
+                }
+                if count < 4 {
+                    quality.mark_flag(target_index, QualityFlag::DemosaicInsufficientNeighbors);
                 }
             } else {
                 quality.invalidate(target_index, QualityFlag::DemosaicInsufficientNeighbors);
@@ -629,6 +657,69 @@ fn downsample_half(
         }
     }
     (width, height, pixels)
+}
+
+/// Fill any residual non-finite transport sample from nearby valid pixels.
+///
+/// Saturation no longer reaches this point as NaN, but malformed CFA levels or
+/// an unusable block can still leave a hole. A hole must not become the pure
+/// black `0u16` the old NaN-to-int cast produced, so a pixel with no usable
+/// neighbour falls back to mid transmission.
+fn stabilize_transport_pixels(pixels: &mut [f32], width: u32, height: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let width = width as usize;
+    let height = height as usize;
+    if pixels.len() < width.saturating_mul(height).saturating_mul(3) {
+        return;
+    }
+    let mut replacements = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            if pixels[index * 3..index * 3 + 3]
+                .iter()
+                .all(|value| value.is_finite())
+            {
+                continue;
+            }
+            let mut sum = [0.0f32; 3];
+            let mut count = 0usize;
+            for dy in -2i32..=2 {
+                let ny = y as i32 + dy;
+                if ny < 0 || ny >= height as i32 {
+                    continue;
+                }
+                for dx in -2i32..=2 {
+                    let nx = x as i32 + dx;
+                    if (dx == 0 && dy == 0) || nx < 0 || nx >= width as i32 {
+                        continue;
+                    }
+                    let neighbour = ny as usize * width + nx as usize;
+                    let values = &pixels[neighbour * 3..neighbour * 3 + 3];
+                    if !values.iter().all(|value| value.is_finite()) {
+                        continue;
+                    }
+                    for channel in 0..3 {
+                        sum[channel] += values[channel];
+                    }
+                    count += 1;
+                }
+            }
+            replacements.push((
+                index,
+                if count > 0 {
+                    sum.map(|value| value / count as f32)
+                } else {
+                    [0.5f32; 3]
+                },
+            ));
+        }
+    }
+    for (index, replacement) in replacements {
+        pixels[index * 3..index * 3 + 3].copy_from_slice(&replacement);
+    }
 }
 
 /// Collapse rawler's per-site level list (one entry, or one per CFA site) into
@@ -1278,7 +1369,8 @@ mod tests {
         let mosaic = bayer_mosaic(vec![550, 1000, 100, 50], 100.0, 1000.0);
         let corrected = normalize_camera_native(&mosaic, [1.0; 4]);
         assert!((corrected.samples[0] - 0.5).abs() < 1.0e-6);
-        assert!(!corrected.quality.valid[1]);
+        assert!(corrected.quality.valid[1]);
+        assert_eq!(corrected.samples[1], 1.0);
         assert!(corrected.quality.flags[1].contains(&QualityFlag::SaturatedSample));
         assert!(!corrected.quality.valid[2]);
         assert!(corrected.quality.flags[2].contains(&QualityFlag::NegativeSample));
@@ -1298,6 +1390,51 @@ mod tests {
             .iter()
             .all(|flags| flags.contains(&QualityFlag::InvalidDenominator)));
         assert_eq!(corrected.diagnostics.quality.valid_samples, 0);
+    }
+
+    #[test]
+    fn downsample_keeps_highlights_and_rejects_isolated_holes() {
+        let mut pixels = vec![0.25f32; 4 * 4 * 3];
+        // One untrusted source pixel used to invalidate its whole 2x2 block.
+        pixels[0] = f32::NAN;
+        let source = crate::raw_backend::CameraNativeTransmissionRgbF32 {
+            width: 4,
+            height: 4,
+            pixels,
+            quality: QualityMask::new(16),
+        };
+        let (width, height, downsampled) = downsample_half(&source);
+        assert_eq!((width, height), (2, 2));
+        assert!(downsampled.iter().all(|value| value.is_finite()));
+        assert_eq!(downsampled[0], 0.25);
+
+        let mut transport = downsampled;
+        transport[1] = f32::NAN;
+        stabilize_transport_pixels(&mut transport, width, height);
+        assert!(transport.iter().all(|value| value.is_finite()));
+        assert!(transport[1] > 0.0);
+    }
+
+    #[test]
+    fn saturated_highlights_transport_as_white_not_black() {
+        let corrected =
+            normalize_camera_native(&bayer_mosaic(vec![1000; 4], 100.0, 1000.0), [1.0; 4]);
+        assert!(corrected.quality.valid.iter().all(|valid| *valid));
+        for value in &corrected.samples {
+            assert_eq!(*value, 1.0);
+            assert_eq!(transport_sample_to_u16(*value), u16::MAX);
+        }
+
+        let source = crate::raw_backend::CameraNativeTransmissionRgbF32 {
+            width: 4,
+            height: 4,
+            pixels: vec![1.0f32; 4 * 4 * 3],
+            quality: QualityMask::new(16),
+        };
+        let (_, _, half_size) = downsample_half(&source);
+        assert!(half_size
+            .iter()
+            .all(|value| transport_sample_to_u16(*value) == u16::MAX));
     }
 }
 

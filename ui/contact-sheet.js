@@ -522,13 +522,26 @@
         const sourceHeight = Number(image.naturalHeight || image.height) || 0;
         if (!sourceWidth || !sourceHeight) return;
 
-        const rotated = sourceHeight > sourceWidth;
+        // Landscape film frames are stored along the strip. A portrait frame
+        // only needs a quarter turn when the slot itself is landscape, and a
+        // landscape frame only when the slot is portrait. Rotating every
+        // portrait source used to turn a portrait 645 frame sideways and
+        // squeeze it into its own portrait slot.
+        const slotIsPortrait = slot.height > slot.width;
+        const sourceIsPortrait = sourceHeight > sourceWidth;
+        const sourceIsLandscape = sourceWidth > sourceHeight;
+        const rotated = (sourceIsPortrait && !slotIsPortrait)
+            || (sourceIsLandscape && slotIsPortrait);
         const contentWidth = rotated ? sourceHeight : sourceWidth;
         const contentHeight = rotated ? sourceWidth : sourceHeight;
         let drawWidth = slot.width;
         let drawHeight = slot.height;
         if (options.cropToFill) {
             const scale = Math.max(slot.width / contentWidth, slot.height / contentHeight);
+            drawWidth = contentWidth * scale;
+            drawHeight = contentHeight * scale;
+        } else {
+            const scale = Math.min(slot.width / contentWidth, slot.height / contentHeight);
             drawWidth = contentWidth * scale;
             drawHeight = contentHeight * scale;
         }

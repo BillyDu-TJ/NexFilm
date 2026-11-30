@@ -88,8 +88,8 @@ assert.match(
 );
 assert.match(
     commandSource,
-    /let oriented_thumb = orient_display_image\(thumb_8bit, &item\.geom\)/,
-    'The filmstrip thumbnail must apply the frame geometry',
+    /fn render_processed_thumbnail_image\(item: &FilmItem\)[\s\S]{0,5000}?orient_legacy_thumbnail_source\(source, &geom\)[\s\S]{0,4000}?render_f32_shader_equivalent_with_camera_rolloff\(/,
+    'The filmstrip thumbnail must run the export renderer with the frame geometry',
 );
 assert.match(
     main,
