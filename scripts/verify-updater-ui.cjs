@@ -591,7 +591,22 @@ async function main() {
                 setTimeout(resolve, 3000);
             }
         });
-        fs.rmSync(profileDir, { recursive: true, force: true });
+        const resolvedProfile = path.resolve(profileDir);
+        if (!resolvedProfile.startsWith(`${targetRoot}${path.sep}`)) {
+            throw new Error(`Refusing to remove a profile outside target/: ${resolvedProfile}`);
+        }
+        for (let attempt = 0; attempt < 10; attempt += 1) {
+            try {
+                fs.rmSync(resolvedProfile, { recursive: true, force: true });
+                break;
+            } catch (error) {
+                if (attempt === 9) {
+                    console.warn(`Could not remove the temporary browser profile: ${error}`);
+                    break;
+                }
+                await sleep(200 * (attempt + 1));
+            }
+        }
     }
 }
 
