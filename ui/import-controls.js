@@ -234,7 +234,7 @@
                 shownMonth = 0;
                 shownYear += 1;
             }
-            state.sync();
+            state.sync(true);
         });
         input.addEventListener('change', () => state.sync());
         state.sync();

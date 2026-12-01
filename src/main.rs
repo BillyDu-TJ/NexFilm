@@ -107,6 +107,7 @@ fn main() {
             nexfilm_engine::commands::aggregate_roll_density_references,
             nexfilm_engine::commands::update_roll_density_anchors,
             nexfilm_engine::commands::reset_image_development,
+            nexfilm_engine::commands::restore_image_edit_state,
             nexfilm_engine::commands::update_tuning_parameters,
             nexfilm_engine::commands::batch_export_images,
             nexfilm_engine::commands::render_contact_sheet_frame,

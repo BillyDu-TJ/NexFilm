@@ -185,9 +185,9 @@ fn transport_sample_to_u16(value: f32) -> u16 {
     let value = if value.is_finite() {
         value.clamp(0.0, 1.0)
     } else {
-        // Defensive: stabilize_transport_pixels should have removed every
-        // non-finite sample. Never let one become a 0u16 black spot again.
-        1.0
+        // stabilize_transport_pixels should have removed every non-finite
+        // sample. A residual hole is missing transmission, not white.
+        0.0
     };
     (value * 65535.0).round() as u16
 }
@@ -597,10 +597,10 @@ fn normalize_camera_native(mosaic: &RawMosaic, gains: [f32; 4]) -> CorrectedCfaF
                 quality.mark_flag(index, QualityFlag::OutOfRange);
             }
             // A sensor pixel at or above its white level is a clipped highlight,
-            // not missing data. Leaving it as NaN used to turn the whole 2x2
-            // downsample block, and finally the u16 transport, into pure black.
+            // not missing data. Keep the transport continuous with the last
+            // unsaturated value by applying the same white-balance gain.
             if saturated {
-                1.0
+                gains[channel.min(3)].clamp(0.0, 1.0)
             } else {
                 transmission.clamp(0.0, 1.0)
             }
@@ -662,9 +662,9 @@ fn downsample_half(
 /// Fill any residual non-finite transport sample from nearby valid pixels.
 ///
 /// Saturation no longer reaches this point as NaN, but malformed CFA levels or
-/// an unusable block can still leave a hole. A hole must not become the pure
-/// black `0u16` the old NaN-to-int cast produced, so a pixel with no usable
-/// neighbour falls back to mid transmission.
+/// an unusable block can still leave a hole. A hole with no usable neighbour is
+/// genuinely missing transmission, so it falls back to zero rather than a mid
+/// grey patch.
 fn stabilize_transport_pixels(pixels: &mut [f32], width: u32, height: u32) {
     if width == 0 || height == 0 {
         return;
@@ -712,7 +712,7 @@ fn stabilize_transport_pixels(pixels: &mut [f32], width: u32, height: u32) {
                 if count > 0 {
                     sum.map(|value| value / count as f32)
                 } else {
-                    [0.5f32; 3]
+                    [0.0f32; 3]
                 },
             ));
         }
@@ -1450,6 +1450,103 @@ mod tests {
 #[cfg(test)]
 mod sample_tests {
     use super::*;
+
+    fn synthetic_mosaic(width: u32, height: u32, sample: impl Fn(u32, u32) -> u16) -> RawMosaic {
+        let mut metadata = RawMetadata::default();
+        metadata.cfa = CfaPattern::Bayer {
+            filters: 0x94949494,
+        };
+        metadata.active_area = [0, 0, width, height];
+        metadata.black_level = [100.0; 4];
+        metadata.white_level = [1000.0; 4];
+        let sample = &sample;
+        RawMosaic {
+            width,
+            height,
+            samples: (0..height)
+                .flat_map(|y| (0..width).map(move |x| sample(x, y)))
+                .collect(),
+            metadata,
+        }
+    }
+
+    fn transport_rgb(mosaic: &RawMosaic, gains: [f32; 4]) -> (u32, u32, Vec<u16>) {
+        let normalized = normalize_camera_native(mosaic, gains);
+        let camera = demosaic_bayer_fixed(&normalized).unwrap();
+        let (width, height, mut pixels) = downsample_half(&camera);
+        stabilize_transport_pixels(&mut pixels, width, height);
+        (
+            width,
+            height,
+            pixels.into_iter().map(transport_sample_to_u16).collect(),
+        )
+    }
+
+    #[test]
+    fn dark_blocks_with_sparse_noise_stay_black() {
+        let mosaic = synthetic_mosaic(16, 16, |x, y| {
+            if (x * 17 + y * 29) % 23 == 0 {
+                101
+            } else {
+                100
+            }
+        });
+        let (_, _, pixels) = transport_rgb(&mosaic, [1.0; 4]);
+        assert!(
+            pixels.iter().all(|value| *value == 0),
+            "an all-invalid transport block must remain black, got {:?}",
+            pixels.iter().max()
+        );
+    }
+
+    #[test]
+    fn saturated_samples_use_the_same_white_balance_gain() {
+        let gains = [1.0, 0.5, 0.75, 0.5];
+        let last_unsaturated = normalize_camera_native(&synthetic_mosaic(2, 2, |_, _| 999), gains);
+        let saturated = normalize_camera_native(&synthetic_mosaic(2, 2, |_, _| 1000), gains);
+        for index in 0..4 {
+            let y = (index / 2) as i32;
+            let x = (index % 2) as i32;
+            let channel = bayer_raw_channel(0x94949494, y, x);
+            let expected = gains[channel].clamp(0.0, 1.0);
+            assert!(
+                (saturated.samples[index] - expected).abs() < 1.0e-6,
+                "saturated sample {index} ignored gain {expected}"
+            );
+            assert!(
+                (saturated.samples[index] - last_unsaturated.samples[index]).abs() < 0.002,
+                "white transition jumped at sample {index}: {} -> {}",
+                last_unsaturated.samples[index],
+                saturated.samples[index]
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_holes_are_filled_and_saturated_highlights_stay_visible() {
+        let isolated_hole = synthetic_mosaic(16, 16, |x, y| {
+            if (4..6).contains(&x) && (4..6).contains(&y) {
+                90
+            } else {
+                500
+            }
+        });
+        let (width, _, pixels) = transport_rgb(&isolated_hole, [1.0; 4]);
+        let hole_index = (2 * width + 2) as usize * 3;
+        assert!(
+            pixels[hole_index..hole_index + 3]
+                .iter()
+                .all(|value| *value > 0),
+            "an isolated hole must be repaired from its neighbourhood"
+        );
+
+        let saturated = synthetic_mosaic(16, 16, |_, _| 1000);
+        let (_, _, pixels) = transport_rgb(&saturated, [1.0, 0.5, 0.75, 0.5]);
+        assert!(
+            pixels.iter().all(|value| *value > 0),
+            "saturated highlights must not become black holes"
+        );
+    }
 
     fn sample_path(var: &str) -> Option<std::path::PathBuf> {
         std::env::var(var)

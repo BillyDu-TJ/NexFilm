@@ -5,7 +5,7 @@ use crate::app_state::{
 };
 use crate::scanner_profile::{ScannerInputProfile, ScannerProfileRecord};
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -884,7 +884,15 @@ pub fn save_calibration_profile(
     profile: &CalibrationConfigProfile,
 ) -> rusqlite::Result<()> {
     let transaction = connection.transaction()?;
-    transaction.execute(
+    upsert_calibration_profile(&transaction, profile)?;
+    transaction.commit()
+}
+
+fn upsert_calibration_profile(
+    connection: &Connection,
+    profile: &CalibrationConfigProfile,
+) -> rusqlite::Result<()> {
+    connection.execute(
         "INSERT INTO calibration_profiles (
              profile_id, schema_version, name, created_at, updated_at, camera,
              light_source, lens, calibration_level, notes, payload
@@ -914,12 +922,34 @@ pub fn save_calibration_profile(
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
         ],
     )?;
-    transaction.execute(
+    connection.execute(
         "DELETE FROM calibration_references WHERE profile_id = ?1",
         rusqlite::params![profile.profile_id],
     )?;
     for reference in &profile.references {
-        insert_calibration_reference(&transaction, &profile.profile_id, reference)?;
+        insert_calibration_reference(connection, &profile.profile_id, reference)?;
+    }
+    Ok(())
+}
+
+/// Save a Profile and re-sign its backend-issued calibration session in one
+/// transaction. Editing the Capture Separation fit changes the payload digest;
+/// leaving the old session behind would make the Profile look tampered on the
+/// next load.
+pub fn save_calibration_profile_and_refresh_session(
+    connection: &mut Connection,
+    profile: &CalibrationConfigProfile,
+) -> rusqlite::Result<()> {
+    let transaction = connection.transaction()?;
+    upsert_calibration_profile(&transaction, profile)?;
+    if let Some(session_id) = profile.payload.calibration_session_id.as_deref() {
+        let payload = serde_json::to_string(&profile.payload)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        transaction.execute(
+            "UPDATE calibration_sessions SET payload = ?1
+             WHERE session_id = ?2 AND profile_id = ?3",
+            rusqlite::params![payload, session_id, profile.profile_id],
+        )?;
     }
     transaction.commit()
 }
@@ -1330,11 +1360,30 @@ pub fn delete_images_and_update_rolls(
 ) -> rusqlite::Result<usize> {
     let transaction = connection.transaction()?;
     let mut removed_states = 0;
+    let mut stored_paths_by_roll: HashMap<String, Vec<String>> = HashMap::new();
     for (roll_id, file_path) in images {
-        removed_states += transaction.execute(
-            "DELETE FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
-            rusqlite::params![roll_id, file_path],
-        )?;
+        if !stored_paths_by_roll.contains_key(roll_id) {
+            let mut statement =
+                transaction.prepare("SELECT file_path FROM image_states WHERE roll_id = ?1")?;
+            let paths = statement
+                .query_map([roll_id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            stored_paths_by_roll.insert(roll_id.clone(), paths);
+        }
+        let normalized = crate::app_state::normalize_frame_path(file_path);
+        let matching = stored_paths_by_roll
+            .get(roll_id)
+            .into_iter()
+            .flatten()
+            .filter(|stored| crate::app_state::normalize_frame_path(stored) == normalized)
+            .cloned()
+            .collect::<Vec<_>>();
+        for stored in matching {
+            removed_states += transaction.execute(
+                "DELETE FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
+                rusqlite::params![roll_id, stored],
+            )?;
+        }
     }
     replace_rolls(&transaction, updated_rolls)?;
     transaction.commit()?;
@@ -2347,6 +2396,59 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_profile_payload_resigns_the_associated_session() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        init_schema(&connection).unwrap();
+        let mut payload = verified_session_payload();
+        let mut profile = sample_calibration_profile("fit-profile");
+        profile.payload = payload.clone();
+        profile.calibration_level = CalibrationLevel::CaptureCorrectedExperimental;
+        save_calibration_profile_and_session(
+            &mut connection,
+            &profile,
+            "session-test",
+            42,
+            "passed",
+        )
+        .unwrap();
+
+        payload.fit_model = Some(crate::calibration_fit::CalibrationFitModel {
+            model_type: crate::calibration_fit::FitModelType::CaptureSeparation3x3,
+            source_domain: crate::calibration_fit::ReferenceDomain::CameraNativeTransmissionRgb,
+            target_domain: crate::calibration_fit::ReferenceDomain::TransmissionRgb,
+            pipeline_order: "capture_correction->capture_separation->log10".to_string(),
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            offset: [0.0; 3],
+            diagnostics: crate::calibration_fit::FitDiagnostics {
+                rank: 3,
+                condition_number: 1.0,
+                training_patch_count: 4,
+                validation_patch_count: 1,
+                rejected_patch_count: 0,
+                channel_rmse: [0.0; 3],
+                training_rmse: 0.0,
+                validation_rmse: 0.0,
+                max_abs_error: 0.0,
+            },
+            measurement_digest: "fit-updated".to_string(),
+        });
+        payload.fit_measurements = None;
+        payload.payload_digest = payload.canonical_digest().unwrap();
+        profile.payload = payload.clone();
+        save_calibration_profile_and_refresh_session(&mut connection, &profile).unwrap();
+
+        let loaded = load_calibration_profiles(&connection).unwrap();
+        assert_eq!(loaded[0].payload.payload_digest, payload.payload_digest);
+        assert!(calibration_session_matches(
+            &connection,
+            "session-test",
+            &profile.profile_id,
+            &payload.payload_digest
+        )
+        .unwrap());
+    }
+
+    #[test]
     fn p11_migration_marks_legacy_profiles_and_anchors_unverified() {
         let connection = Connection::open_in_memory().unwrap();
         init_schema(&connection).unwrap();
@@ -2583,6 +2685,31 @@ mod tests {
         assert!(!row_exists(&connection, "roll-a", "a.dng").unwrap());
         assert!(row_exists(&connection, "roll-a", "b.dng").unwrap());
         assert_eq!(load_rolls(&connection).unwrap(), vec![updated]);
+    }
+
+    #[test]
+    fn deleting_an_image_matches_windows_case_and_separators() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        init_schema(&connection).unwrap();
+        let original = sample_roll("roll-a", &["C:\\Frames\\A.dng"]);
+        save_rolls(&mut connection, std::slice::from_ref(&original)).unwrap();
+        connection
+            .execute(
+                "INSERT INTO image_states (roll_id, file_path) VALUES (?1, ?2)",
+                rusqlite::params!["roll-a", "C:\\Frames\\A.dng"],
+            )
+            .unwrap();
+        let updated = sample_roll("roll-a", &[]);
+
+        let removed = delete_images_and_update_rolls(
+            &mut connection,
+            &[("roll-a".to_string(), "c:/frames/a.dng".to_string())],
+            &[updated],
+        )
+        .unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(!row_exists(&connection, "roll-a", "C:\\Frames\\A.dng").unwrap());
     }
 
     #[test]

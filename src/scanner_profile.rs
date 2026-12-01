@@ -193,6 +193,20 @@ pub fn import_local_profile(
     Ok((profile, digest))
 }
 
+/// Fill the default id after import validation and re-sign the configuration.
+/// The source-file digest remains the identity of the bytes the user chose;
+/// the canonical digest covers the record that is actually persisted.
+pub fn finalize_imported_profile(
+    mut profile: ScannerInputProfile,
+    source_digest: &str,
+) -> Result<ScannerInputProfile, String> {
+    if profile.profile_id.trim().is_empty() {
+        profile.profile_id = format!("scanner-{source_digest}");
+        profile.config_digest = profile.canonical_config_digest()?;
+    }
+    Ok(profile)
+}
+
 pub fn source_digest(path: impl AsRef<Path>) -> Result<String, String> {
     let bytes = std::fs::read(path.as_ref())
         .map_err(|error| format!("scanner_profile_read_failed|{error}"))?;
@@ -295,6 +309,62 @@ mod tests {
         );
         std::fs::write(&path, b"{}").unwrap();
         assert!(!record_is_current(&record));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imported_profile_without_id_is_resigned_and_reloads_as_current() {
+        let root = std::env::temp_dir().join(format!(
+            "nexfilm-scanner-profile-finalize-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("scanner.json");
+        let mut value = profile();
+        value.profile_id.clear();
+        value.config_digest = value.canonical_config_digest().unwrap();
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let (loaded, digest) = import_local_profile(&path).unwrap();
+        let finalized = finalize_imported_profile(loaded, &digest).unwrap();
+        assert_eq!(finalized.profile_id, format!("scanner-{digest}"));
+        assert_eq!(
+            finalized.config_digest,
+            finalized.canonical_config_digest().unwrap()
+        );
+        let record = ScannerProfileRecord {
+            profile: finalized,
+            source_digest: digest,
+            source_path: path.to_string_lossy().to_string(),
+        };
+        let reloaded: ScannerProfileRecord =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert!(record_is_current(&reloaded));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imported_profile_with_explicit_id_keeps_its_digest() {
+        let root = std::env::temp_dir().join(format!(
+            "nexfilm-scanner-profile-explicit-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("scanner.json");
+        let mut value = profile();
+        value.profile_id = "scanner-explicit".to_string();
+        value.config_digest = value.canonical_config_digest().unwrap();
+        let expected_digest = value.config_digest.clone();
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let (loaded, digest) = import_local_profile(&path).unwrap();
+        let finalized = finalize_imported_profile(loaded, &digest).unwrap();
+        assert_eq!(finalized.profile_id, "scanner-explicit");
+        assert_eq!(finalized.config_digest, expected_digest);
+        let record = ScannerProfileRecord {
+            profile: finalized,
+            source_digest: digest,
+            source_path: path.to_string_lossy().to_string(),
+        };
+        assert!(record_is_current(&record));
         std::fs::remove_dir_all(root).unwrap();
     }
 

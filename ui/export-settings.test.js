@@ -24,6 +24,20 @@ assert.match(
     /between 256 and 32768/
 );
 assert.equal(validateExportSettings({ namingTemplate: '{Roll}_{Seq}', resizeMode: 'long_edge', longEdge: 4096 }), null);
+assert.match(
+    validateExportSettings({
+        namingTemplate: '{Roll}', resizeMode: 'long_edge', longEdge: 0, quality: 92,
+    }),
+    /between 256 and 32768/
+);
+assert.match(
+    validateExportSettings({ namingTemplate: '{Roll}', resizeMode: 'original', quality: 0 }),
+    /between 40 and 100/
+);
+assert.equal(
+    validateExportSettings({ namingTemplate: '{Roll}', resizeMode: 'original', quality: null }),
+    'JPEG quality must be between 40 and 100.'
+);
 assert.equal(describeResize({ resizeMode: 'original' }), 'Original dimensions');
 assert.equal(describeResize({ resizeMode: 'long_edge', longEdge: 2048, allowUpscale: true }), '2048 px long edge, enlargement allowed');
 

@@ -39,7 +39,9 @@ use crate::core_math::{
 use crate::dng_opcode;
 use crate::persistence::{self, RAW_DECODE_VERSION};
 use crate::pipeline::FilmPipeline;
-use crate::scanner_profile::{import_local_profile, record_is_current, ScannerProfileRecord};
+use crate::scanner_profile::{
+    finalize_imported_profile, import_local_profile, record_is_current, ScannerProfileRecord,
+};
 use serde::{Deserialize, Serialize};
 
 use base64::{engine::general_purpose, Engine as _};
@@ -4197,7 +4199,7 @@ fn frame_needs_analysis_geometry_reanalysis(state: &PipelineState, geom: &Geomet
 /// Persist the fact that a changed geometry invalidated this frame's base and
 /// display-window measurements. The geometry fingerprint itself stays at the
 /// last measured value so reopening the record still reports stale analysis.
-fn invalidate_analysis_if_geometry_changed(
+pub(crate) fn invalidate_analysis_if_geometry_changed(
     state: &mut PipelineState,
     previous: &GeometryState,
     next: &GeometryState,
@@ -8478,6 +8480,50 @@ fn pipeline_state_for_roll_profile(
     }
 }
 
+fn scanner_profile_pipeline_update(
+    previous: &PipelineState,
+    selected_template: &PipelineState,
+) -> Option<PipelineState> {
+    if previous.contract == ProcessingContract::LegacyV1 {
+        return None;
+    }
+    let mut next = selected_template.clone();
+    next.content_range = previous.content_range.clone();
+    next.render_mapping = previous.render_mapping.clone();
+    next.density_anchors = previous.density_anchors.clone();
+    next.processing_report = previous.processing_report.clone();
+    next.contract = if previous.contract == ProcessingContract::CaptureCorrectedV11 {
+        ProcessingContract::CaptureCorrectedV11
+    } else {
+        next.density_anchors.prophoto_contract()
+    };
+    Some(next)
+}
+
+#[cfg(test)]
+mod scanner_profile_pipeline_tests {
+    use super::*;
+
+    #[test]
+    fn scanner_binding_skips_legacy_and_preserves_anchors_and_contract() {
+        let mut previous = PipelineState::smart_auto();
+        previous.density_anchors.sampled_frame_paths = vec!["frame.dng".to_string()];
+        previous.processing_report.analysis_window_rule = 0;
+        previous.render_mapping.exposure = 0.25;
+        let mut template = PipelineState::smart_auto();
+        template.processing_report.base_source = "scanner_profile".to_string();
+
+        let next = scanner_profile_pipeline_update(&previous, &template).unwrap();
+        assert_eq!(next.contract, previous.contract);
+        assert_eq!(next.density_anchors, previous.density_anchors);
+        assert_eq!(next.processing_report, previous.processing_report);
+        assert_eq!(next.render_mapping, previous.render_mapping);
+
+        let legacy = PipelineState::default();
+        assert!(scanner_profile_pipeline_update(&legacy, &template).is_none());
+    }
+}
+
 fn default_pipeline_state_for_import_with_profiles(
     loose: bool,
     target_roll: &str,
@@ -9368,8 +9414,8 @@ fn parse_lut(path: &str) -> Result<ParsedLut, String> {
         });
     }
 
-    let mut size_3d = 0;
-    let mut size_1d = 0;
+    let mut size_3d: usize = 0;
+    let mut size_1d: usize = 0;
     let mut data_floats: Vec<f32> = Vec::new();
 
     for line in content.lines() {
@@ -9411,6 +9457,12 @@ fn parse_lut(path: &str) -> Result<ParsedLut, String> {
     if (size_3d == 0 && size_1d == 0) || data_floats.is_empty() {
         return Err("Invalid LUT file".into());
     }
+    if size_3d > 256 {
+        return Err("3D LUT size must not exceed 256".into());
+    }
+    if size_1d > 65_536 {
+        return Err("1D LUT size must not exceed 65536".into());
+    }
 
     let mut max_val: f32 = 0.0;
     for &v in &data_floats {
@@ -9447,9 +9499,15 @@ fn parse_lut(path: &str) -> Result<ParsedLut, String> {
     }
 
     let expected_values = if is_1d {
-        final_size * 4
+        final_size
+            .checked_mul(4)
+            .ok_or_else(|| "LUT dimensions overflow".to_string())?
     } else {
-        final_size * final_size * final_size * 4
+        final_size
+            .checked_mul(final_size)
+            .and_then(|value| value.checked_mul(final_size))
+            .and_then(|value| value.checked_mul(4))
+            .ok_or_else(|| "LUT dimensions overflow".to_string())?
     };
     if rgba_floats.len() < expected_values {
         return Err(format!(
@@ -10522,6 +10580,7 @@ pub async fn get_density_calibration_preview(
 pub struct ActiveImageState {
     pub params: TuningParams,
     pub geom: crate::app_state::GeometryState,
+    pub base_color: BaseColor,
     pub base_analyzed: bool,
     /// True once the frame has display endpoints, i.e. once the user has
     /// committed an inversion (Auto Invert, Paste Settings or the Roll batch).
@@ -10679,6 +10738,7 @@ pub async fn switch_active_image(
     Ok(ActiveImageState {
         params: item.params.clone(),
         geom: item.geom.clone(),
+        base_color: item.base_color.clone(),
         base_analyzed: pipeline_base_analysis_complete(
             &resolved_state,
             &item.base_color,
@@ -12540,6 +12600,75 @@ pub async fn reset_image_development(
 }
 
 #[tauri::command]
+pub async fn restore_image_edit_state(
+    id: String,
+    mut params: TuningParams,
+    pipeline_state: PipelineState,
+    base_density: Option<[f32; 3]>,
+    base_color: Option<BaseColor>,
+    generation: u64,
+    state: State<'_, EngineState>,
+) -> Result<PipelineState, String> {
+    let epoch = claim_development_generation(&state, &id, generation)?;
+    params.raw_decode.working_colorspace = DENSITY_CAPTURE_WORKING_SPACE.to_string();
+    let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let mut item = write_lock(&item_arc);
+        ensure_current_development_generation(&epoch, generation)?;
+        let base_color = base_color
+            .or_else(|| base_density.map(base_color_from_density))
+            .unwrap_or_else(|| item.base_color.clone());
+        let params_json = serde_json::to_string(&params)
+            .map_err(|error| format!("Failed to serialize restored parameters: {error}"))?;
+        let base_json = serde_json::to_string(&base_color)
+            .map_err(|error| format!("Failed to serialize restored base color: {error}"))?;
+        let pipeline_json = serde_json::to_string(&pipeline_state)
+            .map_err(|error| format!("Failed to serialize restored pipeline: {error}"))?;
+        let connection = persistence::open_connection()
+            .map_err(|error| format!("Failed to open image database: {error}"))?;
+        let changed = connection
+            .execute(
+                "UPDATE image_states
+                 SET params = ?1, base_color = ?2, pipeline_state = ?3,
+                     math_version = ?4, rendered_thumb_base64 = NULL,
+                     thumbnail_base64 = embedded_thumb_base64, updated_at = ?5
+                 WHERE roll_id = ?6 AND file_path = ?7",
+                rusqlite::params![
+                    params_json,
+                    base_json,
+                    pipeline_json,
+                    persistence::math_version_for_contract(pipeline_state.contract),
+                    persistence::now_timestamp(),
+                    item.roll_id,
+                    item.file_path,
+                ],
+            )
+            .map_err(|error| format!("Failed to restore image edit state: {error}"))?;
+        if changed != 1 {
+            return Err(format!(
+                "Persisted image state was not found: {}",
+                item.file_path
+            ));
+        }
+
+        item.params = params;
+        item.base_color = base_color;
+        item.pipeline_state = pipeline_state;
+        item.runtime_pipeline_state = None;
+        item.runtime_density_provenance = None;
+        item.runtime_pipeline_key = None;
+        item.runtime_frame_base = None;
+        item.runtime_frame_highlight = None;
+        item.rendered_thumbnail_base64 = None;
+        item.pristine_proxy = None;
+        Ok(item.pipeline_state.clone())
+    })
+    .await
+    .map_err(|error| format!("Restore worker failed: {error}"))?
+}
+
+#[tauri::command]
 pub async fn sync_thumbnail_buffer(
     id: String,
     generation: u64,
@@ -13293,12 +13422,12 @@ pub async fn batch_copy_settings(
             .result
             .targets
             .iter()
-            .cloned()
+            .map(|target| (target.roll_id.clone(), normalize_path(&target.file_path)))
             .collect::<HashSet<_>>();
         let inherited = commit
             .inherited_targets
             .iter()
-            .cloned()
+            .map(|target| (target.roll_id.clone(), normalize_path(&target.file_path)))
             .collect::<HashSet<_>>();
         let parsed_base_color: Option<BaseColor> = commit
             .inherited_base_color
@@ -13307,12 +13436,10 @@ pub async fn batch_copy_settings(
         for entry in state.items.iter() {
             let item_arc = entry.value().clone();
             let mut item = write_lock(&item_arc);
-            let key = ImageKey {
-                roll_id: item.roll_id.clone(),
-                file_path: item.file_path.clone(),
-            };
+            let key = (item.roll_id.clone(), normalize_path(&item.file_path));
             if updated.contains(&key) {
                 if let Some(geometry) = commit.geometry.as_ref() {
+                    let previous_geometry = item.geom.clone();
                     if let Err(error) = apply_batch_geometry_to_item(
                         &mut item.geom,
                         geometry,
@@ -13322,6 +13449,21 @@ pub async fn batch_copy_settings(
                             "[Batch Settings] committed geometry cache refresh failed: {error}"
                         );
                     }
+                    let mut next_pipeline = item.pipeline_state.clone();
+                    let mut next_runtime = item.runtime_pipeline_state.clone();
+                    let invalidated = sync_analysis_state_after_geometry_change(
+                        &mut next_pipeline,
+                        next_runtime.as_mut(),
+                        &previous_geometry,
+                        &item.geom,
+                    );
+                    item.pipeline_state = next_pipeline;
+                    item.runtime_pipeline_state = next_runtime;
+                    if invalidated {
+                        item.runtime_frame_base = None;
+                        item.runtime_frame_highlight = None;
+                    }
+                    item.rendered_thumbnail_base64 = None;
                     clear_film_border_cache_for_file(&state, &item.roll_id, &item.file_path);
                 }
                 if inherited.contains(&key) {
@@ -15115,48 +15257,150 @@ fn sanitize_export_file_stem(value: &str) -> String {
 
 fn render_export_name(
     template: &str,
-    snapshot: &ExportItemSnapshot,
+    file_path: &str,
     roll: Option<&Roll>,
     sequence: usize,
 ) -> Result<String, String> {
     if template.trim().is_empty() {
         return Err("Filename template cannot be empty".to_string());
     }
-    let original = std::path::Path::new(&snapshot.file_path)
+    let original = std::path::Path::new(file_path)
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy();
-    let mut rendered = template.to_string();
     let sequence = format!("{sequence:03}");
-    for (token, value) in [
-        (
-            "{Roll}",
-            roll.map(|value| value.roll_id.as_str()).unwrap_or("Roll"),
-        ),
-        (
-            "{Camera}",
-            roll.map(|value| value.camera.as_str()).unwrap_or("Camera"),
-        ),
-        (
-            "{Film}",
-            roll.map(|value| value.film_stock.as_str())
+    let mut rendered = String::with_capacity(template.len());
+    let mut remaining = template;
+    while let Some(open) = remaining.find('{') {
+        let (literal, from_open) = remaining.split_at(open);
+        if literal.contains('}') {
+            return Err(format!(
+                "Filename template contains an unknown token: {template}"
+            ));
+        }
+        rendered.push_str(literal);
+        let Some(close) = from_open.find('}') else {
+            return Err(format!(
+                "Filename template contains an unknown token: {template}"
+            ));
+        };
+        let token = &from_open[..=close];
+        let value = match token {
+            "{Roll}" => roll.map(|value| value.roll_id.as_str()).unwrap_or("Roll"),
+            "{Camera}" => roll.map(|value| value.camera.as_str()).unwrap_or("Camera"),
+            "{Film}" => roll
+                .map(|value| value.film_stock.as_str())
                 .unwrap_or("Film"),
-        ),
-        (
-            "{Date}",
-            roll.map(|value| value.date.as_str()).unwrap_or("Undated"),
-        ),
-        ("{Original}", original.as_ref()),
-        ("{Seq}", sequence.as_str()),
-    ] {
-        rendered = rendered.replace(token, value);
+            "{Date}" => roll.map(|value| value.date.as_str()).unwrap_or("Undated"),
+            "{Original}" => original.as_ref(),
+            "{Seq}" => sequence.as_str(),
+            _ => {
+                return Err(format!(
+                    "Filename template contains an unknown token: {template}"
+                ));
+            }
+        };
+        rendered.push_str(value);
+        remaining = &from_open[close + 1..];
     }
-    if rendered.contains('{') || rendered.contains('}') {
+    if remaining.contains('}') {
         return Err(format!(
             "Filename template contains an unknown token: {template}"
         ));
     }
+    rendered.push_str(remaining);
     Ok(sanitize_export_file_stem(&rendered))
+}
+
+#[cfg(test)]
+mod export_name_tests {
+    use super::*;
+
+    fn named_roll() -> Roll {
+        Roll {
+            roll_id: "roll-{x}".to_string(),
+            date: "2026-01-01".to_string(),
+            format: "135".to_string(),
+            film_stock: "Film {400}".to_string(),
+            camera: "Camera {X}".to_string(),
+            notes: String::new(),
+            image_paths: Vec::new(),
+            density_anchors: DensityAnchors::default(),
+            calibration_profile_id: None,
+            scanner_profile_id: None,
+        }
+    }
+
+    #[test]
+    fn export_name_allows_braces_from_metadata_without_replacing_them() {
+        let roll = named_roll();
+        let name = render_export_name(
+            "{Original}_{Camera}_{Film}",
+            "C:\\scans\\photo_{Seq}.dng",
+            Some(&roll),
+            7,
+        )
+        .unwrap();
+        assert_eq!(name, "photo_{Seq}_Camera {X}_Film {400}");
+    }
+
+    #[test]
+    fn export_name_rejects_unknown_template_tokens_only() {
+        let error = render_export_name("{Unknown}", "frame.dng", None, 1).unwrap_err();
+        assert!(error.contains("unknown token"));
+        let error = render_export_name("foo}bar{Seq}", "frame.dng", None, 1).unwrap_err();
+        assert!(error.contains("unknown token"));
+        let name = render_export_name("{Original}", "frame_{}.dng", None, 1).unwrap();
+        assert_eq!(name, "frame_{}");
+    }
+}
+
+#[cfg(test)]
+mod lut_parser_tests {
+    use super::*;
+
+    fn write_lut(name: &str, content: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("nexfilm-lut-{}-{name}.cube", std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn rejects_oversized_lut_dimensions_before_multiplying() {
+        for (name, content, expected) in [
+            (
+                "3d",
+                "LUT_3D_SIZE 257\n0 0 0\n",
+                "3D LUT size must not exceed 256",
+            ),
+            (
+                "1d",
+                "LUT_1D_SIZE 65537\n0 0 0\n",
+                "1D LUT size must not exceed 65536",
+            ),
+        ] {
+            let path = write_lut(name, content);
+            let error = parse_lut(path.to_string_lossy().as_ref()).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn accepts_a_small_well_formed_3d_lut() {
+        let path = write_lut(
+            "valid",
+            "LUT_3D_SIZE 2\n\
+             0 0 0\n1 0 0\n0 1 0\n1 1 0\n\
+             0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+        );
+        let parsed = parse_lut(path.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(parsed.size, 2);
+        assert!(!parsed.is_1d);
+        assert_eq!(parsed.rgba.len(), 2 * 2 * 2 * 4);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 fn reserve_export_path(
@@ -16567,7 +16811,7 @@ pub async fn batch_export_images(
         if write_exif {
             snapshot.export_metadata = roll.map(ExportMetadata::from);
         }
-        let stem = render_export_name(&naming_template, snapshot, roll, index + 1)?;
+        let stem = render_export_name(&naming_template, &snapshot.file_path, roll, index + 1)?;
         if let Some(path) = reserve_export_path(
             &output_path,
             &stem,
@@ -17454,10 +17698,8 @@ pub async fn get_calibration_profiles() -> Result<Vec<CalibrationProfileView>, S
 #[tauri::command]
 pub async fn import_scanner_profile(path: String) -> Result<ScannerProfileRecord, String> {
     tokio::task::spawn_blocking(move || {
-        let (mut profile, digest) = import_local_profile(&path)?;
-        if profile.profile_id.trim().is_empty() {
-            profile.profile_id = format!("scanner-{digest}");
-        }
+        let (profile, digest) = import_local_profile(&path)?;
+        let profile = finalize_imported_profile(profile, &digest)?;
         profile.validate()?;
         let record = ScannerProfileRecord {
             profile,
@@ -17543,10 +17785,8 @@ pub async fn update_roll_scanner_profile(
             if item.roll_id != roll_id {
                 return None;
             }
-            let mut next = selected_template.clone();
-            next.content_range = item.pipeline_state.content_range.clone();
-            next.render_mapping = item.pipeline_state.render_mapping.clone();
-            Some((item.file_path.clone(), next))
+            scanner_profile_pipeline_update(&item.pipeline_state, &selected_template)
+                .map(|next| (item.file_path.clone(), next))
         })
         .collect::<Vec<_>>();
     let persisted_pipeline_states = pipeline_updates
@@ -17795,6 +18035,7 @@ pub async fn save_calibration_profile(
             payload.fit_measurements = Some(measurements);
             payload.fit_model = Some(model);
         }
+        payload.payload_digest = payload.canonical_digest()?;
         let calibration_level = calibration_level_from_profile(&payload);
         let profile = CalibrationConfigProfile {
             profile_id: requested_id
@@ -17824,7 +18065,7 @@ pub async fn save_calibration_profile(
                 );
             }
         }
-        persistence::save_calibration_profile(&mut connection, &profile)
+        persistence::save_calibration_profile_and_refresh_session(&mut connection, &profile)
             .map_err(|error| format!("Failed to save calibration profile: {error}"))?;
         Ok(calibration_profile_view(profile))
     })
@@ -19235,6 +19476,85 @@ pub async fn delete_rolls(
     Ok(result)
 }
 
+fn prune_deleted_images_from_rolls(
+    rolls: &mut Vec<Roll>,
+    deleted_keys: &HashSet<(String, String)>,
+) -> (usize, usize, HashMap<String, String>) {
+    let mut removed_from_rolls = 0;
+    let mut source_paths = HashMap::new();
+    for roll in rolls.iter_mut() {
+        let roll_id = roll.roll_id.clone();
+        roll.image_paths.retain(|path| {
+            let should_remove = deleted_keys.contains(&(roll_id.clone(), normalize_path(path)));
+            if should_remove {
+                removed_from_rolls += 1;
+                source_paths
+                    .entry(normalize_path(path))
+                    .or_insert_with(|| path.clone());
+            }
+            !should_remove
+        });
+        roll.density_anchors
+            .sampled_frame_paths
+            .retain(|path| !deleted_keys.contains(&(roll_id.clone(), normalize_path(path))));
+    }
+    let before = rolls.len();
+    rolls.retain(|roll| {
+        !roll.image_paths.is_empty()
+            || roll_calibration_format(&roll.format) == RollCalibrationFormat::Loose
+    });
+    (removed_from_rolls, before - rolls.len(), source_paths)
+}
+
+#[cfg(test)]
+mod image_deletion_tests {
+    use super::*;
+
+    fn test_roll(roll_id: &str, format: &str, paths: &[&str]) -> Roll {
+        Roll {
+            roll_id: roll_id.to_string(),
+            date: "2026-01-01".to_string(),
+            format: format.to_string(),
+            film_stock: "Test".to_string(),
+            camera: "Camera".to_string(),
+            notes: String::new(),
+            image_paths: paths.iter().map(|path| path.to_string()).collect(),
+            density_anchors: DensityAnchors {
+                sampled_frame_paths: paths.iter().map(|path| path.to_string()).collect(),
+                ..Default::default()
+            },
+            calibration_profile_id: None,
+            scanner_profile_id: None,
+        }
+    }
+
+    #[test]
+    fn deletion_prunes_roll_samples_and_removes_only_empty_non_loose_rolls() {
+        let mut rolls = vec![
+            test_roll("keep", "135", &["C:\\Frames\\A.dng", "C:\\Frames\\B.dng"]),
+            test_roll("empty", "120", &["C:\\Frames\\A.dng"]),
+            test_roll("loose", "Loose", &["C:\\Frames\\A.dng"]),
+        ];
+        let deleted = ["keep", "empty", "loose"]
+            .into_iter()
+            .map(|roll_id| (roll_id.to_string(), normalize_path("c:/frames/a.dng")))
+            .collect::<HashSet<_>>();
+        let (removed_images, removed_rolls, source_paths) =
+            prune_deleted_images_from_rolls(&mut rolls, &deleted);
+
+        assert_eq!(removed_images, 3);
+        assert_eq!(removed_rolls, 1);
+        assert_eq!(rolls.len(), 2);
+        assert_eq!(rolls[0].image_paths, vec!["C:\\Frames\\B.dng"]);
+        assert_eq!(
+            rolls[0].density_anchors.sampled_frame_paths,
+            vec!["C:\\Frames\\B.dng"]
+        );
+        assert!(rolls.iter().any(|roll| roll.roll_id == "loose"));
+        assert!(source_paths.contains_key(&normalize_path("C:\\Frames\\A.dng")));
+    }
+}
+
 #[tauri::command]
 pub async fn delete_images(
     images: Vec<ImageKey>,
@@ -19258,23 +19578,12 @@ pub async fn delete_images(
     // Only paths proven to exist in NexFilm state are eligible for physical deletion.
     let mut source_paths = HashMap::new();
 
-    let (updated_rolls, removed_from_rolls, removed_state_count) = {
+    let (updated_rolls, removed_from_rolls, removed_rolls, removed_state_count) = {
         let _mutation = state.roll_mutation.lock().await;
         let mut updated = read_lock(&state.rolls).clone();
-        let mut removed_from_rolls = 0;
-        for roll in &mut updated {
-            let roll_id = roll.roll_id.clone();
-            roll.image_paths.retain(|path| {
-                let should_remove = deleted_keys.contains(&(roll_id.clone(), normalize_path(path)));
-                if should_remove {
-                    removed_from_rolls += 1;
-                    source_paths
-                        .entry(normalize_path(path))
-                        .or_insert_with(|| path.clone());
-                }
-                !should_remove
-            });
-        }
+        let (removed_from_rolls, removed_rolls, roll_source_paths) =
+            prune_deleted_images_from_rolls(&mut updated, &deleted_keys);
+        source_paths.extend(roll_source_paths);
 
         let image_keys = images
             .iter()
@@ -19296,7 +19605,12 @@ pub async fn delete_images(
         .await
         .map_err(|error| format!("Image deletion worker failed: {error}"))??;
         *write_lock(&state.rolls) = updated.clone();
-        (updated, removed_from_rolls, removed_state_count)
+        (
+            updated,
+            removed_from_rolls,
+            removed_rolls,
+            removed_state_count,
+        )
     };
 
     let ids_to_remove = state
@@ -19339,7 +19653,7 @@ pub async fn delete_images(
     }
 
     let mut result = DeleteRollsResult {
-        removed_rolls: 0,
+        removed_rolls,
         removed_images: removed_from_rolls
             .max(removed_state_count)
             .max(ids_to_remove.len()),
@@ -21045,7 +21359,7 @@ mod phase_a_lock_order_tests {
     fn roll_white_point_updates_serialize_through_roll_mutation() {
         let source = include_str!("commands.rs");
         let start = source
-            .find("async fn record_roll_highlight_fraction_with(")
+            .find("async fn record_roll_highlight_fraction_with<")
             .expect("record_roll_highlight_fraction is missing");
         let tail = &source[start..];
         let body = &tail[..tail
@@ -21058,7 +21372,7 @@ mod phase_a_lock_order_tests {
             .find("read_lock(&state.rolls)")
             .expect("Roll snapshot read is missing");
         let persist = body
-            .find("persist_roll_snapshot_async")
+            .find("persist(rolls).await")
             .expect("Roll persistence call is missing");
         assert!(mutation < rolls && rolls < persist);
     }

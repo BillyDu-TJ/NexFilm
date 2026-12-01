@@ -465,7 +465,10 @@ let imageSizeIsProvisional = true;
 let zoomLevel = 1.0;
 let zoomHudHideTimer = null;
 
-let originalFilmOptions = document.getElementById('roll-film-select')?.innerHTML || null;
+let originalFilmOptions = document.getElementById('roll-film-select')
+    ? Array.from(document.getElementById('roll-film-select').children)
+        .map(child => child.cloneNode(true))
+    : null;
 let missingFileId = null;
 let totalImportCount = 0;
 let currentImportCount = 0;
@@ -591,6 +594,19 @@ let currentDevelopFilmstripItemIds = new Set();
 let isDensityReferenceSelectionMode = false;
 let densityCalibrationDraft = null;
 let activeDensitySampleKind = null;
+
+function hasActiveModalOverlay() {
+    const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+    for (const dialog of dialogs) {
+        if (!dialog.closest('[aria-hidden="true"], .pointer-events-none')) return true;
+    }
+    return Array.from(document.body.children).some(element =>
+        element.matches?.('div.fixed.inset-0')
+        && !element.classList.contains('hidden')
+        && !element.classList.contains('pointer-events-none')
+        && element.getAttribute('aria-hidden') !== 'true'
+    );
+}
 
 function updateImageSelection(targetId, event, orderedIds, scope) {
     if (isDensityReferenceSelectionMode && scope === 'library') {
@@ -1720,14 +1736,28 @@ function captureEditState() {
             sprocket_target_color: currentSprocketTargetColor ? Array.from(currentSprocketTargetColor) : null,
             sprocket_target_color_version: currentSprocketTargetColor ? currentSprocketTargetColorVersion : null
         },
-        geom: JSON.parse(JSON.stringify(current_geom))
+        geom: JSON.parse(JSON.stringify(current_geom)),
+        pipeline_state: JSON.parse(JSON.stringify(currentPipelineState)),
+        base_density: currentBaseDensity.slice(),
+        base_color: currentBaseColor ? { ...currentBaseColor } : null,
+        auto_invert_applied: Boolean(autoInvertAppliedActiveImage),
+        proxy_has_analyzed_base: Boolean(proxyHasAnalyzedBase),
+        keeps_roll_anchor_negative: Boolean(activeFrameKeepsRollAnchorNegative),
+        proxy_domain: currentProxyDomain,
     };
 }
 
 function historyStatesEqual(a, b) {
     return Boolean(a && b)
         && JSON.stringify(a.params) === JSON.stringify(b.params)
-        && JSON.stringify(a.geom) === JSON.stringify(b.geom);
+        && JSON.stringify(a.geom) === JSON.stringify(b.geom)
+        && JSON.stringify(a.pipeline_state) === JSON.stringify(b.pipeline_state)
+        && JSON.stringify(a.base_density) === JSON.stringify(b.base_density)
+        && JSON.stringify(a.base_color) === JSON.stringify(b.base_color)
+        && a.auto_invert_applied === b.auto_invert_applied
+        && a.proxy_has_analyzed_base === b.proxy_has_analyzed_base
+        && a.keeps_roll_anchor_negative === b.keeps_roll_anchor_negative
+        && a.proxy_domain === b.proxy_domain;
 }
 
 function pushHistoryState(stack, state) {
@@ -1760,13 +1790,40 @@ async function restoreEditHistory(direction) {
         const nextState = source.pop();
         if (!targetStacks[imageId]) targetStacks[imageId] = [];
         pushHistoryState(targetStacks[imageId], currentState);
+        const requiresPipelineRestore = Boolean(nextState.pipeline_state)
+            && (JSON.stringify(currentState?.pipeline_state) !== JSON.stringify(nextState.pipeline_state)
+                || JSON.stringify(currentState?.base_density) !== JSON.stringify(nextState.base_density)
+                || JSON.stringify(currentState?.base_color) !== JSON.stringify(nextState.base_color)
+                || currentState?.auto_invert_applied !== nextState.auto_invert_applied
+                || currentState?.proxy_has_analyzed_base !== nextState.proxy_has_analyzed_base
+                || currentState?.keeps_roll_anchor_negative !== nextState.keeps_roll_anchor_negative
+                || currentState?.proxy_domain !== nextState.proxy_domain);
 
         updateUIFromParams(nextState.params, nextState.geom);
         current_geom = NexFilmGeometry.normalizeGeometryState(nextState.geom);
+        const cachedState = imageStates.get(imageId) || {};
+        currentPipelineState = nextState.pipeline_state
+            ? JSON.parse(JSON.stringify(nextState.pipeline_state))
+            : currentPipelineState;
+        currentPipelineContract = currentPipelineState?.contract || currentPipelineContract;
+        currentBaseDensity = Array.isArray(nextState.base_density)
+            ? nextState.base_density.slice(0, 3).map(value => Number(value) || 0)
+            : currentBaseDensity;
+        currentBaseColor = nextState.base_color ? { ...nextState.base_color } : null;
+        autoInvertAppliedActiveImage = Boolean(nextState.auto_invert_applied);
+        proxyHasAnalyzedBase = Boolean(nextState.proxy_has_analyzed_base);
+        activeFrameKeepsRollAnchorNegative = Boolean(nextState.keeps_roll_anchor_negative);
+        currentProxyDomain = nextState.proxy_domain ?? currentProxyDomain;
         imageStates.set(imageId, {
+            ...cachedState,
             params: JSON.parse(JSON.stringify(nextState.params)),
-            geom: JSON.parse(JSON.stringify(current_geom))
+            geom: JSON.parse(JSON.stringify(current_geom)),
+            pipeline_state: JSON.parse(JSON.stringify(currentPipelineState)),
+            base_density: currentBaseDensity.slice(),
+            base_color: currentBaseColor ? { ...currentBaseColor } : null,
         });
+        updatePipelineStatus();
+        updateAutoInvertAvailability();
         updateCanvasTransform();
         requestRender();
         if (isCropMode) updateCropOverlay();
@@ -1776,9 +1833,27 @@ async function restoreEditHistory(direction) {
         });
         if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
         await persistGeometryQueued(imageId, current_geom);
-        await updateBackendParams(imageId, nextState.params);
+        if (requiresPipelineRestore) {
+            await invoke('restore_image_edit_state', {
+                id: imageId,
+                params: nextState.params,
+                pipelineState: nextState.pipeline_state,
+                baseDensity: nextState.base_density ?? null,
+                baseColor: nextState.base_color ?? null,
+                generation: developOperationRevision,
+            });
+        } else {
+            await updateBackendParams(imageId, nextState.params);
+        }
         requestRender();
-        requestThumbnailSync();
+        if (autoInvertAppliedActiveImage) {
+            requestThumbnailSync();
+        } else {
+            const item = findKnownItem(imageId);
+            if (item) {
+                publishThumbnailUpdate(imageId, item.embedded_thumbnail_base64, { rendered: false });
+            }
+        }
     } catch (error) {
         console.error(`Failed to persist ${direction} state`, error);
         showToast(`Could not save the ${direction} state: ${error}`, 'error');
@@ -1794,6 +1869,7 @@ window.addEventListener('keydown', async (e) => {
             btnCropMode.click();
         }
     } else if ((e.ctrlKey || e.metaKey) && !e.altKey && ['z', 'y'].includes(e.key.toLowerCase())) {
+        if (currentView !== 'develop' || hasActiveModalOverlay()) return;
         const target = e.target;
         const isTextEditing = target?.isContentEditable
             || target?.tagName === 'TEXTAREA'
@@ -1803,7 +1879,11 @@ window.addEventListener('keydown', async (e) => {
         const isRedo = e.key.toLowerCase() === 'y' || e.shiftKey;
         await restoreEditHistory(isRedo ? 'redo' : 'undo');
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-        if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+        if (hasActiveModalOverlay()
+            || e.target?.isContentEditable
+            || e.target?.tagName === 'INPUT'
+            || e.target?.tagName === 'TEXTAREA'
+            || e.target?.tagName === 'SELECT') return;
         
         const container = document.getElementById('filmstrip-container');
         if (!container || container.offsetParent === null) return; // Only if filmstrip is visible
@@ -1963,6 +2043,15 @@ async function requestImageDeletion(ids) {
         }
 
         allRolls = await invoke('get_rolls');
+        if (historyRollViewId && !allRolls.some(roll => roll.roll_id === historyRollViewId)) {
+            setHistoryRollDetail(null);
+        }
+        if (currentRollViewId && !allRolls.some(roll => roll.roll_id === currentRollViewId)) {
+            currentRollViewId = null;
+            isRollEditing = false;
+            currentImportSessionPaths = null;
+        }
+        updateRollDeletionUI();
         await updateFilterSidebar();
         await renderLibraryAndFilmstrip();
         if (activeTargeted && nextId && findKnownItem(nextId)) {
@@ -2539,6 +2628,15 @@ let emptyTexture2d = null;
 let emptyTexture3d = null;
 
 let currentBaseDensity = [0, 0, 0];
+let currentBaseColor = null;
+function baseColorFromDensity(density) {
+    const channel = value => Math.round(Math.min(1, Math.max(0, Math.pow(10, -Number(value)))) * 65535);
+    return {
+        base_r: channel(density?.[0] || 0),
+        base_g: channel(density?.[1] || 0),
+        base_b: channel(density?.[2] || 0),
+    };
+}
 // Standard ROMM RGB (D50) to linear sRGB (D65), including Bradford chromatic
 // adaptation, column-major as uniformMatrix3fv expects. It is the display
 // matrix of every ProPhoto-estimate proxy.
@@ -3811,6 +3909,7 @@ async function restorePreviewAfterWebGLRestore() {
     if (!revealPreviewCanvasIfReady(targetId, token)) {
         return activeWebGLFrameUsesPlaceholder() ? finishPlaceholderRecovery() : false;
     }
+    if (activeProxyIsFull) hasProcessedActiveImage = true;
     hideWebGLRecoveryNotice();
     previewCanvas.dataset.webglState = 'ready';
     webGLRebuildAttempts = 0;
@@ -4455,6 +4554,7 @@ let hasLUT = false;
 let is1DLUT = false;
 let lutTex = null;
 let currentLutPath = null;
+let lutRequestSeq = 0;
 let currentWorkingColorspace = 'linear-srgb';
 
 function releaseLutTexture() {
@@ -4525,8 +4625,20 @@ async function initBuiltins() {
 initBuiltins();
 
 function lutRequestIsCurrent(options = {}) {
+    if (options.lutSeq != null && options.lutSeq !== lutRequestSeq) return false;
     return options.token == null
         || (options.token === currentImageRequestToken && options.targetId === activeId);
+}
+
+function beginLutRequest(options = {}) {
+    return { ...options, lutSeq: ++lutRequestSeq };
+}
+
+function syncBuiltinLutSelection(path) {
+    selectBuiltinLut.value = path && Array.from(selectBuiltinLut.options)
+        .some(option => option.value === path)
+        ? path
+        : "";
 }
 
 async function applyLUT(lutData, sourcePath = null, quiet = false, options = {}) {
@@ -4562,6 +4674,7 @@ async function applyLUT(lutData, sourcePath = null, quiet = false, options = {})
     
     hasLUT = true;
     currentLutPath = sourcePath;
+    syncBuiltinLutSelection(sourcePath);
     sliders.lutOpacity.el.disabled = false;
     if (!quiet) showToast(is1DLUT ? "1D LUT loaded." : "3D LUT loaded.", "success");
     requestRender();
@@ -4575,7 +4688,8 @@ async function applyLUT(lutData, sourcePath = null, quiet = false, options = {})
 }
 
 async function restoreLutForImage(params, options = {}) {
-    if (!lutRequestIsCurrent(options)) return false;
+    const request = beginLutRequest(options);
+    if (!lutRequestIsCurrent(request)) return false;
     const path = params?.lut_path || null;
     sliders.lutOpacity.el.value = params?.lut_opacity ?? 1.0;
     sliders.lutOpacity.val.textContent = parseFloat(sliders.lutOpacity.el.value).toFixed(3);
@@ -4583,26 +4697,25 @@ async function restoreLutForImage(params, options = {}) {
     if (!path) {
         releaseLutTexture();
         currentLutPath = null;
-        selectBuiltinLut.value = "";
+        syncBuiltinLutSelection(null);
         sliders.lutOpacity.el.disabled = true;
         return true;
     }
     const alreadyLoaded = hasLUT && currentLutPath === path;
-    currentLutPath = path;
-    selectBuiltinLut.value = Array.from(selectBuiltinLut.options).some(option => option.value === path)
-        ? path
-        : "";
     if (alreadyLoaded) {
+        syncBuiltinLutSelection(path);
         sliders.lutOpacity.el.disabled = false;
         return true;
     }
     try {
         const lutData = await invoke('load_3d_lut', { path });
-        if (!lutRequestIsCurrent(options)) return false;
-        return await applyLUT(lutData, path, true, options);
+        if (!lutRequestIsCurrent(request)) return false;
+        return await applyLUT(lutData, path, true, request);
     } catch (error) {
-        if (!lutRequestIsCurrent(options)) return false;
+        if (!lutRequestIsCurrent(request)) return false;
         releaseLutTexture();
+        currentLutPath = null;
+        syncBuiltinLutSelection(null);
         sliders.lutOpacity.el.disabled = true;
         showToast(`Failed to restore LUT: ${error}`, "error");
         return false;
@@ -4611,23 +4724,26 @@ async function restoreLutForImage(params, options = {}) {
 
 selectBuiltinLut.addEventListener('change', async (e) => {
     if (activeId) pushUndoState();
+    const targetId = activeId;
+    const token = currentImageRequestToken;
+    const request = beginLutRequest({ targetId, token });
     if (!e.target.value) {
         releaseLutTexture();
         currentLutPath = null;
+        syncBuiltinLutSelection(null);
         sliders.lutOpacity.el.disabled = true;
         updateBackendParams();
         requestRender();
         requestThumbnailSync();
         return;
     }
-    const targetId = activeId;
-    const token = currentImageRequestToken;
     try {
         const lutData = await invoke('load_3d_lut', { path: e.target.value });
-        if (targetId !== activeId || token !== currentImageRequestToken) return;
-        await applyLUT(lutData, e.target.value, false, { targetId, token });
+        if (!lutRequestIsCurrent(request)) return;
+        await applyLUT(lutData, e.target.value, false, request);
     } catch(err) {
-        if (targetId !== activeId || token !== currentImageRequestToken) return;
+        if (!lutRequestIsCurrent(request)) return;
+        syncBuiltinLutSelection(currentLutPath);
         showToast("Failed to load built-in LUT", "error");
     }
 });
@@ -4640,12 +4756,14 @@ btnLoadLUT.addEventListener('click', async () => {
             selectBuiltinLut.value = "";
             const targetId = activeId;
             const token = currentImageRequestToken;
+            const request = beginLutRequest({ targetId, token });
             const lutData = await invoke('load_3d_lut', { path });
-            if (targetId !== activeId || token !== currentImageRequestToken) return;
-            await applyLUT(lutData, path, false, { targetId, token });
+            if (!lutRequestIsCurrent(request)) return;
+            await applyLUT(lutData, path, false, request);
         }
     } catch(e) {
         console.error(e);
+        syncBuiltinLutSelection(currentLutPath);
         showToast("Failed to load LUT", "error");
     }
 });
@@ -5963,6 +6081,7 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
         currentBaseDensity[0] = headerBaseDensity[0];
         currentBaseDensity[1] = headerBaseDensity[1];
         currentBaseDensity[2] = headerBaseDensity[2];
+        if (!currentBaseColor) currentBaseColor = baseColorFromDensity(currentBaseDensity);
         currentProxyDomain = headerDomain;
         migrateRetiredSprocketTargetColor();
         // A proxy is a clear, linear negative until Auto Invert explicitly
@@ -7888,7 +8007,7 @@ async function relocateHistoryFrame(item) {
             oldPath: item.file_path,
         });
         if (!newPath) return;
-        const samePath = normalizePath(newPath) === normalizePath(item.file_path);
+        const samePath = newPath === item.file_path;
         if (samePath && !item.file_missing) return;
         const relocatedIds = applyRelocationToLocalState(rollId, [{
             old_path: item.file_path,
@@ -7955,11 +8074,20 @@ async function updateFilterSidebar() {
     
     // Update Filter Sidebar
     if (cameraList) {
-        cameraList.innerHTML = Array.from(cameras).map(c => `
-            <label class="flex items-center gap-2 cursor-pointer text-zinc-300 text-[12px]">
-                <input type="checkbox" value="${c}" class="filter-checkbox filter-camera rounded bg-zinc-800 border-zinc-700 text-zinc-300 focus:ring-0" ${activeCameras.has(c) ? 'checked' : ''}> ${c}
-            </label>
-        `).join('');
+        cameraList.replaceChildren();
+        Array.from(cameras).forEach(camera => {
+            const label = document.createElement('label');
+            label.className = 'flex items-center gap-2 cursor-pointer text-zinc-300 text-[12px]';
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.value = camera;
+            checkbox.className = 'filter-checkbox filter-camera rounded bg-zinc-800 border-zinc-700 text-zinc-300 focus:ring-0';
+            checkbox.checked = activeCameras.has(camera);
+            const text = document.createElement('span');
+            text.textContent = camera;
+            label.append(checkbox, text);
+            cameraList.appendChild(label);
+        });
     }
     
     if (dateList) {
@@ -8024,31 +8152,60 @@ async function updateFilterSidebar() {
         let userCameras = [];
         try { userCameras = await invoke('get_user_cameras'); } catch(e) {}
         const allCams = new Set([...cameras, ...userCameras]);
-        selCamera.innerHTML = `
-            <option value="">${i18nText('common.selectCamera')}</option>
-            ${Array.from(allCams).map(c => `<option value="${c}">${c}</option>`).join('')}
-            <option value="__new__">${i18nText('common.addNew')}</option>
-        `;
+        const selectedCamera = selCamera.value;
+        selCamera.replaceChildren();
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = i18nText('common.selectCamera');
+        selCamera.appendChild(placeholder);
+        Array.from(allCams).forEach(camera => {
+            const option = document.createElement('option');
+            option.value = camera;
+            option.textContent = camera;
+            selCamera.appendChild(option);
+        });
+        const addNew = document.createElement('option');
+        addNew.value = '__new__';
+        addNew.textContent = i18nText('common.addNew');
+        selCamera.appendChild(addNew);
+        if (Array.from(selCamera.options).some(option => option.value === selectedCamera)) {
+            selCamera.value = selectedCamera;
+        }
         i18n?.apply(selCamera);
     }
 
     const selFilm = document.getElementById('roll-film-select');
     if (selFilm) {
-        if (!originalFilmOptions) originalFilmOptions = selFilm.innerHTML;
+        if (!originalFilmOptions) {
+            originalFilmOptions = Array.from(selFilm.children).map(child => child.cloneNode(true));
+        }
         let userFilms = [];
         try { userFilms = await invoke('get_user_films'); } catch(e) {}
-        
+
+        const selectedFilm = selFilm.value;
+        selFilm.replaceChildren();
+        originalFilmOptions.forEach(child => {
+            const clone = child.cloneNode(true);
+            if (clone.tagName === 'OPTION' && clone.value === '__new__') return;
+            selFilm.appendChild(clone);
+        });
         if (userFilms.length > 0) {
-            const addIdx = originalFilmOptions.lastIndexOf('<option value="__new__">');
-            const baseStr = addIdx !== -1 ? originalFilmOptions.substring(0, addIdx) : originalFilmOptions;
-            
-            selFilm.innerHTML = baseStr + 
-                `<optgroup label="${i18nText('formats.userDefined')}">` +
-                userFilms.map(f => `<option value="${f}">${f}</option>`).join('') +
-                `</optgroup>` +
-                `<option value="__new__">${i18nText('common.addNew')}</option>`;
-        } else {
-            selFilm.innerHTML = originalFilmOptions;
+            const group = document.createElement('optgroup');
+            group.label = i18nText('formats.userDefined');
+            userFilms.forEach(film => {
+                const option = document.createElement('option');
+                option.value = film;
+                option.textContent = film;
+                group.appendChild(option);
+            });
+            selFilm.appendChild(group);
+        }
+        const addNew = document.createElement('option');
+        addNew.value = '__new__';
+        addNew.textContent = i18nText('common.addNew');
+        selFilm.appendChild(addNew);
+        if (Array.from(selFilm.options).some(option => option.value === selectedFilm)) {
+            selFilm.value = selectedFilm;
         }
         i18n?.apply(selFilm);
     }
@@ -8056,7 +8213,7 @@ async function updateFilterSidebar() {
     
     
     document.querySelectorAll('.filter-checkbox').forEach(cb => {
-        cb.onchange = renderLibraryAndFilmstrip;
+        cb.onchange = () => renderLibraryAndFilmstrip();
     });
 
     const filters = getActiveFilters();
@@ -8339,6 +8496,12 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
             const filters = getActiveFilters();
             
             if (historyRollViewId) {
+                const currentRoll = allRolls.find(r => r.roll_id === historyRollViewId);
+                if (!currentRoll) {
+                    setHistoryRollDetail(null);
+                    await renderLibraryAndFilmstrip(true);
+                    return;
+                }
                 // Inner Roll View
                 libraryRollsGrid.classList.add('hidden');
                 historyInternalGrid.classList.remove('hidden');
@@ -8351,7 +8514,6 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                 btnDeleteRollImages.classList.remove('hidden');
                 historyTitle.textContent = i18nText('history.rollContents');
                 
-                const currentRoll = allRolls.find(r => r.roll_id === historyRollViewId);
                 if (currentRoll) {
                     document.getElementById('history-roll-name').textContent = currentRoll.film_stock || i18nText('status.unknownFilm');
                     document.getElementById('history-roll-format').textContent = currentRoll.format || i18nText('common.unknown');
@@ -8363,6 +8525,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                     document.getElementById('history-roll-note').classList.toggle('hidden', !notesText);
                     try {
                         let rollStrip = await invoke('get_roll_filmstrip', { rollId: historyRollViewId });
+                        if (renderVersion !== currentVersion) return;
 
                         // History Films is preview-only — never trigger import.
                         // If items are missing from state, the grid simply shows what's available.
@@ -8984,9 +9147,11 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
                 params: state.params,
                 geom: state.geom || { crop_rect: { x: 0, y: 0, width: 1, height: 1 }, angle: 0.0, flip_h: false, flip_v: false, rotate_90_count: 0, calibration_points: null, calibration_confirmed: false },
                 pipeline_state: state.pipeline_state || { contract: 'legacy_v1', density_anchors: {} },
+                base_color: state.base_color || null,
             });
             currentPipelineState = state.pipeline_state || { contract: 'legacy_v1', density_anchors: {} };
             currentPipelineContract = currentPipelineState.contract || 'legacy_v1';
+            currentBaseColor = state.base_color || null;
             updatePipelineStatus();
             showPipelineWarnings(currentPipelineState, id);
             if (state.base_analyzed) {
@@ -9058,6 +9223,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
         // staging branch (not a stale invert flag) owns the canvas.
         proxyHasAnalyzedBase = false;
         currentBaseDensity = [0, 0, 0];
+        currentBaseColor = state.base_color ? { ...state.base_color } : null;
         current_geom = NexFilmGeometry.normalizeGeometryState(state.geom);
         cropAspectPreset.value = 'free';
         const needsFilmAreaConfirmation = NexFilmGeometry.needsFilmAreaConfirmation(current_geom);
@@ -9664,6 +9830,14 @@ function applyExportPreferences() {
 }
 
 function currentExportIds() {
+    if (exportModalOverrideIds !== null) {
+        const seen = new Set();
+        return exportModalOverrideIds.filter(id => {
+            if (typeof id !== 'string' || !id || seen.has(id)) return false;
+            seen.add(id);
+            return true;
+        });
+    }
     const selectable = getSelectableIdsForCurrentView();
     const selected = new Set([...selectedLibraryIds].filter(id => selectable.has(id)));
     const ordered = allLibraryItems.filter(item => selected.has(item.id)).map(item => item.id);
@@ -9702,12 +9876,16 @@ function exportFileExtension(format) {
 
 function collectExportSettings() {
     const saved = readExportPreferences();
+    const parseNumberInput = element => {
+        const raw = String(element.value ?? '').trim();
+        return raw ? Number(raw) : null;
+    };
     return {
         format: exportFormat.value,
         colorSpace: exportColorSpace.value,
-        quality: Number(exportQuality.value) || 92,
+        quality: parseNumberInput(exportQuality),
         resizeMode: exportResizeMode.value,
-        longEdge: Number(exportLongEdge.value) || 2048,
+        longEdge: parseNumberInput(exportLongEdge),
         allowUpscale: exportUpscale.checked,
         sharpening: exportSharpening.value,
         namingTemplate: exportNaming.value,
@@ -9754,7 +9932,7 @@ function updateExportDialogState() {
             ? i18nText('export.formatLinearHint')
             : i18nText('export.formatEncodedHint');
     exportFormatNote.classList.toggle('is-accent', isRawDng || isLinear);
-    exportQualityValue.textContent = String(settings.quality);
+    exportQualityValue.textContent = settings.quality == null ? '' : String(settings.quality);
     const metadata = currentExportPreviewMetadata(ids);
     exportNamePreview.textContent = formatExportTemplate(settings.namingTemplate, metadata) + '.' + exportFileExtension(settings.format);
     exportOutputDir.value = exportOutputDirectory;
@@ -9841,11 +10019,14 @@ listen('export_progress', (event) => {
     showExportProgress(processed, total, file);
 });
 
-function openExportModal() {
+let exportModalOverrideIds = null;
+
+function openExportModal(explicitIds = null) {
     if (exportInProgress) {
         showToast('An export is already running. You can continue editing while it finishes.', 'error');
         return;
     }
+    exportModalOverrideIds = Array.isArray(explicitIds) ? [...explicitIds] : null;
     updateExportDialogState();
     exportModal.classList.remove('opacity-0', 'pointer-events-none');
     exportModal.setAttribute('aria-hidden', 'false');
@@ -9857,6 +10038,7 @@ btnExportDialog.addEventListener('click', () => {
 });
 
 const closeExportModal = () => {
+    exportModalOverrideIds = null;
     exportModalContent.classList.add('scale-95');
     exportModal.classList.add('opacity-0', 'pointer-events-none');
     exportModal.setAttribute('aria-hidden', 'true');
@@ -10693,6 +10875,7 @@ async function doAutoColor(targetId = activeId, generation = developOperationRev
     // post-invert look silently differs from any later reopen.
     if (Array.isArray(limits.base_density) && limits.base_density.length >= 3) {
         currentBaseDensity = limits.base_density.slice(0, 3).map(value => Number(value) || 0);
+        currentBaseColor = baseColorFromDensity(currentBaseDensity);
     }
     updateDMinMaxDisplay();
 
@@ -10815,10 +10998,12 @@ async function refreshActivePreviewResolution() {
     if (!targetLongEdge) return;
 
     let upgraded = false;
+    let interrupted = false;
     previewResolutionInFlight = (async () => {
         try {
             const preparedLongEdge = Number(await ensureProxyPrepared(targetId, targetLongEdge)) || 0;
             if (token !== currentImageRequestToken || targetId !== activeId) {
+                interrupted = true;
                 previewResolutionAttempts.delete(targetId);
                 return;
             }
@@ -10847,17 +11032,22 @@ async function refreshActivePreviewResolution() {
                 upgraded = true;
                 requestRender();
             } else {
+                interrupted = token !== currentImageRequestToken || targetId !== activeId;
                 previewResolutionAttempts.delete(targetId);
             }
         } catch (error) {
             // Adaptive resolution is an enhancement. Keep the already rendered
             // proxy usable when a full-resolution decode cannot be produced.
+            interrupted = token !== currentImageRequestToken || targetId !== activeId;
             previewResolutionAttempts.delete(targetId);
             console.debug('High-resolution preview refresh skipped', error);
         }
     })().finally(() => {
         previewResolutionInFlight = null;
-        if (upgraded && activePreviewProxyTarget()) schedulePreviewResolutionRefresh();
+        const queuedNewTarget = previewResolutionTarget > 0;
+        if ((upgraded || interrupted || queuedNewTarget) && activePreviewProxyTarget()) {
+            schedulePreviewResolutionRefresh();
+        }
     });
     await previewResolutionInFlight;
 }
@@ -11133,6 +11323,7 @@ async function syncActiveFrameAfterRollInvert(rollId) {
     });
     currentPipelineState = activeState.pipeline_state || currentPipelineState;
     currentPipelineContract = currentPipelineState.contract || currentPipelineContract;
+    currentBaseColor = activeState.base_color || currentBaseColor;
     currentDMin = currentPipelineState.render_mapping?.density_low?.slice() || currentDMin;
     currentDMax = currentPipelineState.render_mapping?.density_high?.slice() || currentDMax;
     current_geom = NexFilmGeometry.normalizeGeometryState(activeState.geom || current_geom);
@@ -11141,9 +11332,13 @@ async function syncActiveFrameAfterRollInvert(rollId) {
     updatePipelineStatus();
     showPipelineWarnings(currentPipelineState, targetId);
     updateUIFromParams(activeState.params, current_geom);
-    autoInvertAppliedActiveImage = true;
-    proxyHasAnalyzedBase = true;
-    activeFrameKeepsRollAnchorNegative = false;
+    const developed = Boolean(activeState.developed);
+    autoInvertAppliedActiveImage = developed;
+    proxyHasAnalyzedBase = developed;
+    const keepRollAnchorNegative =
+        pipelineHasCompleteRollAnchors(currentPipelineState) && !developed;
+    activeFrameKeepsRollAnchorNegative = keepRollAnchorNegative;
+    if (keepRollAnchorNegative) return;
     const loaded = await reloadDevelopProxy(current_geom, { showLoading: false });
     if (loaded && targetId === activeId) {
         revealPreviewCanvasIfReady(targetId, currentImageRequestToken);
@@ -11542,6 +11737,7 @@ function setEyedropperActive(active) {
     if (isEyedropperActive) {
         isSprocketPickerActive = false;
         btnSprocketPicker.classList.remove('bg-zinc-600');
+        if (isCropMode) setCropMode(false);
     }
     updateDevelopSamplingCursor();
 }
@@ -11672,6 +11868,12 @@ btnResetColor.addEventListener('click', async () => {
     currentDMax = [2.0, 2.0, 2.0];
     currentDMinOffset = 0;
     currentDMaxOffset = 0;
+    lutRequestSeq += 1;
+    releaseLutTexture();
+    currentLutPath = null;
+    syncBuiltinLutSelection(null);
+    sliders.lutOpacity.el.disabled = true;
+    setMode('Color');
     updateDMinMaxDisplay();
     applyMasterDensityOffsetSliders();
     
@@ -11713,6 +11915,7 @@ btnResetColor.addEventListener('click', async () => {
         if (targetId !== activeId || generation !== developOperationRevision) return;
         currentPipelineState = resetPipeline || { contract: 'legacy_v1', density_anchors: {} };
         currentPipelineContract = currentPipelineState.contract || 'legacy_v1';
+        currentBaseColor = { base_r: 32768, base_g: 32768, base_b: 32768 };
         const retainedBase = currentPipelineState.density_anchors?.d_min_base?.density;
         autoInvertAppliedActiveImage = false;
         activeFrameKeepsRollAnchorNegative = false;
@@ -12127,8 +12330,10 @@ function getCopySettingsSourceLabel() {
 
 function openCopySettingsModal() {
     copySettingsSourceLabel.textContent = getCopySettingsSourceLabel();
-    if (!copySettingsPreset.value || copySettingsPreset.value === 'custom') {
-        copySettingsPreset.value = 'tone';
+    if (selectedCopySettings().length === 0) {
+        if (!copySettingsPreset.value || copySettingsPreset.value === 'custom') {
+            copySettingsPreset.value = 'tone';
+        }
         copySettingsPreset.dispatchEvent(new Event('change'));
     } else {
         updateCopySettingsSelectionState();
@@ -12282,6 +12487,7 @@ btnPasteSettings.addEventListener('click', async () => {
                 ? applied.base_density.slice(0, 3)
                 : copiedSettings.extra.base_density.slice();
             currentBaseDensity = appliedDensity.map(value => Number(value) || 0);
+            currentBaseColor = baseColorFromDensity(currentBaseDensity);
             autoInvertAppliedActiveImage = true;
             proxyHasAnalyzedBase = true;
             activeFrameKeepsRollAnchorNegative = false;
@@ -12352,13 +12558,22 @@ function handlePreviewCanvasClick(e) {
     const displayV = (e.clientY - rect.top) / rect.height;
     if (displayU < 0 || displayU > 1 || displayV < 0 || displayV > 1) return;
 
-    const sourceUv = NexFilmGeometry.mapDisplayPointToSource(
+    const orientedUv = NexFilmGeometry.displayPointToOriented(
         [displayU, displayV],
-        current_geom.crop_rect,
-        proxyWidth,
-        proxyHeight,
-        current_geom
+        currentDisplayFrame()
     );
+    const perspectiveUv = NexFilmGeometry.mapPerspectivePoint(orientedUv, current_geom);
+    const lensUv = perspectiveUv
+        ? NexFilmGeometry.mapLensDistortionPoint(perspectiveUv, current_geom)
+        : null;
+    const sourceUv = lensUv
+        ? NexFilmGeometry.mapOrientedPointToSource(
+            lensUv,
+            proxyWidth,
+            proxyHeight,
+            current_geom
+        )
+        : null;
     if (!sourceUv || sourceUv.some(value => !Number.isFinite(value) || value < 0 || value > 1)) return;
     const px = Math.min(proxyWidth - 1, Math.floor(sourceUv[0] * proxyWidth));
     const py = Math.min(proxyHeight - 1, Math.floor(sourceUv[1] * proxyHeight));
@@ -12384,11 +12599,18 @@ function handlePreviewCanvasClick(e) {
         const avgR = sumR / count;
         const avgG = sumG / count;
         const avgB = sumB / count;
+        const isLegacy = currentPipelineContract === 'legacy_v1'
+            || currentProxyDomain === 'legacy_linear_srgb';
+        const isCaptureCorrected = currentProxyDomain === 'relative_transmission_rgb';
+        const decodeTransport = !isLegacy && !isCaptureCorrected;
+        const toTransmission = decodeTransport
+            ? sample => NexFilmColorScience.decodeProPhotoTransportSample(sample / 65535.0)
+            : sample => sample / 65535.0;
         
         const epsilon = 1e-6;
-        const tR = Math.max(avgR / 65535.0, epsilon);
-        const tG = Math.max(avgG / 65535.0, epsilon);
-        const tB = Math.max(avgB / 65535.0, epsilon);
+        const tR = Math.max(toTransmission(avgR), epsilon);
+        const tG = Math.max(toTransmission(avgG), epsilon);
+        const tB = Math.max(toTransmission(avgB), epsilon);
         
         const rawDensity = [
             -Math.log10(tR) - currentBaseDensity[0],
@@ -13628,10 +13850,7 @@ document.getElementById('btn-export-roll').addEventListener('click', async () =>
             return;
         }
         rememberItems(rollItems);
-        selectedLibraryIds.clear();
-        rollItems.forEach(item => selectedLibraryIds.add(item.id));
-        updateLibrarySelectionUI();
-        openExportModal();
+        openExportModal(rollItems.map(item => item.id));
     } catch (error) {
         showToast('Could not load the roll for export: ' + error, 'error');
     }

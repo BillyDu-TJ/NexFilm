@@ -465,8 +465,38 @@ assert.match(
 );
 assert.match(
     main,
-    /function currentExportIds\(\) \{[\s\S]{0,200}?getSelectableIdsForCurrentView\(\)/,
-    'Export must ignore image IDs selected in another view',
+    /function currentExportIds\(\) \{[\s\S]{0,220}?exportModalOverrideIds !== null[\s\S]{0,600}?getSelectableIdsForCurrentView\(\)/,
+    'View-filtered export must remain the fallback when no explicit target list is active',
+);
+assert.match(
+    main,
+    /openExportModal\(rollItems\.map\(item => item\.id\)\)/,
+    'Export Roll must pass its frame list directly instead of changing the visible selection',
+);
+assert.doesNotMatch(
+    main,
+    /rememberItems\(rollItems\);[\s\S]{0,300}?selectedLibraryIds\.add/,
+    'Export Roll must not write the roll into the cross-view image selection',
+);
+assert.match(
+    main,
+    /cb\.onchange = \(\) => renderLibraryAndFilmstrip\(\)/,
+    'Filter checkboxes must not pass their Event object as skipFetch',
+);
+assert.match(
+    main,
+    /cameraList\.replaceChildren\(\)[\s\S]{0,500}?checkbox\.value = camera/,
+    'Camera filters must be built with DOM nodes and textContent',
+);
+assert.match(main, /selCamera\.replaceChildren\(\)/, 'Camera select options must be rebuilt safely');
+assert.match(main, /selFilm\.replaceChildren\(\)/, 'Film select options must be rebuilt safely');
+assert.doesNotMatch(main, /cameraList\.innerHTML/, 'Camera filters must not interpolate HTML');
+assert.doesNotMatch(main, /selCamera\.innerHTML/, 'Camera select must not interpolate HTML');
+assert.doesNotMatch(main, /selFilm\.innerHTML/, 'Film select must not interpolate HTML');
+assert.match(
+    main,
+    /await invoke\('get_roll_filmstrip', \{ rollId: historyRollViewId \}\);[\s\S]{0,120}?if \(renderVersion !== currentVersion\) return;/,
+    'A stale History filmstrip response must stop before it mutates the current detail view',
 );
 assert.match(
     main,

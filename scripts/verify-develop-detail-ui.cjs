@@ -17,7 +17,8 @@ window.__mockState = {
     updateDelay: 0,
     updateError: false,
     lutDelay: 0,
-    applyFilmBaseCalls: 0
+    applyFilmBaseCalls: 0,
+    rollFilmstrip: null
 };
 window.addEventListener('error', event => window.__uiErrors.push(
     String(event.message || event.error) + '@' + (event.filename || '') + ':' + event.lineno
@@ -102,10 +103,12 @@ const clonePreview = value => JSON.parse(JSON.stringify(value));
 window.__TAURI__ = {
     core: {
         convertFileSrc: (filePath, protocol) => protocol + '://' + filePath,
-        invoke: async (command) => {
+        invoke: async (command, args = {}) => {
             if (command === 'get_rolls') return clonePreview(previewRolls);
             if (command === 'get_filmstrip') return clonePreview(previewItems);
-            if (command === 'get_roll_filmstrip') return clonePreview(previewItems);
+            if (command === 'get_roll_filmstrip') {
+                return clonePreview(window.__mockState.rollFilmstrip || previewItems);
+            }
             if (command === 'get_calibration_profiles') return [];
             if (command === 'get_scanner_profiles') return [];
             if (command === 'get_builtin_luts') return [];
@@ -126,7 +129,14 @@ window.__TAURI__ = {
                 if (window.__mockState.lutDelay) {
                     await new Promise(resolve => setTimeout(resolve, window.__mockState.lutDelay));
                 }
-                return null;
+                const path = String(args.path || '');
+                const sample = path.includes('lut-x') ? 0.1 : path.includes('lut-y') ? 0.9 : 0.5;
+                const floats = new Float32Array(32).fill(sample);
+                return {
+                    size: 2,
+                    is_1d: false,
+                    data: Array.from(new Uint8Array(floats.buffer)),
+                };
             }
             if (command === 'update_tuning_parameters') {
                 if (window.__mockState.updateDelay) {
@@ -142,6 +152,7 @@ window.__TAURI__ = {
                     measured_on_frame: false
                 };
             }
+            if (command === 'restore_image_edit_state') return null;
             return null;
         }
     },
@@ -642,6 +653,167 @@ setTimeout(async () => {
         hasLUT = savedHasLut;
         is1DLUT = savedIs1DLut;
 
+        const exportRollItems = ['roll-export-a', 'roll-export-b', 'roll-export-c'].map(id => ({
+            ...clonePreview(previewItems[0]),
+            id,
+            file_path: 'mock/' + id + '.tif',
+            roll_id: 'roll-a',
+        }));
+        const savedExportView = currentView;
+        const savedExportHistoryRoll = historyRollViewId;
+        const savedExportHistoryIds = new Set(currentHistoryRollItemIds);
+        const savedExportRoll = currentRollViewId;
+        const savedExportSelection = new Set(selectedLibraryIds);
+        const savedRollFilmstrip = window.__mockState.rollFilmstrip;
+        window.__mockState.rollFilmstrip = exportRollItems;
+        currentRollViewId = 'roll-a';
+        selectedLibraryIds = new Set(['library-frame']);
+        const exportCounts = {};
+        for (const [name, view, historyRoll, historyIds] of [
+            ['historyList', 'history', null, new Set()],
+            ['historyOtherRoll', 'history', 'roll-other', new Set(['history-other'])],
+            ['calibration', 'calibration', null, new Set()],
+        ]) {
+            currentView = view;
+            historyRollViewId = historyRoll;
+            currentHistoryRollItemIds = historyIds;
+            document.getElementById('btn-export-roll').click();
+            await wait(30);
+            exportCounts[name] = currentExportIds().length;
+            closeExportModal();
+        }
+        results.exportRollOverrideCounts = exportCounts;
+        results.exportRollSelectionUntouched =
+            selectedLibraryIds.size === 1 && selectedLibraryIds.has('library-frame');
+        currentView = savedExportView;
+        historyRollViewId = savedExportHistoryRoll;
+        currentHistoryRollItemIds = savedExportHistoryIds;
+        currentRollViewId = savedExportRoll;
+        selectedLibraryIds = savedExportSelection;
+        window.__mockState.rollFilmstrip = savedRollFilmstrip;
+
+        const originalResolutionEnsure = ensureProxyPrepared;
+        const originalResolutionLoad = loadProxyImage;
+        const originalResolutionTarget = activePreviewProxyTarget;
+        const originalResolutionRender = requestRender;
+        const switchedPreparationCalls = [];
+        let switchedLoadResult = true;
+        let switchedLoadCalls = 0;
+        ensureProxyPrepared = (id) => new Promise(resolve => {
+            switchedPreparationCalls.push({ id, resolve });
+        });
+        loadProxyImage = async () => {
+            switchedLoadCalls += 1;
+            return switchedLoadResult;
+        };
+        activePreviewProxyTarget = () => 8192;
+        requestRender = () => {};
+        const savedResolutionActive = activeId;
+        const savedResolutionToken = currentImageRequestToken;
+        const savedResolutionWidth = proxyWidth;
+        const savedResolutionHeight = proxyHeight;
+
+        activeId = 'resolution-a';
+        currentImageRequestToken = savedResolutionToken + 100;
+        proxyWidth = 2560;
+        proxyHeight = 1707;
+        previewResolutionTarget = 8192;
+        const firstResolutionUpgrade = refreshActivePreviewResolution();
+        await wait(10);
+        activeId = 'resolution-b';
+        currentImageRequestToken = savedResolutionToken + 101;
+        previewResolutionTarget = 8192;
+        schedulePreviewResolutionRefresh();
+        await wait(220);
+        switchedPreparationCalls[0].resolve(8192);
+        await firstResolutionUpgrade;
+        await wait(240);
+        results.resolutionSwitchedToB = switchedPreparationCalls
+            .some(call => call.id === 'resolution-b');
+        const secondResolutionCall = switchedPreparationCalls
+            .find(call => call.id === 'resolution-b');
+        if (secondResolutionCall) {
+            secondResolutionCall.resolve(8192);
+            await wait(80);
+        }
+        results.resolutionSwitchedUpgradeSucceeded =
+            switchedLoadCalls >= 1
+            && previewResolutionAttempts.get('resolution-b') === 8192;
+
+        if (previewResolutionTimer !== null) {
+            clearTimeout(previewResolutionTimer);
+            previewResolutionTimer = null;
+        }
+        previewResolutionTarget = 0;
+        switchedPreparationCalls.length = 0;
+        switchedLoadCalls = 0;
+        switchedLoadResult = false;
+        previewResolutionAttempts.delete('resolution-b');
+        activeId = 'resolution-fail';
+        currentImageRequestToken = savedResolutionToken + 102;
+        previewResolutionTarget = 8192;
+        const failedSameFrame = refreshActivePreviewResolution();
+        await wait(10);
+        switchedPreparationCalls[0].resolve(8192);
+        await failedSameFrame;
+        await wait(240);
+        results.sameFrameFailureRetryCount = switchedPreparationCalls
+            .filter(call => call.id === 'resolution-fail').length;
+
+        ensureProxyPrepared = originalResolutionEnsure;
+        loadProxyImage = originalResolutionLoad;
+        activePreviewProxyTarget = originalResolutionTarget;
+        requestRender = originalResolutionRender;
+        previewResolutionTarget = 0;
+        previewResolutionAttempts.delete('resolution-fail');
+        activeId = savedResolutionActive;
+        currentImageRequestToken = savedResolutionToken;
+        proxyWidth = savedResolutionWidth;
+        proxyHeight = savedResolutionHeight;
+
+        const lutUploads = [];
+        const originalTexImage3D = gl.texImage3D.bind(gl);
+        gl.texImage3D = (...args) => {
+            const pixels = args[args.length - 1];
+            lutUploads.push(Float32Array.from(pixels || [])[0]);
+            return originalTexImage3D(...args);
+        };
+        const savedLutActive = activeId;
+        const savedLutToken = currentImageRequestToken;
+        const savedLutPathBeforeRace = currentLutPath;
+        const savedHasLutBeforeRace = hasLUT;
+        window.__mockState.lutDelay = 80;
+        activeId = 'lut-a';
+        currentImageRequestToken = savedLutToken + 200;
+        const lutA = restoreLutForImage(
+            { lut_path: 'lut-x.cube', lut_opacity: 1 },
+            { targetId: 'lut-a', token: savedLutToken + 200 }
+        );
+        results.lutPathNotCommittedBeforeUpload = currentLutPath === savedLutPathBeforeRace;
+        activeId = 'lut-b';
+        currentImageRequestToken = savedLutToken + 201;
+        const lutB = restoreLutForImage(
+            { lut_path: 'lut-y.cube', lut_opacity: 1 },
+            { targetId: 'lut-b', token: savedLutToken + 201 }
+        );
+        activeId = 'lut-c';
+        currentImageRequestToken = savedLutToken + 202;
+        const lutC = restoreLutForImage(
+            { lut_path: 'lut-y.cube', lut_opacity: 1 },
+            { targetId: 'lut-c', token: savedLutToken + 202 }
+        );
+        await Promise.all([lutA, lutB, lutC]);
+        results.lutRapidSwitchPath = currentLutPath;
+        results.lutRapidSwitchHasTexture = hasLUT;
+        results.lutRapidSwitchUpload = lutUploads[lutUploads.length - 1];
+        gl.texImage3D = originalTexImage3D;
+        window.__mockState.lutDelay = 0;
+        activeId = savedLutActive;
+        currentImageRequestToken = savedLutToken;
+        currentLutPath = savedLutPathBeforeRace;
+        hasLUT = savedHasLutBeforeRace;
+        is1DLUT = savedIs1DLut;
+
         const autoBeforeUninvertedPaste = autoInvertAppliedActiveImage;
         copiedSettings = {
             settings: ['filmBase'],
@@ -800,6 +972,10 @@ try {
     if (run.error) throw run.error;
     const match = run.stdout.match(/<title[^>]*>PREVIEWPROBE([\s\S]*?)END<\/title>/);
     if (!match) {
+        const target = path.join(__dirname, '..', 'target');
+        fs.mkdirSync(target, { recursive: true });
+        fs.writeFileSync(path.join(target, 'verify-develop-detail-ui.failed.html'), run.stdout);
+        fs.writeFileSync(path.join(target, 'verify-develop-detail-ui.failed.stderr.txt'), run.stderr);
         throw new Error(`The Develop view did not report its state: ${run.stderr.trim().slice(0, 500)}`);
     }
     const payload = match[1]
@@ -971,6 +1147,31 @@ assert.equal(
     false,
     'an invalid prepared-proxy limit must remain retryable'
 );
+assert.deepEqual(
+    results.exportRollOverrideCounts,
+    { historyList: 3, historyOtherRoll: 3, calibration: 3 },
+    'Export Roll must carry the complete roll independently of the current view selection'
+);
+assert.equal(
+    results.exportRollSelectionUntouched,
+    true,
+    'Export Roll must not pollute the Library selection'
+);
+assert.equal(
+    results.resolutionSwitchedToB,
+    true,
+    'a frame upgrade interrupted by a switch must schedule the new frame'
+);
+assert.equal(
+    results.resolutionSwitchedUpgradeSucceeded,
+    true,
+    'the new frame must complete its high-resolution upgrade'
+);
+assert.equal(
+    results.sameFrameFailureRetryCount,
+    1,
+    'a same-frame failed upgrade must not retry forever'
+);
 assert.equal(
     results.displayPromiseIsScopedByToken,
     true,
@@ -1005,6 +1206,26 @@ assert.equal(
     results.lutRaceHasLut,
     false,
     'a stale LUT must not install a texture on the current frame'
+);
+assert.equal(
+    results.lutPathNotCommittedBeforeUpload,
+    true,
+    'restoreLutForImage must not publish the path before the texture upload succeeds'
+);
+assert.equal(
+    results.lutRapidSwitchPath,
+    'lut-y.cube',
+    'the final frame in an A(X) -> B(Y) -> C(Y) switch must retain LUT Y'
+);
+assert.equal(
+    results.lutRapidSwitchHasTexture,
+    true,
+    'the final frame must have a LUT texture'
+);
+assert.equal(
+    results.lutRapidSwitchUpload,
+    Math.fround(0.9),
+    'the uploaded GPU LUT must be Y, not the stale X'
 );
 assert.equal(
     results.pasteUninvertedApplyCalls,
@@ -1099,8 +1320,53 @@ assert.match(
 );
 assert.match(
     mainSource,
-    /await invoke\('load_3d_lut', \{ path \}\);[\s\S]{0,220}?if \(!lutRequestIsCurrent\(options\)\) return false;/,
+    /await invoke\('load_3d_lut', \{ path \}\);[\s\S]{0,220}?if \(!lutRequestIsCurrent\(request\)\) return false;/,
     'an asynchronously loaded LUT must be discarded after the active frame changes'
+);
+assert.match(
+    mainSource,
+    /if \(currentView !== 'develop' \|\| hasActiveModalOverlay\(\)\) return;/,
+    'Undo/Redo must only run in Develop with no modal open'
+);
+assert.match(
+    mainSource,
+    /pipeline_state: JSON\.parse\(JSON\.stringify\(currentPipelineState\)\)/,
+    'Undo snapshots must retain the backend pipeline state'
+);
+assert.match(
+    mainSource,
+    /invoke\('restore_image_edit_state'[\s\S]{0,260}?pipelineState: nextState\.pipeline_state/,
+    'Undo/Redo must restore pipeline state through the backend'
+);
+assert.match(
+    mainSource,
+    /lutRequestSeq \+= 1;[\s\S]{0,250}?releaseLutTexture\(\);[\s\S]{0,400}?setMode\('Color'\);/,
+    'Reset Color must clear the LUT and return to Color mode'
+);
+assert.match(
+    mainSource,
+    /displayPointToOriented\([\s\S]{0,160}?currentDisplayFrame\(\)[\s\S]{0,1800}?decodeProPhotoTransportSample/,
+    'White-balance sampling must map the current display frame and decode modern transport samples'
+);
+assert.match(
+    mainSource,
+    /if \(isEyedropperActive\) \{[\s\S]{0,180}?if \(isCropMode\) setCropMode\(false\);/,
+    'The eyedropper must exit Crop so the overlay cannot swallow the click'
+);
+assert.match(
+    mainSource,
+    /if \(selectedCopySettings\(\)\.length === 0\)[\s\S]{0,180}?copySettingsPreset\.dispatchEvent/,
+    'Copy Settings must apply the default preset when nothing is selected'
+);
+assert.match(
+    mainSource,
+    /quality: parseNumberInput\(exportQuality\)[\s\S]{0,120}?longEdge: parseNumberInput\(exportLongEdge\)/,
+    'Export validation must receive zero and empty values instead of coercing defaults'
+);
+assert.match(
+    mainSource,
+    /hasActiveModalOverlay\(\)[\s\S]{0,250}?e\.target\?\.tagName === 'SELECT'/,
+    'Arrow-key navigation must leave form and modal focus alone'
 );
 
 console.log('Develop Detail UI, tone curve editor and WebGL pass chain verified.');

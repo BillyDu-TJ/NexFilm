@@ -1,4 +1,4 @@
-use crate::app_state::{BaseColor, PipelineState};
+use crate::app_state::{BaseColor, GeometryState, PipelineState};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,10 +44,19 @@ pub fn copy_settings_transaction(
 ) -> Result<BatchCopyCommit, String> {
     validate_modules(modules)?;
 
+    let normalized_key = |key: &ImageKey| {
+        (
+            key.roll_id.clone(),
+            crate::app_state::normalize_frame_path(&key.file_path),
+        )
+    };
+    let source_key = normalized_key(source);
     let mut seen = HashSet::new();
     let targets = targets
         .iter()
-        .filter(|target| *target != source && seen.insert((*target).clone()))
+        .filter(|target| {
+            normalized_key(target) != source_key && seen.insert(normalized_key(target))
+        })
         .cloned()
         .collect::<Vec<_>>();
     if targets.is_empty() {
@@ -106,15 +115,50 @@ pub fn copy_settings_transaction(
     for target in &targets {
         if let Some(source_geometry) = source_geometry.as_ref() {
             let mut target_geometry = read_json_column(&transaction, target, "geom", "target")?;
+            let previous_geometry = geometry_for_analysis(&target_geometry)?;
             merge_json(&mut target_geometry, source_geometry);
+            let next_geometry = geometry_for_analysis(&target_geometry)?;
             let serialized = serde_json::to_string(&target_geometry)
                 .map_err(|error| format!("Failed to serialize target geometry: {error}"))?;
+            let next_pipeline = if previous_geometry.calibration_points
+                != next_geometry.calibration_points
+                || previous_geometry.calibration_confirmed != next_geometry.calibration_confirmed
+            {
+                let pipeline: String = transaction
+                    .query_row(
+                        "SELECT pipeline_state FROM image_states
+                         WHERE roll_id = ?1 AND file_path = ?2",
+                        params![target.roll_id, target.file_path],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| format!("Failed to read target pipeline state: {error}"))?;
+                let mut pipeline: PipelineState = serde_json::from_str(&pipeline)
+                    .map_err(|error| format!("Invalid target pipeline state: {error}"))?;
+                crate::commands::invalidate_analysis_if_geometry_changed(
+                    &mut pipeline,
+                    &previous_geometry,
+                    &next_geometry,
+                );
+                Some(serde_json::to_string(&pipeline).map_err(|error| {
+                    format!("Failed to serialize target pipeline state: {error}")
+                })?)
+            } else {
+                None
+            };
             let updated = transaction
                 .execute(
                     "UPDATE image_states
-                     SET geom = ?1, updated_at = ?2
-                     WHERE roll_id = ?3 AND file_path = ?4",
-                    params![serialized, updated_at, target.roll_id, target.file_path],
+                     SET geom = ?1, pipeline_state = COALESCE(?2, pipeline_state),
+                         thumbnail_base64 = embedded_thumb_base64,
+                         rendered_thumb_base64 = NULL, updated_at = ?3
+                     WHERE roll_id = ?4 AND file_path = ?5",
+                    params![
+                        serialized,
+                        next_pipeline,
+                        updated_at,
+                        target.roll_id,
+                        target.file_path
+                    ],
                 )
                 .map_err(|error| {
                     format!(
@@ -291,6 +335,13 @@ fn merge_json(target: &mut Value, source: &Value) {
     }
 }
 
+fn geometry_for_analysis(value: &Value) -> Result<GeometryState, String> {
+    let mut complete = serde_json::to_value(GeometryState::default())
+        .map_err(|error| format!("Failed to prepare geometry defaults: {error}"))?;
+    merge_json(&mut complete, value);
+    serde_json::from_value(complete).map_err(|error| format!("Invalid target geometry: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,7 +358,9 @@ mod tests {
                     geom TEXT,
                     params TEXT,
                     base_color TEXT,
-                    pipeline_state TEXT,
+                    pipeline_state TEXT NOT NULL DEFAULT '{}',
+                    thumbnail_base64 TEXT,
+                    embedded_thumb_base64 TEXT,
                     rendered_thumb_base64 TEXT,
                     updated_at INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (roll_id, file_path)
@@ -320,15 +373,17 @@ mod tests {
     fn insert(connection: &Connection, key: &ImageKey, geometry: Value, rendered: &str) {
         connection
             .execute(
-                "INSERT INTO image_states (roll_id, file_path, geom, rendered_thumb_base64)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO image_states (
+                     roll_id, file_path, geom, thumbnail_base64,
+                     embedded_thumb_base64, rendered_thumb_base64
+                 ) VALUES (?1, ?2, ?3, ?4, ?4, ?4)",
                 params![key.roll_id, key.file_path, geometry.to_string(), rendered],
             )
             .unwrap();
     }
 
     #[test]
-    fn merges_geometry_without_touching_rendered_thumbnail() {
+    fn merges_geometry_and_invalidates_the_rendered_thumbnail() {
         let mut connection = connection();
         let source = ImageKey {
             roll_id: "r1".into(),
@@ -361,12 +416,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(commit.result.updated, 1);
-        let (geometry, thumbnail, updated_at): (String, String, i64) = connection
+        let (geometry, thumbnail, rendered, updated_at): (String, String, Option<String>, i64) = connection
             .query_row(
-                "SELECT geom, rendered_thumb_base64, updated_at FROM image_states
+                "SELECT geom, thumbnail_base64, rendered_thumb_base64, updated_at FROM image_states
                  WHERE roll_id = ?1 AND file_path = ?2",
                 params![target.roll_id, target.file_path],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
         let geometry: Value = serde_json::from_str(&geometry).unwrap();
@@ -375,6 +430,7 @@ mod tests {
         assert_eq!(geometry["crop_rect"]["future"], json!(true));
         assert_eq!(geometry["future_root"], json!(42));
         assert_eq!(thumbnail, "target-render");
+        assert_eq!(rendered, None);
         assert_eq!(updated_at, 123);
     }
 
@@ -522,6 +578,73 @@ mod tests {
         let geometry: Value = serde_json::from_str(&geometry).unwrap();
         assert_eq!(geometry["calibration_points"], draft);
         assert_eq!(geometry["calibration_confirmed"], json!(false));
+    }
+
+    #[test]
+    fn film_area_copy_invalidates_target_analysis_and_clears_its_thumbnail() {
+        let mut connection = connection();
+        let source = ImageKey {
+            roll_id: "r1".into(),
+            file_path: "source.nef".into(),
+        };
+        let target = ImageKey {
+            roll_id: "r1".into(),
+            file_path: "target.nef".into(),
+        };
+        insert(
+            &connection,
+            &source,
+            json!({
+                "calibration_points": [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]],
+                "calibration_confirmed": true
+            }),
+            "source-render",
+        );
+        insert(
+            &connection,
+            &target,
+            json!({
+                "calibration_points": [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]],
+                "calibration_confirmed": true
+            }),
+            "target-render",
+        );
+        let mut pipeline = PipelineState::capture_corrected(Default::default(), false);
+        pipeline.processing_report.analysis_window_rule =
+            crate::app_state::DENSITY_WINDOW_RULE_VERSION;
+        connection
+            .execute(
+                "UPDATE image_states SET pipeline_state = ?1
+                 WHERE roll_id = ?2 AND file_path = ?3",
+                params![
+                    serde_json::to_string(&pipeline).unwrap(),
+                    target.roll_id,
+                    target.file_path
+                ],
+            )
+            .unwrap();
+
+        copy_settings_transaction(
+            &mut connection,
+            &source,
+            std::slice::from_ref(&target),
+            &[FILM_AREA_MODULE.to_string()],
+            77,
+        )
+        .unwrap();
+
+        let (pipeline, thumbnail, rendered): (String, String, Option<String>) = connection
+            .query_row(
+                "SELECT pipeline_state, thumbnail_base64, rendered_thumb_base64
+                 FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
+                params![target.roll_id, target.file_path],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let pipeline: PipelineState = serde_json::from_str(&pipeline).unwrap();
+        assert_eq!(pipeline.processing_report.analysis_window_rule, 0);
+        assert_eq!(thumbnail, "target-render");
+        assert_eq!(rendered, None);
     }
 
     fn set_film_base_state(
