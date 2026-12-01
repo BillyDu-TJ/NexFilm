@@ -47,7 +47,7 @@ jobs:
           node --check ui/contact-sheet.js
           node --check ui/density-math.js
           node --check ui/tone-curve.js
-          node --test ui/tone-curve.test.js
+          node --test ui/*.test.js
           node --test scripts/sync-release-to-r2.test.mjs
           node scripts/verify-contact-sheet.cjs
           node scripts/verify-density-contract.cjs
@@ -61,6 +61,13 @@ jobs:
           node scripts/verify-updater-contract.cjs
           node scripts/verify-updater-ui.cjs
           node scripts/verify-webgl-shaders.cjs
+          node scripts/verify-develop-detail-ui.cjs
+          node scripts/verify-webgl-context-recovery.cjs
+          node scripts/verify-webgl-preview-quality.cjs
+          node scripts/verify-roll-notes-and-linear-export.cjs
+          node scripts/verify-film-area-ui.cjs
+          node scripts/verify-calibration-profile-ui.cjs
+          node scripts/verify-handbook-sync.cjs
 
   # 第二步：矩阵并发编译三大平台
   build-and-release:

@@ -156,7 +156,7 @@ struct ImportActivityToken;
 
 impl Drop for ImportActivityToken {
     fn drop(&mut self) {
-        IMPORT_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        IMPORT_ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -168,7 +168,7 @@ impl ImportActivityGuard {
             return Err(crate::updater::UPDATE_INSTALL_ACTIVE_ERROR.to_string());
         }
         let guard = IMPORT_ACTIVE_COUNT
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
             .map(|_| Self(Arc::new(ImportActivityToken)))
             .map_err(|_| IMPORT_ALREADY_ACTIVE.to_string())?;
         if crate::updater::update_install_in_progress() {
@@ -189,7 +189,7 @@ struct AutoInvertActivityGuard;
 
 impl Drop for AutoInvertActivityGuard {
     fn drop(&mut self) {
-        AUTO_INVERT_ROLL_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        AUTO_INVERT_ROLL_ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -197,9 +197,9 @@ fn acquire_auto_invert_activity() -> Result<AutoInvertActivityGuard, String> {
     if crate::updater::update_install_in_progress() {
         return Err(crate::updater::UPDATE_INSTALL_ACTIVE_ERROR.to_string());
     }
-    AUTO_INVERT_ROLL_ACTIVE_COUNT.fetch_add(1, Ordering::AcqRel);
+    AUTO_INVERT_ROLL_ACTIVE_COUNT.fetch_add(1, Ordering::SeqCst);
     if crate::updater::update_install_in_progress() {
-        AUTO_INVERT_ROLL_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        AUTO_INVERT_ROLL_ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
         return Err(crate::updater::UPDATE_INSTALL_ACTIVE_ERROR.to_string());
     }
     Ok(AutoInvertActivityGuard)
@@ -207,9 +207,9 @@ fn acquire_auto_invert_activity() -> Result<AutoInvertActivityGuard, String> {
 
 pub(crate) fn updater_activity_snapshot() -> (usize, usize, usize) {
     (
-        IMPORT_ACTIVE_COUNT.load(Ordering::Acquire),
-        usize::from(EXPORT_ACTIVE.load(Ordering::Acquire)),
-        AUTO_INVERT_ROLL_ACTIVE_COUNT.load(Ordering::Acquire),
+        IMPORT_ACTIVE_COUNT.load(Ordering::SeqCst),
+        usize::from(EXPORT_ACTIVE.load(Ordering::SeqCst)),
+        AUTO_INVERT_ROLL_ACTIVE_COUNT.load(Ordering::SeqCst),
     )
 }
 
@@ -413,10 +413,10 @@ mod import_activity_tests {
         assert!(ImportActivityGuard::acquire().is_err());
 
         drop(shared);
-        assert_eq!(IMPORT_ACTIVE_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(IMPORT_ACTIVE_COUNT.load(Ordering::SeqCst), 0);
         let replacement = ImportActivityGuard::acquire().unwrap();
         drop(replacement);
-        assert_eq!(IMPORT_ACTIVE_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(IMPORT_ACTIVE_COUNT.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -12864,9 +12864,11 @@ fn clear_stored_rendered_thumbnail(item: &mut crate::app_state::FilmItem) -> Res
 #[cfg(test)]
 mod geometry_thumbnail_invalidation_tests {
     use super::{
-        clear_film_border_cache_for_file, film_border_cache_key, geometry_framing_changed,
+        apply_batch_geometry_to_item, clear_film_border_cache_for_file, film_border_cache_key,
+        geometry_framing_changed, sync_analysis_state_after_geometry_change,
     };
-    use crate::app_state::{CropRect, EngineState, GeometryState};
+    use crate::app_state::{CropRect, EngineState, GeometryState, PipelineState};
+    use serde_json::json;
 
     #[test]
     fn crop_and_angles_invalidate_the_stored_render() {
@@ -12916,6 +12918,34 @@ mod geometry_thumbnail_invalidation_tests {
         let mut extra_turn = base.clone();
         extra_turn.rotate_90_count = 4;
         assert!(!geometry_framing_changed(&base, &extra_turn));
+    }
+
+    #[test]
+    fn batch_film_area_null_clears_points_and_invalidates_analysis() {
+        let mut previous = GeometryState::default();
+        previous.calibration_points = Some([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]);
+        previous.calibration_confirmed = true;
+        let mut next = previous.clone();
+        apply_batch_geometry_to_item(
+            &mut next,
+            &json!({"calibration_points": null, "calibration_confirmed": false}),
+            &["film_area".to_string()],
+        )
+        .expect("a null Film Area payload must be accepted");
+        assert_eq!(next.calibration_points, None);
+        assert!(!next.calibration_confirmed);
+
+        let mut pipeline = PipelineState::smart_auto();
+        pipeline.processing_report.analysis_window_rule = 7;
+        let mut runtime = pipeline.clone();
+        assert!(sync_analysis_state_after_geometry_change(
+            &mut pipeline,
+            Some(&mut runtime),
+            &previous,
+            &next,
+        ));
+        assert_eq!(pipeline.processing_report.analysis_window_rule, 0);
+        assert_eq!(runtime.processing_report.analysis_window_rule, 0);
     }
 
     #[test]
@@ -13383,10 +13413,8 @@ fn apply_batch_geometry_to_item(
             .get("calibration_points")
             .cloned()
             .ok_or_else(|| "Batch film-area payload has no calibration points".to_string())?;
-        item_geometry.calibration_points = Some(
-            serde_json::from_value(points)
-                .map_err(|error| format!("Invalid batch film-area points: {error}"))?,
-        );
+        item_geometry.calibration_points = serde_json::from_value::<Option<[[f32; 2]; 4]>>(points)
+            .map_err(|error| format!("Invalid batch film-area points: {error}"))?;
         item_geometry.calibration_confirmed = geometry
             .get("calibration_confirmed")
             .and_then(Value::as_bool)
@@ -16580,7 +16608,14 @@ pub async fn render_contact_sheet_frame(
             })
             .map(|view| view.profile.clone());
     }
-    let lut_path = snapshot.params.lut.lut_path.clone();
+    let lut_path = snapshot
+        .params
+        .lut
+        .lut_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned);
 
     tokio::task::spawn_blocking(move || {
         let parsed_lut = lut_path
@@ -16839,8 +16874,10 @@ pub async fn batch_export_images(
                     .params
                     .lut
                     .lut_path
-                    .as_ref()
-                    .map(|path| (path.clone(), snapshot.file_path.clone()))
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(|path| (path.to_owned(), snapshot.file_path.clone()))
             })
             .collect::<Vec<_>>()
     };
@@ -17037,7 +17074,13 @@ pub async fn batch_export_images(
                             &geom_owned,
                             &base_color,
                             &render_pipeline_state,
-                            params.lut.lut_path.as_deref().and_then(|path| parsed_luts.get(path)),
+                            params
+                                .lut
+                                .lut_path
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|path| !path.is_empty())
+                                .and_then(|path| parsed_luts.get(path)),
                         );
                         let mut out_buffer = rendered_display;
                         let (width, height) = out_buffer.dimensions();
@@ -17143,6 +17186,8 @@ pub async fn batch_export_images(
                         .lut
                         .lut_path
                         .as_deref()
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty())
                         .and_then(|path| parsed_luts.get(path));
                     let rendered_display = render_shader_equivalent(
                         &transformed,
@@ -20446,6 +20491,10 @@ fn invalidate_relocated_state_caches(
         item.relative_transmission_proxy = None;
         item.relative_transmission_quality = None;
         item.pristine_proxy = None;
+        item.runtime_pipeline_state = None;
+        item.runtime_density_provenance = None;
+        item.runtime_frame_base = None;
+        item.runtime_frame_highlight = None;
         item.runtime_pipeline_key = None;
         relocated_ids.insert(item.id.clone());
         state_updated_count += 1;
@@ -20486,7 +20535,7 @@ async fn apply_relocation_mappings(
     roll_id: &str,
     mappings: Vec<(String, String)>,
 ) -> Result<RelocateApplyResult, String> {
-    if IMPORT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
+    if IMPORT_ACTIVE_COUNT.load(Ordering::SeqCst) > 0 {
         return Err("Cannot relocate source files while an import is running".to_string());
     }
     let mappings = validated_relocation_mappings(mappings)?;
@@ -20505,6 +20554,9 @@ async fn apply_relocation_mappings(
     }
 
     let _mutation = state.roll_mutation.lock().await;
+    if IMPORT_ACTIVE_COUNT.load(Ordering::SeqCst) > 0 {
+        return Err("Cannot relocate source files while an import is running".to_string());
+    }
     let mut rolls = read_lock(&state.rolls).clone();
     let (roll_index, mapping_by_old) = prepare_relocation_roll(&mut rolls, roll_id, &mappings)?;
 
@@ -20597,7 +20649,7 @@ pub async fn relocate_roll_file(
     old_path: String,
     state: State<'_, EngineState>,
 ) -> Result<Option<String>, String> {
-    if IMPORT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
+    if IMPORT_ACTIVE_COUNT.load(Ordering::SeqCst) > 0 {
         return Err("Cannot relocate source files while an import is running".to_string());
     }
     {
@@ -20670,6 +20722,9 @@ pub async fn locate_missing_file(
             .any(|roll| roll.roll_id == roll_id);
         if !locate_missing_file_uses_roll_relocation(is_loose, roll_has_record) {
             let _mutation = state.roll_mutation.lock().await;
+            if IMPORT_ACTIVE_COUNT.load(Ordering::SeqCst) > 0 {
+                return Err("Cannot relocate source files while an import is running".to_string());
+            }
             {
                 let item = read_lock(&item_arc);
                 if item.file_path != old_path || item.roll_id != roll_id {
@@ -20706,6 +20761,9 @@ pub async fn locate_missing_file(
                 return Err(format!("Selected source file is unreadable: {new_path}"));
             }
             let _mutation = state.roll_mutation.lock().await;
+            if IMPORT_ACTIVE_COUNT.load(Ordering::SeqCst) > 0 {
+                return Err("Cannot relocate source files while an import is running".to_string());
+            }
             let mapping = HashMap::from([(normalize_path(&old_path), new_path.clone())]);
             invalidate_relocated_state_caches(state.inner(), &roll_id, &mapping);
             return Ok(new_path);

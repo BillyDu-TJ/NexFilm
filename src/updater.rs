@@ -93,21 +93,21 @@ pub(crate) struct UpdateInstallGuard;
 
 impl Drop for UpdateInstallGuard {
     fn drop(&mut self) {
-        UPDATE_INSTALL_ACTIVE.store(false, Ordering::Release);
+        UPDATE_INSTALL_ACTIVE.store(false, Ordering::SeqCst);
     }
 }
 
 pub(crate) fn update_install_in_progress() -> bool {
-    UPDATE_INSTALL_ACTIVE.load(Ordering::Acquire)
+    UPDATE_INSTALL_ACTIVE.load(Ordering::SeqCst)
 }
 
 fn begin_update_install() -> Result<UpdateInstallGuard, String> {
-    if UPDATE_INSTALL_ACTIVE.swap(true, Ordering::AcqRel) {
+    if UPDATE_INSTALL_ACTIVE.swap(true, Ordering::SeqCst) {
         return Err(UPDATE_INSTALL_ACTIVE_ERROR.to_string());
     }
     let (import_active, export_active, auto_invert_active) = commands::updater_activity_snapshot();
     if import_active > 0 || export_active > 0 || auto_invert_active > 0 {
-        UPDATE_INSTALL_ACTIVE.store(false, Ordering::Release);
+        UPDATE_INSTALL_ACTIVE.store(false, Ordering::SeqCst);
         return Err(format!(
             "{APP_BUSY_EXPORT_OR_IMPORT}: import={import_active}, export={export_active}, auto_invert={auto_invert_active}"
         ));

@@ -28,6 +28,7 @@ window.__mockState = {
     busy: false,
     installCalls: 0,
     installMode: 'reject',
+    checkDelay: 0,
     checkResult: {
         status: 'up_to_date',
         available: false,
@@ -60,6 +61,9 @@ window.__TAURI__ = {
                 return [];
             }
             if (command === 'check_for_update') {
+                if (window.__mockState.checkDelay) {
+                    await new Promise(resolve => setTimeout(resolve, window.__mockState.checkDelay));
+                }
                 if (window.__mockState.checkError) throw new Error('mock check timeout');
                 return window.__mockState.checkResult;
             }
@@ -390,6 +394,121 @@ async function main() {
         assert.equal(readySurvivesCheckError.action, 'install');
         assert.equal(readySurvivesCheckError.pillReady, true);
         assert.equal(readySurvivesCheckError.modalOpen, true);
+
+        const readyCheckLock = await evaluate(`(async () => {
+            window.__mockState.checkDelay = 250;
+            window.__mockState.checkResult = {
+                status: 'ready_to_install',
+                available: true,
+                currentVersion: '1.2.2',
+                version: '1.2.3',
+                date: '2026-11-24',
+                notes: 'Downloaded package'
+            };
+            openUpdaterModal({
+                mode: 'ready',
+                currentVersion: '1.2.2',
+                version: '1.2.3',
+                notes: 'Downloaded package'
+            });
+            const installCallsBefore = window.__mockState.installCalls;
+            const pendingCheck = runUpdaterCheck(true);
+            await new Promise(resolve => setTimeout(resolve, 60));
+            const during = {
+                mode: updaterView.mode,
+                primaryDisabled: btnUpdatePrimary.disabled,
+                skipDisabled: btnUpdateSkip.disabled,
+                installCalls: window.__mockState.installCalls - installCallsBefore
+            };
+            await installUpdaterUpdate();
+            const afterAttempt = {
+                installCalls: window.__mockState.installCalls - installCallsBefore,
+                mode: updaterView.mode
+            };
+            await pendingCheck;
+            const after = {
+                mode: updaterView.mode,
+                primaryDisabled: btnUpdatePrimary.disabled,
+                skipDisabled: btnUpdateSkip.disabled
+            };
+            window.__mockState.checkDelay = 0;
+            return { during, afterAttempt, after };
+        })()`);
+        assert.equal(
+            readyCheckLock.during.primaryDisabled,
+            true,
+            'Restart and Install must be disabled while a manual check is in flight'
+        );
+        assert.equal(
+            readyCheckLock.during.skipDisabled,
+            true,
+            'Skip must be disabled while a manual check is in flight'
+        );
+        assert.equal(
+            readyCheckLock.during.installCalls,
+            0,
+            'an install click must not race a manual update check'
+        );
+        assert.equal(readyCheckLock.afterAttempt.installCalls, 0);
+        assert.equal(readyCheckLock.afterAttempt.mode, 'ready');
+        assert.equal(
+            readyCheckLock.after.primaryDisabled,
+            false,
+            'the install action must re-enable when the check finishes'
+        );
+        assert.equal(readyCheckLock.after.skipDisabled, false);
+
+        const installingCheckGuards = await evaluate(`(async () => {
+            const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+            const readyView = {
+                mode: 'ready',
+                currentVersion: '1.2.2',
+                version: '1.2.3',
+                notes: 'Downloaded package'
+            };
+            window.__mockState.checkDelay = 220;
+            window.__mockState.checkResult = {
+                status: 'up_to_date',
+                available: false,
+                currentVersion: '1.2.2'
+            };
+            openUpdaterModal(readyView);
+            const successCheck = runUpdaterCheck(true);
+            await wait(50);
+            window.__emit('update_install_started');
+            const duringSuccess = updaterView.mode;
+            await successCheck;
+            const afterSuccess = {
+                mode: updaterView.mode,
+                closeDisabled: btnCloseUpdater.disabled
+            };
+
+            openUpdaterModal(readyView);
+            window.__mockState.checkError = true;
+            const failedCheck = runUpdaterCheck(true);
+            await wait(50);
+            window.__emit('update_install_started');
+            await failedCheck;
+            const afterFailure = {
+                mode: updaterView.mode,
+                closeDisabled: btnCloseUpdater.disabled
+            };
+            window.__mockState.checkDelay = 0;
+            window.__mockState.checkError = false;
+            openUpdaterModal(readyView);
+            return { duringSuccess, afterSuccess, afterFailure };
+        })()`);
+        assert.equal(installingCheckGuards.duringSuccess, 'installing');
+        assert.deepEqual(
+            installingCheckGuards.afterSuccess,
+            { mode: 'installing', closeDisabled: true },
+            'a successful check response must not overwrite installing state'
+        );
+        assert.deepEqual(
+            installingCheckGuards.afterFailure,
+            { mode: 'installing', closeDisabled: true },
+            'a failed check response must not overwrite installing state'
+        );
 
         const busyState = await evaluate(`(() => {
             window.__mockState.busy = true;

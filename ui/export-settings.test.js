@@ -38,6 +38,15 @@ assert.equal(
     validateExportSettings({ namingTemplate: '{Roll}', resizeMode: 'original', quality: null }),
     'JPEG quality must be between 40 and 100.'
 );
+for (const format of ['png', 'tiff16', 'tiff16_linear', 'dng', 'dng_linear']) {
+    assert.equal(
+        validateExportSettings({
+            format, namingTemplate: '{Roll}', resizeMode: 'original', quality: null,
+        }),
+        null,
+        `${format} export must ignore a cleared JPEG quality field`
+    );
+}
 assert.equal(describeResize({ resizeMode: 'original' }), 'Original dimensions');
 assert.equal(describeResize({ resizeMode: 'long_edge', longEdge: 2048, allowUpscale: true }), '2048 px long edge, enlargement allowed');
 

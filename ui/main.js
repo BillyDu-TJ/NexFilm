@@ -1420,6 +1420,7 @@ function setImportManagementBusy(busy) {
     btnDeleteRollImages.disabled = busy || getImageDeletionTargets(selectedLibraryIds).length === 0;
     btnDeleteDevelopImage.disabled = busy || getImageDeletionTargets([activeId]).length === 0;
     btnDeleteLibraryImages.disabled = busy || getImageDeletionTargets(selectedLibraryIds).length === 0;
+    btnCalibrateDensity.disabled = busy || allLibraryItems.length === 0;
 }
 
 function resetWorkingLibrary() {
@@ -1463,6 +1464,7 @@ function switchView(viewName) {
         clearImageSelection();
     }
     currentView = viewName;
+    updateLibrarySelectionUI();
     if (viewName === 'library') {
         libraryViewNeedsRefresh = false;
         void renderLibraryAndFilmstrip(false);
@@ -1824,6 +1826,30 @@ async function restoreEditHistory(direction) {
         });
         updatePipelineStatus();
         updateAutoInvertAvailability();
+        const keepsRollAnchorNegative = activeFrameKeepsRollAnchorNegative;
+        let needsProxyReload = false;
+        if (keepsRollAnchorNegative) {
+            previewCanvas.style.display = 'none';
+            const item = findKnownItem(imageId);
+            const embedded = item?.embedded_thumbnail_base64 || item?.thumbnail_base64 || '';
+            if (embedded) {
+                const source = embedded.startsWith('data:')
+                    ? embedded
+                    : `data:image/jpeg;base64,${embedded}`;
+                showThumbnailPlaceholder(
+                    await uprightThumbnailSrc(source, item),
+                    { rendered: false }
+                );
+                if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
+                updateThumbnailPlaceholderLayout(document.getElementById('thumbnail-placeholder'));
+            } else {
+                hideThumbnailPlaceholder();
+            }
+        } else if (!activeProxyIsFull || !proxyPixels) {
+            needsProxyReload = true;
+        } else {
+            revealPreviewCanvasIfReady(imageId, requestToken);
+        }
         updateCanvasTransform();
         requestRender();
         if (isCropMode) updateCropOverlay();
@@ -1832,7 +1858,9 @@ async function restoreEditHistory(direction) {
             token: requestToken,
         });
         if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
-        await persistGeometryQueued(imageId, current_geom);
+        const generation = developOperationRevision;
+        await persistGeometryQueued(imageId, current_geom, generation);
+        if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
         if (requiresPipelineRestore) {
             await invoke('restore_image_edit_state', {
                 id: imageId,
@@ -1840,10 +1868,21 @@ async function restoreEditHistory(direction) {
                 pipelineState: nextState.pipeline_state,
                 baseDensity: nextState.base_density ?? null,
                 baseColor: nextState.base_color ?? null,
-                generation: developOperationRevision,
+                generation,
             });
         } else {
             await updateBackendParams(imageId, nextState.params);
+        }
+        if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
+        if (needsProxyReload) {
+            await reloadDevelopProxy(current_geom, {
+                showLoading: false,
+                expectedId: imageId,
+                expectedToken: requestToken,
+            });
+            if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
+        } else if (!activeFrameKeepsRollAnchorNegative) {
+            revealPreviewCanvasIfReady(imageId, requestToken);
         }
         requestRender();
         if (autoInvertAppliedActiveImage) {
@@ -3627,6 +3666,7 @@ function revealPreviewCanvasIfReady(
         webGLRebuildAttempts = 0;
         webGLRestoreAttempts = 0;
     }
+    clearWebGLRestoreWatchdog();
     return true;
 }
 
@@ -3801,6 +3841,7 @@ async function restorePreviewAfterWebGLRestore() {
     if (!webGLContextAvailable()) return;
     const targetId = activeId;
     const token = currentImageRequestToken;
+    const contextEpoch = webGLContextEpoch;
     const finishPlaceholderRecovery = () => {
         hideWebGLRecoveryNotice();
         previewCanvas.dataset.webglState = 'ready';
@@ -3840,6 +3881,7 @@ async function restorePreviewAfterWebGLRestore() {
             } catch (error) {
                 console.debug('Proxy preparation waiting for WebGL recovery failed', error);
             }
+            if (contextEpoch !== webGLContextEpoch) return false;
             if (token !== currentImageRequestToken || targetId !== activeId) {
                 return exitForChangedFrame();
             }
@@ -3852,6 +3894,7 @@ async function restorePreviewAfterWebGLRestore() {
             } catch (error) {
                 console.debug('Proxy display waiting for WebGL recovery failed', error);
             }
+            if (contextEpoch !== webGLContextEpoch) return false;
             if (token !== currentImageRequestToken || targetId !== activeId) {
                 return exitForChangedFrame();
             }
@@ -3865,6 +3908,7 @@ async function restorePreviewAfterWebGLRestore() {
         } catch (error) {
             console.debug('Proxy preparation during WebGL recovery failed', error);
         }
+        if (contextEpoch !== webGLContextEpoch) return false;
         if (token !== currentImageRequestToken || targetId !== activeId) {
             return exitForChangedFrame();
         }
@@ -3875,6 +3919,7 @@ async function restorePreviewAfterWebGLRestore() {
         } catch (error) {
             console.warn('Could not reload the proxy after context restore', error);
         }
+        if (contextEpoch !== webGLContextEpoch) return false;
     }
     if (!webGLContextAvailable()) return;
     if (token !== currentImageRequestToken || targetId !== activeId) {
@@ -3898,6 +3943,7 @@ async function restorePreviewAfterWebGLRestore() {
         } catch (error) {
             console.warn('Could not restore the LUT after WebGL recovery', error);
         }
+        if (contextEpoch !== webGLContextEpoch) return false;
     }
     if (!webGLContextAvailable()) return false;
     if (token !== currentImageRequestToken || targetId !== activeId) {
@@ -4749,6 +4795,7 @@ selectBuiltinLut.addEventListener('change', async (e) => {
 });
 
 btnLoadLUT.addEventListener('click', async () => {
+    let request = null;
     try {
         const path = await invoke('open_lut_dialog');
         if (path) {
@@ -4756,12 +4803,13 @@ btnLoadLUT.addEventListener('click', async () => {
             selectBuiltinLut.value = "";
             const targetId = activeId;
             const token = currentImageRequestToken;
-            const request = beginLutRequest({ targetId, token });
+            request = beginLutRequest({ targetId, token });
             const lutData = await invoke('load_3d_lut', { path });
             if (!lutRequestIsCurrent(request)) return;
             await applyLUT(lutData, path, false, request);
         }
     } catch(e) {
+        if (request && !lutRequestIsCurrent(request)) return;
         console.error(e);
         syncBuiltinLutSelection(currentLutPath);
         showToast("Failed to load LUT", "error");
@@ -5531,6 +5579,7 @@ function previewRenderTarget(sourceWidth, sourceHeight) {
 function renderWebGL() {
     renderRequested = false;
     if (!webGLContextAvailable() || !activeId) return;
+    if (activeWebGLFrameUsesPlaceholder()) return;
     if (!activeProxyIsFull || !proxyPixels || proxyWidth <= 0 || proxyHeight <= 0) return;
     // A bound texture without a committed domain cannot be interpreted: show
     // nothing rather than guessing a decoder for pixels the parse has not
@@ -8032,8 +8081,8 @@ async function relocateHistoryFrame(item) {
 btnRelocateRollFolder?.addEventListener('click', () => {
     if (historyRollViewId) void previewRelocateRoll(historyRollViewId);
 });
-btnCloseRelocateRoll?.addEventListener('click', closeRelocateRollModal);
-btnCancelRelocateRoll?.addEventListener('click', closeRelocateRollModal);
+btnCloseRelocateRoll?.addEventListener('click', () => closeRelocateRollModal());
+btnCancelRelocateRoll?.addEventListener('click', () => closeRelocateRollModal());
 btnConfirmRelocateRoll?.addEventListener('click', () => {
     void confirmRelocateRoll();
 });
@@ -8301,7 +8350,6 @@ function createLibraryItemElement(item, orderedIds) {
         clearNativeSelection(event);
         if (isDensityReferenceSelectionMode) return;
         if (item.status === 'importing') return;
-        setSingleImageSelection(item.id, 'library');
         currentImportSessionPaths = null;
         if (item.roll_id) {
             currentRollViewId = item.roll_id;
@@ -8310,8 +8358,9 @@ function createLibraryItemElement(item, orderedIds) {
             currentRollViewId = null;
             isRollEditing = false;
         }
-        selectImage(item.id);
         switchView('develop');
+        setSingleImageSelection(item.id, 'library');
+        selectImage(item.id);
     };
     libDiv.onclick = (event) => {
         updateImageSelection(item.id, event, orderedIds, 'library');
@@ -8541,6 +8590,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                         items = uniqueItemsByPath(items);
                         allLibraryItems = uniqueItemsByPath(allLibraryItems);
                     } catch (e) {
+                        if (renderVersion !== currentVersion) return;
                         console.error("Failed to load or import roll filmstrip", e);
                     }
                     
@@ -8567,14 +8617,17 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                         libDiv.ondblclick = event => {
                             clearNativeSelection(event);
                             if (existingItem.status === 'importing') return;
-                            setSingleImageSelection(existingItem.id, `history:${historyRollViewId}`);
                             // State 3 (Continue Editing / Import by Roll): allow switching to develop
                             // State 4 (History preview): selection only, no develop switching
                             if (isRollEditing && historyRollViewId === currentRollViewId && existingItem.state_available !== false) {
-                                selectImage(existingItem.id);
                                 switchView('develop');
+                                setSingleImageSelection(existingItem.id, `history:${historyRollViewId}`);
+                                selectImage(existingItem.id);
                             } else if (isRollEditing && historyRollViewId === currentRollViewId) {
+                                setSingleImageSelection(existingItem.id, `history:${historyRollViewId}`);
                                 showToast("This frame has no persisted edit state.", "error");
+                            } else {
+                                setSingleImageSelection(existingItem.id, `history:${historyRollViewId}`);
                             }
                         };
                         libDiv.onclick = (e) => {
@@ -8659,6 +8712,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                             );
                             rollPreviewCache.set(previewCacheKey, { sources: previewSources, cachedAt: Date.now() });
                         } catch (e) {
+                            if (renderVersion !== currentVersion) return;
                             console.error(e);
                         }
                     }
@@ -9176,7 +9230,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
                 pendingSelectId = null;
                 activeFrameKeepsRollAnchorNegative = false;
                 showSwitchSaveWarning(outgoingSaveError);
-                btnDeleteDevelopImage.disabled = getImageDeletionTargets([activeId]).length === 0;
+                btnDeleteDevelopImage.disabled = importInProgress || getImageDeletionTargets([activeId]).length === 0;
                 renderLibraryAndFilmstrip();
                 return;
             }
@@ -9191,7 +9245,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
         activeId = id;
         pendingSelectId = null;
         showSwitchSaveWarning(outgoingSaveError);
-        btnDeleteDevelopImage.disabled = getImageDeletionTargets([activeId]).length === 0;
+        btnDeleteDevelopImage.disabled = importInProgress || getImageDeletionTargets([activeId]).length === 0;
         activeProxyIsFull = false;
         hasProcessedActiveImage = false;
         // Only an explicit Auto Invert (or pasting inversion settings) turns a
@@ -10644,6 +10698,7 @@ function setPerspectiveMode(enabled) {
     perspectivePanel.setAttribute('aria-hidden', String(!isPerspectiveMode));
     perspectiveOverlay.classList.toggle('hidden', !isPerspectiveMode);
     if (isPerspectiveMode) {
+        if (isCalibrationMode) exitCalibrationMode();
         isCropMode = false;
         btnCropMode.classList.remove('active');
         cropPanel.classList.add('hidden');
@@ -11009,9 +11064,12 @@ async function refreshActivePreviewResolution() {
             }
             if (preparedLongEdge <= Math.max(proxyWidth, proxyHeight)) {
                 if (preparedLongEdge > 0) {
+                    const recordedLongEdge = preparedLongEdge < targetLongEdge
+                        ? maximumPreviewProxyLongEdge()
+                        : targetLongEdge;
                     previewResolutionAttempts.set(targetId, Math.max(
                         previewResolutionAttempts.get(targetId) || 0,
-                        targetLongEdge
+                        recordedLongEdge
                     ));
                 } else {
                     previewResolutionAttempts.delete(targetId);
@@ -13372,10 +13430,20 @@ document.getElementById('btn-confirm-calibration').addEventListener('click', asy
 
 document.getElementById('btn-locate-file').addEventListener('click', async () => {
     if (!missingFileId) return;
+    if (importInProgress || importDialogOpen) {
+        showToast(i18nText('errors.waitImport'), 'error');
+        return;
+    }
+    if (relocationIsBusy()) {
+        showToast(i18nText('history.relocateBusy'), 'error');
+        return;
+    }
+    const id = missingFileId;
+    relocateDialogOpen = true;
+    relocateInProgress = true;
     try {
-        const newPath = await invoke('locate_missing_file', { id: missingFileId });
+        const newPath = await invoke('locate_missing_file', { id });
         if (newPath) {
-            const id = missingFileId;
             const relocatedItem = findKnownItem(id);
             const oldPath = relocatedItem?.file_path;
             const rollId = relocatedItem?.roll_id || 'LOOSE_DEFAULT';
@@ -13397,6 +13465,9 @@ document.getElementById('btn-locate-file').addEventListener('click', async () =>
         }
     } catch(e) {
         if (e !== "Cancelled") showToast("Failed to locate file", "error");
+    } finally {
+        relocateDialogOpen = false;
+        relocateInProgress = false;
     }
 });
 
@@ -13744,6 +13815,7 @@ function restoreImportButtons({ clearToast = true } = {}) {
     importInProgress = false;
     activeImportSessionId = null;
     setImportManagementBusy(false);
+    updateLibrarySelectionUI();
     btnImport.textContent = i18nText('actions.importRoll');
     btnImport.disabled = false;
     btnImportTriggers.forEach(btn => {
@@ -14227,7 +14299,7 @@ function renderUpdaterModal() {
         ? i18nText('updater.later')
         : i18nText('updater.remindLater');
     btnUpdateSkip.hidden = !['available', 'ready'].includes(view.mode);
-    btnUpdateSkip.disabled = updaterIsBusy(view);
+    btnUpdateSkip.disabled = updaterIsBusy(view) || updaterCheckInFlight;
 
     let action = '';
     let label = '';
@@ -14238,7 +14310,7 @@ function renderUpdaterModal() {
     } else if (view.mode === 'ready') {
         action = 'install';
         label = i18nText('updater.restartAndInstall');
-        disabled = updaterIsBusy(view);
+        disabled = updaterIsBusy(view) || updaterCheckInFlight;
     } else if (view.mode === 'up_to_date') {
         action = 'close';
         label = i18nText('actions.close');
@@ -14328,6 +14400,7 @@ async function runUpdaterCheck(manual = false) {
     }
     try {
         const result = await invoke('check_for_update', { manual });
+        if (updaterView?.mode === 'installing') return;
         updaterCurrentVersion = result.currentVersion || updaterCurrentVersion;
         if (appVersionLabel && updaterCurrentVersion) {
             appVersionLabel.textContent = `v${String(updaterCurrentVersion).replace(/^v/i, '')}`;
@@ -14358,6 +14431,7 @@ async function runUpdaterCheck(manual = false) {
             });
         }
     } catch (error) {
+        if (updaterView?.mode === 'installing') return;
         const message = diagnosticErrorText(error);
         if (previousView?.mode === 'ready') {
             // A failed refresh must not hide the verified package that is
@@ -14379,6 +14453,9 @@ async function runUpdaterCheck(manual = false) {
         }
     } finally {
         updaterCheckInFlight = false;
+        if (updaterModal?.classList.contains('is-open') && updaterView) {
+            renderUpdaterModal();
+        }
         if (updaterManualCheckQueued) {
             updaterManualCheckQueued = false;
             void runUpdaterCheck(true);
@@ -14422,6 +14499,7 @@ async function downloadUpdaterUpdate() {
 }
 
 async function installUpdaterUpdate() {
+    if (updaterCheckInFlight) return;
     const retryableError = updaterView?.mode === 'error'
         && ['install', 'backup'].includes(updaterView.errorStage);
     if (!updaterView || (updaterView.mode !== 'ready' && !retryableError)) return;

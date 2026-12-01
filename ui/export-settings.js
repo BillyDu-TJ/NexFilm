@@ -50,7 +50,8 @@
                 return 'Long edge must be between 256 and 32768 pixels.';
             }
         }
-        if (settings.quality !== undefined) {
+        if ((settings.format === undefined || settings.format === 'jpeg')
+            && settings.quality !== undefined) {
             const quality = Number(settings.quality);
             if (settings.quality === null
                 || !Number.isInteger(quality)

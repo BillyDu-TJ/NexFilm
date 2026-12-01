@@ -494,6 +494,31 @@ assert.ok(
     'a square source must stay square in a 645 slot'
 );
 
+let squareSlotRotation = 0;
+let squareSlotDraw = null;
+const squareSlotContext = recordingContext();
+squareSlotContext.rotate = angle => { squareSlotRotation += angle; };
+squareSlotContext.drawImage = (...args) => { squareSlotDraw = args; };
+const squareSlotPage = drawContactSheet(squareSlotContext, {
+    format: '120 (6x6)',
+    canvasWidth: 3000,
+    frameCount: 1,
+    images: [{ width: 600, height: 800 }],
+    roll: { roll_id: 'roll_6x6', format: '120 (6x6)', film_stock: 'Kodak Portra 400' },
+});
+assert.ok(
+    Math.abs(squareSlotPage.slots[0].width - squareSlotPage.slots[0].height) < 1e-9,
+    'a 6x6 slot must be square'
+);
+assert.ok(
+    Math.abs(squareSlotRotation) < 1e-12,
+    'a portrait frame must not be rotated inside a square 6x6 slot'
+);
+assert.ok(
+    Math.abs(squareSlotDraw[3] / squareSlotDraw[4] - 600 / 800) < 1e-9,
+    'a portrait frame in a square slot must keep its aspect'
+);
+
 const borderedContext = recordingContext();
 drawContactSheet(borderedContext, {
     format: '135',

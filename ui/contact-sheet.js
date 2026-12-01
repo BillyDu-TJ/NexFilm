@@ -527,10 +527,11 @@
         // landscape frame only when the slot is portrait. Rotating every
         // portrait source used to turn a portrait 645 frame sideways and
         // squeeze it into its own portrait slot.
+        const slotIsLandscape = slot.width > slot.height;
         const slotIsPortrait = slot.height > slot.width;
         const sourceIsPortrait = sourceHeight > sourceWidth;
         const sourceIsLandscape = sourceWidth > sourceHeight;
-        const rotated = (sourceIsPortrait && !slotIsPortrait)
+        const rotated = (sourceIsPortrait && slotIsLandscape)
             || (sourceIsLandscape && slotIsPortrait);
         const contentWidth = rotated ? sourceHeight : sourceWidth;
         const contentHeight = rotated ? sourceWidth : sourceHeight;

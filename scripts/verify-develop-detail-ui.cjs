@@ -13,11 +13,19 @@ const root = path.join(__dirname, '..', 'ui');
 
 const stub = `<script>
 window.__uiErrors = [];
+window.__eventHandlers = new Map();
+window.__emit = async (name, payload) => {
+    const event = { event: name, payload };
+    for (const handler of window.__eventHandlers.get(name) || []) {
+        await handler(event);
+    }
+};
 window.__mockState = {
     updateDelay: 0,
     updateError: false,
     lutDelay: 0,
     applyFilmBaseCalls: 0,
+    restoreImageEditStateCalls: 0,
     rollFilmstrip: null
 };
 window.addEventListener('error', event => window.__uiErrors.push(
@@ -94,10 +102,17 @@ const previewItems = [{
     rendered_thumbnail_base64: null, thumbnail_kind: 'embedded',
     state_available: true, file_missing: false,
     base_analyzed: true, developed: true, pipeline_state: previewPipeline
+}, {
+    id: 'b-2', roll_id: 'roll-a', file_path: 'mock/b-2.tif',
+    thumbnail_base64: previewThumb, embedded_thumbnail_base64: previewThumb,
+    rendered_thumbnail_base64: null, thumbnail_kind: 'embedded',
+    state_available: true, file_missing: false,
+    base_analyzed: true, developed: true, pipeline_state: previewPipeline
 }];
 const previewRolls = [{
     roll_id: 'roll-a', date: '2026-07-12', format: '135', film_stock: 'Kodak Gold 200',
-    camera: 'Nikon F3', notes: '', image_paths: ['mock/a-1.tif'], density_anchors: {}
+    camera: 'Nikon F3', notes: '', image_paths: ['mock/a-1.tif', 'mock/b-2.tif'],
+    density_anchors: {}
 }];
 const clonePreview = value => JSON.parse(JSON.stringify(value));
 window.__TAURI__ = {
@@ -152,11 +167,24 @@ window.__TAURI__ = {
                     measured_on_frame: false
                 };
             }
-            if (command === 'restore_image_edit_state') return null;
+            if (command === 'restore_image_edit_state') {
+                window.__mockState.restoreImageEditStateCalls += 1;
+                return null;
+            }
             return null;
         }
     },
-    event: { listen: async () => () => {} }
+    event: {
+        listen: async (name, handler) => {
+            const handlers = window.__eventHandlers.get(name) || [];
+            handlers.push(handler);
+            window.__eventHandlers.set(name, handlers);
+            return () => {
+                const current = window.__eventHandlers.get(name) || [];
+                window.__eventHandlers.set(name, current.filter(entry => entry !== handler));
+            };
+        }
+    }
 };
 </script>`;
 
@@ -683,6 +711,7 @@ setTimeout(async () => {
             closeExportModal();
         }
         results.exportRollOverrideCounts = exportCounts;
+        results.exportRollSelectionAfterExports = [...selectedLibraryIds];
         results.exportRollSelectionUntouched =
             selectedLibraryIds.size === 1 && selectedLibraryIds.has('library-frame');
         currentView = savedExportView;
@@ -902,7 +931,268 @@ setTimeout(async () => {
         results.previewError = String(error) + ' :: ' + (error.stack || '').split('\\n')[1];
     }
     document.title = 'PREVIEWPROBE' + JSON.stringify(results) + 'END';
+    window.__previewProbeComplete = true;
 }, 2400);
+
+async function runPreviewRegressionProbe() {
+    if (!window.__previewProbeComplete) {
+        setTimeout(runPreviewRegressionProbe, 500);
+        return;
+    }
+    const results = window.__probeResults || (window.__probeResults = {});
+    try {
+        // P1-1: navigation owns a clean selection, but a double-click into
+        // Develop owns exactly the frame that is about to be edited.
+        switchView('library');
+        selectedLibraryIds = new Set(['a-1', 'b-2']);
+        lastSelectedLibraryId = 'b-2';
+        lastSelectionScope = 'library';
+        updateLibrarySelectionUI();
+        switchView('develop');
+        results.navigationSelectionCleared = {
+            selected: selectedLibraryIds.size,
+            exportDisabled: btnExportDialog.disabled,
+            exportText: btnExportDialog.textContent,
+            exportIds: currentExportIds(),
+        };
+
+        switchView('library');
+        selectedLibraryIds = new Set(['a-1', 'b-2']);
+        lastSelectedLibraryId = 'b-2';
+        lastSelectionScope = 'library';
+        updateLibrarySelectionUI();
+        switchView('history');
+        results.historyNavigationSelectionCleared = {
+            selected: selectedLibraryIds.size,
+            exportDisabled: btnExportDialog.disabled,
+            exportIds: currentExportIds(),
+        };
+
+        switchView('library');
+        selectedLibraryIds = new Set(['a-1', 'b-2']);
+        lastSelectedLibraryId = 'b-2';
+        lastSelectionScope = 'library';
+        updateLibrarySelectionUI();
+        const libraryCard = createLibraryItemElement(previewItems[0], ['a-1', 'b-2']);
+        document.body.appendChild(libraryCard);
+        libraryCard.dispatchEvent(new MouseEvent('dblclick', {
+            bubbles: true,
+            cancelable: true,
+            detail: 2,
+        }));
+        await wait(150);
+        results.libraryDoubleClickExport = {
+            view: currentView,
+            selected: [...selectedLibraryIds],
+            exportDisabled: btnExportDialog.disabled,
+            exportText: btnExportDialog.textContent,
+            exportIds: currentExportIds(),
+        };
+        libraryCard.remove();
+
+        switchView('history');
+        historyRollViewId = 'roll-a';
+        currentRollViewId = 'roll-a';
+        isRollEditing = true;
+        await renderLibraryAndFilmstrip(false);
+        await wait(80);
+        const historyCard = document.querySelector(
+            '#history-internal-grid .library-item[data-id="a-1"]'
+        );
+        if (!historyCard) throw new Error('History did not render frame a-1');
+        historyCard.dispatchEvent(new MouseEvent('dblclick', {
+            bubbles: true,
+            cancelable: true,
+            detail: 2,
+        }));
+        await wait(150);
+        results.historyDoubleClickExport = {
+            view: currentView,
+            selected: [...selectedLibraryIds],
+            exportDisabled: btnExportDialog.disabled,
+            exportText: btnExportDialog.textContent,
+            exportIds: currentExportIds(),
+        };
+
+        // P1-3: Straighten and Film Area calibration are mutually exclusive.
+        switchView('develop');
+        await selectImage('a-1', { force: true });
+        await wait(100);
+        enterCalibrationMode();
+        const calibrationVisible = !document.getElementById('calibration-overlay')
+            .classList.contains('hidden');
+        setPerspectiveMode(true);
+        results.calibrationPerspectiveExclusive = {
+            wasVisible: calibrationVisible,
+            calibrationActive: isCalibrationMode,
+            perspectiveActive: isPerspectiveMode,
+            overlayHidden: document.getElementById('calibration-overlay')
+                .classList.contains('hidden'),
+            inspectorLocked: developInspector.classList.contains('calibration-locked'),
+            blockerHidden: rightPanelBlocker.classList.contains('hidden'),
+        };
+        setPerspectiveMode(false);
+
+        // P1-5: Undo restores the Roll-anchored negative placeholder; Redo
+        // brings the positive canvas back, including the reload path when the
+        // retained proxy had to be discarded.
+        switchView('develop');
+        activeId = 'a-1';
+        currentImageRequestToken += 1;
+        activeProxyIsFull = true;
+        const savedUndo = undoStacks['a-1'];
+        const savedRedo = redoStacks['a-1'];
+        const savedRestoreFlag = historyRestoreInProgress;
+        const savedPlaceholder = activeFrameKeepsRollAnchorNegative;
+        const normalState = captureEditState();
+        normalState.keeps_roll_anchor_negative = false;
+        const rollNegativeState = JSON.parse(JSON.stringify(normalState));
+        rollNegativeState.keeps_roll_anchor_negative = true;
+        rollNegativeState.auto_invert_applied = false;
+        rollNegativeState.proxy_has_analyzed_base = false;
+        activeFrameKeepsRollAnchorNegative = false;
+        undoStacks['a-1'] = [rollNegativeState];
+        redoStacks['a-1'] = [];
+        historyRestoreInProgress = false;
+        await restoreEditHistory('undo');
+        const placeholder = document.getElementById('thumbnail-placeholder');
+        let placeholderDrawCalls = 0;
+        const originalDrawArraysForPlaceholder = gl.drawArrays.bind(gl);
+        gl.drawArrays = (...args) => {
+            placeholderDrawCalls += 1;
+            return originalDrawArraysForPlaceholder(...args);
+        };
+        renderWebGL();
+        gl.drawArrays = originalDrawArraysForPlaceholder;
+        results.rollAnchorUndoPlaceholder = {
+            keepsNegative: activeFrameKeepsRollAnchorNegative,
+            canvasHidden: previewCanvas.style.display === 'none',
+            placeholderVisible: placeholder?.style.display === 'block',
+            placeholderRendered: placeholder?.dataset.rendered,
+            renderDrawCalls: placeholderDrawCalls,
+        };
+
+        const originalRestoreReload = reloadDevelopProxy;
+        let restoreReloadCalls = 0;
+        reloadDevelopProxy = async () => {
+            restoreReloadCalls += 1;
+            previewCanvas.style.display = 'block';
+            hideThumbnailPlaceholder();
+            return true;
+        };
+        activeProxyIsFull = false;
+        proxyPixels = null;
+        await restoreEditHistory('redo');
+        results.rollAnchorRedoReload = {
+            keepsNegative: activeFrameKeepsRollAnchorNegative,
+            canvasVisible: previewCanvas.style.display === 'block',
+            placeholderHidden: placeholder?.style.display === 'none',
+            reloadCalls: restoreReloadCalls,
+        };
+
+        activeProxyIsFull = true;
+        proxyPixels = new Uint16Array(4);
+        await restoreEditHistory('undo');
+        await restoreEditHistory('redo');
+        results.rollAnchorRedoReveal = {
+            keepsNegative: activeFrameKeepsRollAnchorNegative,
+            canvasVisible: previewCanvas.style.display === 'block',
+            placeholderHidden: placeholder?.style.display === 'none',
+            reloadCalls: restoreReloadCalls,
+        };
+        reloadDevelopProxy = originalRestoreReload;
+
+        const guardedState = captureEditState();
+        guardedState.pipeline_state = JSON.parse(JSON.stringify(guardedState.pipeline_state));
+        guardedState.pipeline_state.processing_report.fallback_reason =
+            'cross-frame restore guard';
+        undoStacks['a-1'] = [guardedState];
+        redoStacks['a-1'] = [];
+        const originalPersistForGuard = persistGeometryQueued;
+        let releaseRestorePersist = null;
+        persistGeometryQueued = () => new Promise(resolve => {
+            releaseRestorePersist = resolve;
+        });
+        const restoreCallsBeforeGuard = window.__mockState.restoreImageEditStateCalls;
+        const guardedRestore = restoreEditHistory('undo');
+        await wait(30);
+        activeId = 'b-2';
+        currentImageRequestToken += 1;
+        releaseRestorePersist();
+        await guardedRestore;
+        results.restoreCrossFrameGuard = {
+            restoreCalls: window.__mockState.restoreImageEditStateCalls - restoreCallsBeforeGuard,
+            restoreInProgress: historyRestoreInProgress,
+        };
+        persistGeometryQueued = originalPersistForGuard;
+        undoStacks['a-1'] = savedUndo;
+        redoStacks['a-1'] = savedRedo;
+        historyRestoreInProgress = savedRestoreFlag;
+        activeFrameKeepsRollAnchorNegative = savedPlaceholder;
+        activeId = 'a-1';
+        currentImageRequestToken += 1;
+
+        // P2: a source-limited proxy records the global ceiling, not only the
+        // tier whose decode stopped at the native edge.
+        const originalEnsureForNative = ensureProxyPrepared;
+        const originalLoadForNative = loadProxyImage;
+        const originalTargetForNative = activePreviewProxyTarget;
+        const originalRenderForNative = requestRender;
+        let releaseNativePreparation = null;
+        let nativeLoadCalls = 0;
+        ensureProxyPrepared = () => new Promise(resolve => {
+            releaseNativePreparation = resolve;
+        });
+        loadProxyImage = async () => {
+            nativeLoadCalls += 1;
+            return false;
+        };
+        activePreviewProxyTarget = () => null;
+        requestRender = () => {};
+        previewResolutionAttempts.delete('a-1');
+        previewResolutionTarget = 4096;
+        const nativeLimitRefresh = refreshActivePreviewResolution();
+        releaseNativePreparation(Math.max(proxyWidth, proxyHeight));
+        await nativeLimitRefresh;
+        results.resolutionAttemptAtSourceLimit =
+            previewResolutionAttempts.get('a-1') || 0;
+        results.resolutionLoadCallsAtSourceLimit = nativeLoadCalls;
+        ensureProxyPrepared = originalEnsureForNative;
+        loadProxyImage = originalLoadForNative;
+        activePreviewProxyTarget = originalTargetForNative;
+        requestRender = originalRenderForNative;
+
+        // P1-2: import_complete leaves the destructive controls disabled until
+        // the delayed button restore actually closes the import transaction.
+        switchView('library');
+        historyRollViewId = null;
+        currentRollViewId = 'roll-a';
+        isRollEditing = true;
+        initImportToast(1, '900');
+        const calibrateDuringImport = btnCalibrateDensity.disabled;
+        await window.__emit('import_complete', {
+            session_id: '900',
+            total: 1,
+            processed: 1,
+            failed: 0,
+            roll_id: 'roll-a',
+            imported_paths: ['mock/a-1.tif'],
+        });
+        const calibrateBeforeDelay = btnCalibrateDensity.disabled;
+        await wait(900);
+        results.importCalibrationRecovery = {
+            duringImport: calibrateDuringImport,
+            beforeDelay: calibrateBeforeDelay,
+            afterDelay: btnCalibrateDensity.disabled,
+            importInProgress,
+        };
+    } catch (error) {
+        results.lateProbeError = String(error) + ' :: '
+            + String(error.stack || '').split('\\n')[1];
+    }
+    document.title = 'PREVIEWPROBE' + JSON.stringify(results) + 'END';
+}
+setTimeout(runPreviewRegressionProbe, 5000);
 
 if (window.__uiShotMode && window.__uiShotFilmArea) {
     setTimeout(() => {
@@ -1155,7 +1445,8 @@ assert.deepEqual(
 assert.equal(
     results.exportRollSelectionUntouched,
     true,
-    'Export Roll must not pollute the Library selection'
+    `Export Roll must not pollute the Library selection: ${
+        JSON.stringify(results.exportRollSelectionAfterExports)}`
 );
 assert.equal(
     results.resolutionSwitchedToB,
@@ -1367,6 +1658,140 @@ assert.match(
     mainSource,
     /hasActiveModalOverlay\(\)[\s\S]{0,250}?e\.target\?\.tagName === 'SELECT'/,
     'Arrow-key navigation must leave form and modal focus alone'
+);
+assert.equal(
+    results.lateProbeError,
+    undefined,
+    `the regression probe failed: ${results.lateProbeError}`
+);
+assert.deepEqual(
+    results.navigationSelectionCleared,
+    {
+        selected: 0,
+        exportDisabled: true,
+        exportText: 'Export (0)',
+        exportIds: [],
+    },
+    'switching from Library to Develop must clear and repaint the selection'
+);
+assert.deepEqual(
+    results.historyNavigationSelectionCleared,
+    {
+        selected: 0,
+        exportDisabled: true,
+        exportIds: [],
+    },
+    'switching from Library to History must clear the selection and export action'
+);
+assert.equal(
+    results.libraryDoubleClickExport?.view,
+    'develop',
+    'double-clicking a Library frame must enter Develop'
+);
+assert.deepEqual(
+    results.libraryDoubleClickExport?.exportIds,
+    ['a-1'],
+    'double-clicking a Library frame must export exactly that frame'
+);
+assert.equal(results.libraryDoubleClickExport?.exportDisabled, false);
+assert.match(results.libraryDoubleClickExport?.exportText || '', /\(1\)$/);
+assert.equal(
+    results.historyDoubleClickExport?.view,
+    'develop',
+    'double-clicking a History frame must enter Develop'
+);
+assert.deepEqual(
+    results.historyDoubleClickExport?.exportIds,
+    ['a-1'],
+    'double-clicking a History frame must export exactly that frame'
+);
+assert.equal(results.historyDoubleClickExport?.exportDisabled, false);
+assert.match(results.historyDoubleClickExport?.exportText || '', /\(1\)$/);
+assert.equal(
+    results.calibrationPerspectiveExclusive?.wasVisible,
+    true,
+    'the Film Area overlay must be visible before Straighten is opened'
+);
+assert.equal(
+    results.calibrationPerspectiveExclusive?.calibrationActive,
+    false,
+    'opening Straighten must exit Film Area calibration'
+);
+assert.equal(results.calibrationPerspectiveExclusive?.perspectiveActive, true);
+assert.equal(results.calibrationPerspectiveExclusive?.overlayHidden, true);
+assert.equal(
+    results.calibrationPerspectiveExclusive?.inspectorLocked,
+    false,
+    'opening Straighten must unlock the Develop inspector'
+);
+assert.equal(results.calibrationPerspectiveExclusive?.blockerHidden, true);
+assert.equal(
+    results.rollAnchorUndoPlaceholder?.keepsNegative,
+    true,
+    'Undo must restore the Roll-anchored negative state'
+);
+assert.equal(
+    results.rollAnchorUndoPlaceholder?.canvasHidden,
+    true,
+    'the positive WebGL canvas must be hidden for a Roll-anchored negative'
+);
+assert.equal(
+    results.rollAnchorUndoPlaceholder?.placeholderVisible,
+    true,
+    'Undo must show the embedded negative placeholder'
+);
+assert.equal(results.rollAnchorUndoPlaceholder?.placeholderRendered, 'false');
+assert.equal(
+    results.rollAnchorUndoPlaceholder?.renderDrawCalls,
+    0,
+    'renderWebGL must not draw a ProPhoto negative behind the placeholder'
+);
+assert.equal(
+    results.rollAnchorRedoReload?.reloadCalls,
+    1,
+    'Redo must reload the proxy when the retained pixels were discarded'
+);
+assert.equal(results.rollAnchorRedoReload?.keepsNegative, false);
+assert.equal(results.rollAnchorRedoReload?.canvasVisible, true);
+assert.equal(results.rollAnchorRedoReload?.placeholderHidden, true);
+assert.equal(
+    results.rollAnchorRedoReveal?.reloadCalls,
+    1,
+    'Redo must reveal an existing proxy without another decode'
+);
+assert.equal(results.rollAnchorRedoReveal?.keepsNegative, false);
+assert.equal(results.rollAnchorRedoReveal?.canvasVisible, true);
+assert.equal(results.rollAnchorRedoReveal?.placeholderHidden, true);
+assert.deepEqual(
+    results.restoreCrossFrameGuard,
+    { restoreCalls: 0, restoreInProgress: false },
+    'an Undo that outlives its frame must not persist into the new frame'
+);
+assert.equal(
+    results.importCalibrationRecovery?.duringImport,
+    true,
+    'Calibrate Film must be disabled while an import is active'
+);
+assert.equal(
+    results.importCalibrationRecovery?.beforeDelay,
+    true,
+    'Calibrate Film must stay disabled until the import toast closes'
+);
+assert.equal(
+    results.importCalibrationRecovery?.afterDelay,
+    false,
+    'Calibrate Film must re-enable automatically after import completion'
+);
+assert.equal(results.importCalibrationRecovery?.importInProgress, false);
+assert.equal(
+    results.resolutionAttemptAtSourceLimit,
+    8192,
+    'a source-limited proxy must record the full adaptive-resolution ceiling'
+);
+assert.equal(
+    results.resolutionLoadCallsAtSourceLimit,
+    0,
+    'a source-limited proxy must not reload another texture'
 );
 
 console.log('Develop Detail UI, tone curve editor and WebGL pass chain verified.');
