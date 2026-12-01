@@ -746,6 +746,9 @@ mod tests {
         manifest_122: &str,
         tampered_manifest: &str,
     ) {
+        // Windows may let an accepted socket inherit the listener's
+        // non-blocking mode. The test request must wait for its bytes.
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut request = [0_u8; 4096];
         let read = stream.read(&mut request).unwrap_or(0);

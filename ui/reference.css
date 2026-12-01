@@ -2898,8 +2898,9 @@ body[data-theme] #view-develop > #develop-inspector {
 
 .custom-date-panel {
     width: 252px;
-    max-height: 250px;
-    overflow: hidden;
+    max-height: 300px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     border-color: var(--ui-line);
     background: var(--ui-surface) !important;
 }

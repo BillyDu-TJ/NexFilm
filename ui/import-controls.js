@@ -15,9 +15,11 @@
         const dialogRect = dialog.getBoundingClientRect();
         const controlRect = control.getBoundingClientRect();
         const triggerRect = trigger.getBoundingClientRect();
-        const panelRect = panel.getBoundingClientRect();
         const topLimit = dialogRect.top + 68;
         const bottomLimit = dialogRect.bottom - 10;
+        const availableHeight = Math.max(120, Math.floor(bottomLimit - topLimit));
+        panel.style.maxHeight = availableHeight < 300 ? (availableHeight + 'px') : '';
+        const panelRect = panel.getBoundingClientRect();
         const below = triggerRect.bottom + 6;
         const above = triggerRect.top - panelRect.height - 6;
         let top = below + panelRect.height <= bottomLimit ? below : above;
@@ -227,6 +229,7 @@
                 shownYear -= 1;
             }
             state.sync(true);
+            if (!panel.classList.contains('hidden')) requestAnimationFrame(() => placePopover(panel, control, trigger));
         });
         next.addEventListener('click', () => {
             shownMonth += 1;
@@ -235,6 +238,7 @@
                 shownYear += 1;
             }
             state.sync(true);
+            if (!panel.classList.contains('hidden')) requestAnimationFrame(() => placePopover(panel, control, trigger));
         });
         input.addEventListener('change', () => state.sync());
         state.sync();

@@ -54,12 +54,13 @@
 
 ### v1.2.2 更新内容
 
-`v1.2.2` 完成 WebGL 稳定性、预览画质、批量导入、History 源文件重定位与应用内自动更新体系的阶段性升级。`v1.2.1` 及更早版本需要手动安装一次 `v1.2.2`，之后可以在应用内检查、后台下载并安装后续版本。
+这次更新重点改善了稳定性、导入和日常修图体验。`v1.2.1` 及更早版本需要手动安装一次 `v1.2.2`，之后可以直接在应用内更新。
 
-- **应用内自动更新**：通过 Tauri v2 updater 与 R2 清单检查新版本，在后台下载并校验 minisign 签名；导入、导出或整卷反相进行时会阻止重启安装，安装前使用 `VACUUM INTO` 创建独立 SQLite 备份并保留最近 5 份。
-- **WebGL 预览稳定性与画质**：接管 WebGL 上下文丢失/恢复并补齐 GPU 资源清理；升级纹理过滤、DPR 适配与 8192px 代理上限，改善缩小时锯齿和放大清晰度。
-- **导入完整性与 History 重定位**：隔离导入 worker panic 并保留已成功结果；History 支持整卷文件夹重定位与单张重定位，保留顺序、编辑参数和密度锚点。
-- **v1.2.1 解码基础继续生效**：扫描 JPEG / PNG / TIFF 直通 ProPhoto f32、LinearRaw 与合并 DNG 支持、Canon `.CR2` 预览识别及统一密度窗口继续保留。
+- **应用内更新**：从下一版开始，可以直接在应用里检查并安装更新；安装前会自动备份数据。
+- **更稳定的修图**：旋转、翻转或快速切换照片时，不再出现预览空白、卡住或反相状态丢失。
+- **更可靠的导入与归档**：批量导入不再漏图；照片换位置后可以整卷重新定位，原有调整会保留。
+- **更清晰的预览与导出**：改善预览清晰度，并修复部分导出尺寸、联系表排版和高质量扫描件显示异常。
+- **其他修复**：日期选择器不再漏掉最后一行日历，若干日常使用中的小问题也已修正。
 
 旧版 `v1.2.1` 的底层解码改进包括：
 
@@ -255,12 +256,13 @@ The automatically generated <code>Source code</code> archives are not applicatio
 
 ### What's new in v1.2.2
 
-`v1.2.2` completes the WebGL stability, preview quality, import reliability, History source relocation, and in-app update work. Version `v1.2.1` and older must install `v1.2.2` manually once; later releases can then be checked, downloaded in the background, and installed from inside the app.
+This release focuses on stability, importing, and everyday editing. Users on v1.2.1 or older need to install v1.2.2 manually once; later releases can be installed from inside the app.
 
-- **In-app updates** use the Tauri v2 updater and an R2 manifest, verify minisign signatures, block restart while imports, exports, or Roll Auto Invert are active, and create a standalone `VACUUM INTO` SQLite backup before installation (keeping the five newest).
-- **WebGL stability and preview quality** now recover from context loss, release GPU resources, filter textures more cleanly, follow display DPR, and allow preview proxies up to 8192 px.
-- **Import integrity and History relocation** isolate worker panics without discarding successful frames, and support whole-folder or single-frame source relocation while preserving edits and density anchors.
-- **The v1.2.1 decode foundation remains**: direct scanned JPEG / PNG / TIFF to ProPhoto f32, LinearRaw and merged DNG, Canon `.CR2` preview detection, and the unified density window.
+- **In-app updates**: Check for and install future releases without leaving the app. Your data is backed up automatically before installation.
+- **More reliable editing**: Rotating, flipping, or quickly switching photos no longer leaves the preview blank, stuck, or missing the inverted result.
+- **Safer import and recovery**: Batch imports no longer drop photos. If files move, you can relocate a whole roll while keeping existing edits.
+- **Clearer previews and exports**: Preview sharpness is improved, and several issues with export sizes, contact sheet layouts, and high-resolution scans are fixed.
+- **Other fixes**: The date picker no longer cuts off the last calendar row, along with several small usability fixes.
 
 The previous `v1.2.1` decode-focused changes included:
 

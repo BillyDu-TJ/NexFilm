@@ -5633,11 +5633,13 @@ function renderWebGL() {
     );
     if (gl.canvas.width !== renderTarget.width) gl.canvas.width = renderTarget.width;
     if (gl.canvas.height !== renderTarget.height) gl.canvas.height = renderTarget.height;
+    const renderWidth = Math.max(1, gl.drawingBufferWidth || gl.canvas.width);
+    const renderHeight = Math.max(1, gl.drawingBufferHeight || gl.canvas.height);
     renderDevelopFrame(
         'preview',
         null,
-        gl.canvas.width,
-        gl.canvas.height,
+        renderWidth,
+        renderHeight,
         sourcePass.passCrop,
         getScopeWarningMask(),
         sharpeningPreviewMode(),
@@ -9129,6 +9131,8 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
         try {
             await flushPendingBackendSync();
             if (myToken !== currentImageRequestToken) return;
+            await geometrySyncChain.catch(() => {});
+            if (myToken !== currentImageRequestToken) return;
             const outgoingId = activeId;
             const outgoingParams = saveCurrentState();
             await updateBackendParams(outgoingId, outgoingParams);
@@ -10840,6 +10844,7 @@ function sendGeometrySync() {
             requestThumbnailSync();
         })
         .catch(error => {
+            if (String(error).includes('STALE_DEVELOPMENT_OPERATION')) return;
             console.error("Failed to save geometry", error);
             showToast("Could not save geometry: " + error, "error");
         });

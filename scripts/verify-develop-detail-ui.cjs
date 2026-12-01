@@ -26,7 +26,9 @@ window.__mockState = {
     lutDelay: 0,
     applyFilmBaseCalls: 0,
     restoreImageEditStateCalls: 0,
-    rollFilmstrip: null
+    rollFilmstrip: null,
+    holdGeometryUpdate: null,
+    ipcTrace: null
 };
 window.addEventListener('error', event => window.__uiErrors.push(
     String(event.message || event.error) + '@' + (event.filename || '') + ':' + event.lineno
@@ -166,6 +168,21 @@ window.__TAURI__ = {
                     base_density: [0.4, 0.5, 0.6],
                     measured_on_frame: false
                 };
+            }
+            if (command === 'update_geometry') {
+                if (window.__mockState.holdGeometryUpdate) {
+                    await window.__mockState.holdGeometryUpdate;
+                }
+                if (Array.isArray(window.__mockState.ipcTrace)) {
+                    window.__mockState.ipcTrace.push('update_geometry:' + args.id);
+                }
+                return null;
+            }
+            if (command === 'set_thumbnail_data') {
+                if (Array.isArray(window.__mockState.ipcTrace)) {
+                    window.__mockState.ipcTrace.push('set_thumbnail_data:' + args.id);
+                }
+                return null;
             }
             if (command === 'restore_image_edit_state') {
                 window.__mockState.restoreImageEditStateCalls += 1;
@@ -916,6 +933,9 @@ setTimeout(async () => {
         current_geom = cloneSettingsValue(savedPasteGeom);
         updateUIFromParams(savedPasteParams, current_geom);
         saveCurrentState();
+        lastHistogramReadAt = 0;
+        renderFrame();
+        await wait(50);
 
         gl.drawArrays = originalDrawArrays;
 
@@ -1186,6 +1206,50 @@ async function runPreviewRegressionProbe() {
             afterDelay: btnCalibrateDensity.disabled,
             importInProgress,
         };
+
+        // Step 3C: rapid A -> B -> A right after a quarter-turn awaits
+        // geometrySyncChain before flushing outgoing thumbnail persistence.
+        switchView('develop');
+        publishThumbnailUpdate('a-1', previewThumb, { rendered: true });
+        await selectImage('a-1', { force: true });
+        for (let attempt = 0; attempt < 20 && !proxyHasAnalyzedBase; attempt += 1) {
+            await wait(40);
+        }
+        let releaseGeometryGate = null;
+        window.__mockState.holdGeometryUpdate = new Promise(resolve => {
+            releaseGeometryGate = resolve;
+        });
+        window.__mockState.ipcTrace = [];
+        applyQuarterTurn('left');
+        // Ensure a pending thumbnail persist exists for frame a-1.
+        pendingThumbnailPersist = {
+            id: 'a-1',
+            thumbnail: previewThumb,
+            generation: developOperationRevision,
+        };
+        const switchToB = selectImage('b-2');
+        await wait(25);
+        const setThumbBeforeGeom = window.__mockState.ipcTrace.indexOf('set_thumbnail_data:a-1');
+        releaseGeometryGate();
+        window.__mockState.holdGeometryUpdate = null;
+        await wait(10);
+        const switchBackToA = selectImage('a-1');
+        await Promise.all([switchToB, switchBackToA]);
+        for (let attempt = 0; attempt < 20 && !proxyHasAnalyzedBase; attempt += 1) {
+            await wait(40);
+        }
+        const geomIndex = window.__mockState.ipcTrace.indexOf('update_geometry:a-1');
+        const thumbIndex = window.__mockState.ipcTrace.indexOf('set_thumbnail_data:a-1');
+        results.rapidAbaAfterRotate = {
+            setThumbBeforeGeom,
+            geomIndex,
+            thumbIndex,
+            activeId,
+            autoInvert: autoInvertAppliedActiveImage,
+            proxyHasAnalyzedBase,
+            canvasVisible: previewCanvas.style.display === 'block',
+        };
+        window.__mockState.ipcTrace = null;
     } catch (error) {
         results.lateProbeError = String(error) + ' :: '
             + String(error.stack || '').split('\\n')[1];
@@ -1792,6 +1856,36 @@ assert.equal(
     results.resolutionLoadCallsAtSourceLimit,
     0,
     'a source-limited proxy must not reload another texture'
+);
+assert.equal(
+    results.rapidAbaAfterRotate?.setThumbBeforeGeom,
+    -1,
+    'selectImage must wait for pending geometrySyncChain before persisting thumbnails'
+);
+assert.ok(
+    results.rapidAbaAfterRotate?.geomIndex >= 0
+    && results.rapidAbaAfterRotate?.thumbIndex > results.rapidAbaAfterRotate?.geomIndex,
+    'update_geometry must settle before set_thumbnail_data during rapid A -> B -> A'
+);
+assert.equal(
+    results.rapidAbaAfterRotate?.activeId,
+    'a-1',
+    `unexpected activeId: ${JSON.stringify(results.rapidAbaAfterRotate)}`
+);
+assert.equal(
+    results.rapidAbaAfterRotate?.autoInvert,
+    true,
+    `unexpected autoInvert: ${JSON.stringify(results.rapidAbaAfterRotate)}`
+);
+assert.equal(
+    results.rapidAbaAfterRotate?.proxyHasAnalyzedBase,
+    true,
+    `unexpected proxyHasAnalyzedBase: ${JSON.stringify(results.rapidAbaAfterRotate)}`
+);
+assert.equal(
+    results.rapidAbaAfterRotate?.canvasVisible,
+    true,
+    `unexpected canvasVisible: ${JSON.stringify(results.rapidAbaAfterRotate)}`
 );
 
 console.log('Develop Detail UI, tone curve editor and WebGL pass chain verified.');

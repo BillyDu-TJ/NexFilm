@@ -4042,10 +4042,12 @@ fn frame_needs_window_reanalysis(state: &PipelineState) -> bool {
     state.processing_report.analysis_window_rule < crate::app_state::DENSITY_WINDOW_RULE_VERSION
 }
 
-// Version 2 deliberately fingerprints only the Film Area. Earlier builds mixed
-// crop, rotation and perspective into this value, so saving a composition move
-// made an otherwise valid Auto Invert look unanalysed after the next proxy load.
-const ANALYSIS_GEOMETRY_FINGERPRINT_VERSION: u32 = 2;
+// Version 3 fingerprints the physical Film Area in canonical (un-flipped,
+// un-rotated) normalized sensor coordinates and vertex-order-independently,
+// while still ignoring crop and fine composition adjustments. Quarter turns and
+// flips that carry the Film Area quad with the pixels therefore keep the same
+// fingerprint instead of invalidating Auto Invert on the next frame switch.
+const ANALYSIS_GEOMETRY_FINGERPRINT_VERSION: u32 = 3;
 /// Records that their per-frame measurements were made with the analysis
 /// geometry coverage that includes Capture Corrected and complete Rolls.
 /// `PipelineProcessingReport::analysis_geometry_fingerprint` already existed in
@@ -4067,18 +4069,42 @@ fn required_analysis_geometry_rule(state: &PipelineState) -> u32 {
     }
 }
 
+fn unorient_normalized_point(point: [f32; 2], geom: &GeometryState) -> [f32; 2] {
+    let mut x = point[0];
+    let mut y = point[1];
+    if geom.flip_h {
+        x = 1.0 - x;
+    }
+    if geom.flip_v {
+        y = 1.0 - y;
+    }
+    match geom.rotate_90_count.rem_euclid(4) {
+        1 => [y, 1.0 - x],
+        2 => [1.0 - x, 1.0 - y],
+        3 => [1.0 - y, x],
+        _ => [x, y],
+    }
+}
+
+fn canonical_unoriented_calibration_points(geom: &GeometryState) -> Option<[[i32; 2]; 4]> {
+    let points = geom.calibration_points?;
+    let mut quantized = points.map(|point| {
+        let canonical = unorient_normalized_point(point, geom);
+        [
+            (canonical[0].clamp(0.0, 1.0) * 10_000.0).round() as i32,
+            (canonical[1].clamp(0.0, 1.0) * 10_000.0).round() as i32,
+        ]
+    });
+    quantized.sort_unstable();
+    Some(quantized)
+}
+
 fn analysis_geometry_fingerprint(geom: &GeometryState) -> String {
     fn mix(hash: &mut u64, bytes: &[u8]) {
         for byte in bytes {
             *hash ^= u64::from(*byte);
             *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-    }
-    fn mix_f32(hash: &mut u64, value: f32) {
-        // Canonicalize negative zero so an unchanged geometry cannot produce a
-        // second analysis merely because the sign bit was rewritten.
-        let bits = if value == 0.0 { 0 } else { value.to_bits() };
-        mix(hash, &bits.to_le_bytes());
     }
     fn mix_bool(hash: &mut u64, value: bool) {
         mix(hash, &[u8::from(value)]);
@@ -4088,6 +4114,38 @@ fn analysis_geometry_fingerprint(geom: &GeometryState) -> String {
         &mut hash,
         &ANALYSIS_GEOMETRY_FINGERPRINT_VERSION.to_le_bytes(),
     );
+    mix_bool(&mut hash, geom.calibration_confirmed);
+    match canonical_unoriented_calibration_points(geom) {
+        Some(points) => {
+            mix_bool(&mut hash, true);
+            for point in points {
+                mix(&mut hash, &point[0].to_le_bytes());
+                mix(&mut hash, &point[1].to_le_bytes());
+            }
+        }
+        None => mix_bool(&mut hash, false),
+    }
+    format!("v{ANALYSIS_GEOMETRY_FINGERPRINT_VERSION}-{hash:016x}")
+}
+
+/// Reconstruct the v2 oriented-coordinate Film Area fingerprint so persisted
+/// completed analyses created before v3 stay valid until migrated.
+fn legacy_analysis_geometry_fingerprint_v2(geom: &GeometryState) -> String {
+    fn mix(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn mix_f32(hash: &mut u64, value: f32) {
+        let bits = if value == 0.0 { 0 } else { value.to_bits() };
+        mix(hash, &bits.to_le_bytes());
+    }
+    fn mix_bool(hash: &mut u64, value: bool) {
+        mix(hash, &[u8::from(value)]);
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    mix(&mut hash, &2u32.to_le_bytes());
     mix_bool(&mut hash, geom.calibration_confirmed);
     match geom.calibration_points {
         Some(points) => {
@@ -4099,7 +4157,7 @@ fn analysis_geometry_fingerprint(geom: &GeometryState) -> String {
         }
         None => mix_bool(&mut hash, false),
     }
-    format!("v{ANALYSIS_GEOMETRY_FINGERPRINT_VERSION}-{hash:016x}")
+    format!("v2-{hash:016x}")
 }
 
 /// Reconstruct the pre-1.2.2 mixed fingerprint so a persisted completed
@@ -4177,6 +4235,7 @@ fn analysis_geometry_is_current(state: &PipelineState, geom: &GeometryState) -> 
         return false;
     }
     stored == &analysis_geometry_fingerprint(geom)
+        || stored == &legacy_analysis_geometry_fingerprint_v2(geom)
         || stored == &legacy_analysis_geometry_fingerprint_v1(geom)
 }
 
@@ -4196,24 +4255,84 @@ fn frame_needs_analysis_geometry_reanalysis(state: &PipelineState, geom: &Geomet
         && (!analysis_geometry_is_current(state, geom) || !analysis_geometry_rule_is_current(state))
 }
 
+fn calibration_quads_match_in_source(
+    previous: &GeometryState,
+    next: &GeometryState,
+    source_dimensions: Option<(u32, u32)>,
+) -> bool {
+    if previous.calibration_confirmed != next.calibration_confirmed
+        || previous.calibration_points.is_some() != next.calibration_points.is_some()
+    {
+        return false;
+    }
+    if analysis_geometry_fingerprint(previous) == analysis_geometry_fingerprint(next) {
+        return true;
+    }
+    let (Some(prev_points), Some(next_points), Some((source_width, source_height))) = (
+        previous.calibration_points,
+        next.calibration_points,
+        source_dimensions,
+    ) else {
+        return false;
+    };
+    if source_width == 0 || source_height == 0 || (previous.angle - next.angle).abs() <= 1.0e-4 {
+        return false;
+    }
+    const PERMUTATIONS: [[usize; 4]; 24] = [
+        [0, 1, 2, 3],
+        [0, 1, 3, 2],
+        [0, 2, 1, 3],
+        [0, 2, 3, 1],
+        [0, 3, 1, 2],
+        [0, 3, 2, 1],
+        [1, 0, 2, 3],
+        [1, 0, 3, 2],
+        [1, 2, 0, 3],
+        [1, 2, 3, 0],
+        [1, 3, 0, 2],
+        [1, 3, 2, 0],
+        [2, 0, 1, 3],
+        [2, 0, 3, 1],
+        [2, 1, 0, 3],
+        [2, 1, 3, 0],
+        [2, 3, 0, 1],
+        [2, 3, 1, 0],
+        [3, 0, 1, 2],
+        [3, 0, 2, 1],
+        [3, 1, 0, 2],
+        [3, 1, 2, 0],
+        [3, 2, 0, 1],
+        [3, 2, 1, 0],
+    ];
+    let prev_source = prev_points
+        .map(|point| map_oriented_uv_to_source(point, source_width, source_height, previous));
+    let next_source = next_points
+        .map(|point| map_oriented_uv_to_source(point, source_width, source_height, next));
+    PERMUTATIONS.iter().any(|perm| {
+        (0..4).all(|index| {
+            let left = prev_source[index];
+            let right = next_source[perm[index]];
+            (left[0] - right[0]).abs() <= 0.005 && (left[1] - right[1]).abs() <= 0.005
+        })
+    })
+}
+
 /// Persist the fact that a changed geometry invalidated this frame's base and
 /// display-window measurements. The geometry fingerprint itself stays at the
 /// last measured value so reopening the record still reports stale analysis.
-pub(crate) fn invalidate_analysis_if_geometry_changed(
+fn invalidate_analysis_if_geometry_changed_with_dimensions(
     state: &mut PipelineState,
     previous: &GeometryState,
     next: &GeometryState,
+    source_dimensions: Option<(u32, u32)>,
 ) -> bool {
     if !frame_uses_frame_wise_analysis_geometry(state) {
         return false;
     }
-    let previous_fingerprint = analysis_geometry_fingerprint(previous);
-    let next_fingerprint = analysis_geometry_fingerprint(next);
-    if previous_fingerprint == next_fingerprint {
-        if state.processing_report.analysis_geometry_fingerprint
-            == legacy_analysis_geometry_fingerprint_v1(previous)
-        {
-            state.processing_report.analysis_geometry_fingerprint = next_fingerprint;
+    if calibration_quads_match_in_source(previous, next, source_dimensions) {
+        if analysis_geometry_is_current(state, previous) {
+            state.processing_report.analysis_geometry_fingerprint =
+                analysis_geometry_fingerprint(next);
         }
         return false;
     }
@@ -4221,17 +4340,31 @@ pub(crate) fn invalidate_analysis_if_geometry_changed(
     true
 }
 
+pub(crate) fn invalidate_analysis_if_geometry_changed(
+    state: &mut PipelineState,
+    previous: &GeometryState,
+    next: &GeometryState,
+) -> bool {
+    invalidate_analysis_if_geometry_changed_with_dimensions(state, previous, next, None)
+}
+
 /// Keep the persisted and resolved analysis records in lockstep while a
-/// geometry edit is committed. Composition-only edits migrate an old v1
-/// fingerprint to the Film Area-only v2 value without invalidating the
-/// positive; a real Film Area change still invalidates both records.
-fn sync_analysis_state_after_geometry_change(
+/// geometry edit is committed. Composition-only edits migrate an old v1/v2
+/// fingerprint (or fine-angle-reanchored quad) to the current v3 value without
+/// invalidating the positive; a real Film Area change still invalidates both records.
+fn sync_analysis_state_after_geometry_change_with_dimensions(
     pipeline_state: &mut PipelineState,
     runtime_pipeline_state: Option<&mut PipelineState>,
     previous: &GeometryState,
     next: &GeometryState,
+    source_dimensions: Option<(u32, u32)>,
 ) -> bool {
-    let invalidated = invalidate_analysis_if_geometry_changed(pipeline_state, previous, next);
+    let invalidated = invalidate_analysis_if_geometry_changed_with_dimensions(
+        pipeline_state,
+        previous,
+        next,
+        source_dimensions,
+    );
     if let Some(runtime) = runtime_pipeline_state {
         if invalidated {
             runtime.processing_report.analysis_window_rule = 0;
@@ -4243,6 +4376,21 @@ fn sync_analysis_state_after_geometry_change(
         }
     }
     invalidated
+}
+
+fn sync_analysis_state_after_geometry_change(
+    pipeline_state: &mut PipelineState,
+    runtime_pipeline_state: Option<&mut PipelineState>,
+    previous: &GeometryState,
+    next: &GeometryState,
+) -> bool {
+    sync_analysis_state_after_geometry_change_with_dimensions(
+        pipeline_state,
+        runtime_pipeline_state,
+        previous,
+        next,
+        None,
+    )
 }
 
 fn pipeline_has_base(state: &PipelineState, base_color: &BaseColor) -> bool {
@@ -10761,7 +10909,7 @@ pub async fn prepare_proxy(
         file_path,
         roll_id,
         current_long_edge,
-        mut persisted_state,
+        initial_persisted_state,
         cached_resolution_key,
         has_prophoto_estimate,
         has_capture_corrected,
@@ -10799,6 +10947,7 @@ pub async fn prepare_proxy(
             ),
         )
     };
+    let mut persisted_state = initial_persisted_state.clone();
     let rolls = read_lock(&state.rolls).clone();
     let roll = rolls.iter().find(|roll| roll.roll_id == roll_id);
     if roll.is_none() {
@@ -11191,49 +11340,43 @@ pub async fn prepare_proxy(
             ),
         )
     };
-    clear_retired_legacy_domain(&mut final_state);
-    final_state.processing_report.input_domain = prepared.input_domain.clone();
-    let capture_fallback_reason = (contract == ProcessingContract::CaptureCorrectedV11)
-        .then_some(prepared.fallback_reason.as_deref())
-        .flatten();
-    extend_unique_fallback_reasons(
-        &mut final_state.processing_report,
-        proxy_additional_fallback_reasons(
+    apply_decode_provenance_to_state(
+        &mut final_state,
+        contract,
+        final_resolution.resolved_path,
+        &file_path,
+        &prepared.input_domain,
+        prepared.working_basis,
+        prepared.camera_to_display,
+        scanner_profile_bound,
+        scanner_profile_resolved,
+        prepared.fallback_reason.as_deref(),
+    );
+    let density_provenance = resolution_density_provenance(&final_resolution);
+    let loaded_long_edge = prepared.transport.width().max(prepared.transport.height());
+    let (retained_long_edge, pipeline_state) = {
+        let mut item = write_lock(&item_arc);
+        let reconciled = reconcile_prepared_proxy_state(
+            &item,
+            &initial_persisted_state,
+            &analysis_geometry,
+            roll,
+            &profiles,
+            &file_path,
+            contract,
+            use_smart_auto_compatibility_proxy,
+            final_state,
+            final_resolution_key,
+            density_provenance,
+            detected_base,
+            detected_highlight,
             &prepared.input_domain,
             prepared.working_basis,
             prepared.camera_to_display,
             scanner_profile_bound,
             scanner_profile_resolved,
-            capture_fallback_reason,
-        ),
-    );
-    // The positive of a camera-native working buffer is displayed through the
-    // matrix of the decode that produced it, everywhere it is rendered.
-    final_state.processing_report.camera_to_display = prepared.camera_to_display;
-    if final_resolution.resolved_path != ProcessingContract::LegacyV1
-        && tiff_smart_auto_input_is_estimated(&file_path)
-    {
-        // The pixels are usable but their source domain could only be assumed,
-        // so record it next to the other analysis provenance instead of
-        // silently treating the estimate as a measured input space.
-        let report = &mut final_state.processing_report;
-        if !report
-            .fallback_reasons
-            .iter()
-            .any(|reason| reason == "scanner_tiff_input_space_estimated")
-        {
-            report
-                .fallback_reasons
-                .push("scanner_tiff_input_space_estimated".to_string());
-        }
-        if report.fallback_reason.is_empty() {
-            report.fallback_reason = "scanner_tiff_input_space_estimated".to_string();
-        }
-    }
-    let density_provenance = resolution_density_provenance(&final_resolution);
-    let loaded_long_edge = prepared.transport.width().max(prepared.transport.height());
-    let (retained_long_edge, pipeline_state) = {
-        let mut item = write_lock(&item_arc);
+            prepared.fallback_reason.as_deref(),
+        );
         // Legacy and loose Smart Auto compatibility keep the historical
         // linear-sRGB u16 source; anchored Smart Auto and Capture Corrected
         // additionally retain their domain-typed f32 analysis source.
@@ -11243,13 +11386,14 @@ pub async fn prepare_proxy(
             .map(|image| image.width().max(image.height()))
             .unwrap_or(0);
         let resolution_changed =
-            item.runtime_pipeline_key.as_deref() != Some(final_resolution_key.as_str());
-        let missing_auxiliary = match contract {
+            item.runtime_pipeline_key.as_deref() != Some(reconciled.resolution_key.as_str());
+        let missing_auxiliary = match reconciled.contract {
             ProcessingContract::CaptureCorrectedV11 => item.relative_transmission_proxy.is_none(),
             ProcessingContract::SmartAutoProPhotoV11
             | ProcessingContract::RollBaseProPhotoV11
             | ProcessingContract::RollAnchoredProPhotoV11 => {
-                !use_smart_auto_compatibility_proxy && item.prophoto_estimate_proxy.is_none()
+                !reconciled.use_smart_auto_compatibility_proxy
+                    && item.prophoto_estimate_proxy.is_none()
             }
             _ => false,
         };
@@ -11265,25 +11409,30 @@ pub async fn prepare_proxy(
                 prepared.capture_corrected.map(|data| data.quality);
             item.pristine_proxy = None;
         }
-        item.runtime_frame_base = detected_base;
-        item.runtime_frame_highlight = detected_highlight;
+        item.runtime_frame_base = reconciled.frame_base;
+        item.runtime_frame_highlight = reconciled.frame_highlight;
         // The retired marker is never written back: the input class decides only
         // the input domain, and every frame keeps the shared density maths.
         clear_retired_legacy_domain(&mut item.pipeline_state);
-        item.pipeline_state.processing_report.input_domain =
-            final_state.processing_report.input_domain.clone();
+        item.pipeline_state.processing_report.input_domain = reconciled
+            .final_state
+            .processing_report
+            .input_domain
+            .clone();
         extend_unique_fallback_reasons(
             &mut item.pipeline_state.processing_report,
-            final_state
+            reconciled
+                .final_state
                 .processing_report
                 .fallback_reasons
                 .iter()
                 .cloned(),
         );
         item.pipeline_state.processing_report.camera_to_display =
-            final_state.processing_report.camera_to_display;
-        item.runtime_pipeline_state = Some(final_state);
-        item.runtime_density_provenance = Some(density_provenance);
+            reconciled.final_state.processing_report.camera_to_display;
+        let final_resolution_key = reconciled.resolution_key;
+        item.runtime_pipeline_state = Some(reconciled.final_state);
+        item.runtime_density_provenance = Some(reconciled.density_provenance);
         item.runtime_pipeline_key = Some(final_resolution_key);
         // A base copied from another frame is a place-holder. This frame now
         // has its own pixels, so measure the film on them instead of printing
@@ -11301,6 +11450,159 @@ pub async fn prepare_proxy(
         long_edge: retained_long_edge,
         pipeline_state,
     })
+}
+
+struct ReconciledPreparedProxy {
+    final_state: PipelineState,
+    resolution_key: String,
+    density_provenance: crate::app_state::DensityAnchorProvenance,
+    contract: ProcessingContract,
+    use_smart_auto_compatibility_proxy: bool,
+    frame_base: Option<[f32; 3]>,
+    frame_highlight: Option<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_decode_provenance_to_state(
+    state: &mut PipelineState,
+    contract: ProcessingContract,
+    resolved_path: ProcessingContract,
+    file_path: &str,
+    input_domain: &InputDomainRecord,
+    working_basis: WorkingBasis,
+    camera_to_display: Option<[f32; 9]>,
+    scanner_profile_bound: bool,
+    scanner_profile_resolved: bool,
+    fallback_reason: Option<&str>,
+) {
+    clear_retired_legacy_domain(state);
+    state.processing_report.input_domain = input_domain.clone();
+    let capture_fallback_reason = (contract == ProcessingContract::CaptureCorrectedV11)
+        .then_some(fallback_reason)
+        .flatten();
+    extend_unique_fallback_reasons(
+        &mut state.processing_report,
+        proxy_additional_fallback_reasons(
+            input_domain,
+            working_basis,
+            camera_to_display,
+            scanner_profile_bound,
+            scanner_profile_resolved,
+            capture_fallback_reason,
+        ),
+    );
+    // The positive of a camera-native working buffer is displayed through the
+    // matrix of the decode that produced it, everywhere it is rendered.
+    state.processing_report.camera_to_display = camera_to_display;
+    if resolved_path != ProcessingContract::LegacyV1
+        && tiff_smart_auto_input_is_estimated(file_path)
+    {
+        // The pixels are usable but their source domain could only be assumed,
+        // so record it next to the other analysis provenance instead of
+        // silently treating the estimate as a measured input space.
+        let report = &mut state.processing_report;
+        if !report
+            .fallback_reasons
+            .iter()
+            .any(|reason| reason == "scanner_tiff_input_space_estimated")
+        {
+            report
+                .fallback_reasons
+                .push("scanner_tiff_input_space_estimated".to_string());
+        }
+        if report.fallback_reason.is_empty() {
+            report.fallback_reason = "scanner_tiff_input_space_estimated".to_string();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_prepared_proxy_state(
+    item: &crate::app_state::FilmItem,
+    initial_persisted_state: &PipelineState,
+    analysis_geometry: &GeometryState,
+    roll: Option<&crate::app_state::Roll>,
+    profiles: &[CalibrationProfileView],
+    file_path: &str,
+    default_contract: ProcessingContract,
+    default_use_compat: bool,
+    default_final_state: PipelineState,
+    default_resolution_key: String,
+    default_density_provenance: crate::app_state::DensityAnchorProvenance,
+    detected_base: Option<[f32; 3]>,
+    detected_highlight: Option<f32>,
+    input_domain: &InputDomainRecord,
+    working_basis: WorkingBasis,
+    camera_to_display: Option<[f32; 9]>,
+    scanner_profile_bound: bool,
+    scanner_profile_resolved: bool,
+    fallback_reason: Option<&str>,
+) -> ReconciledPreparedProxy {
+    let state_changed_during_decode =
+        item.pipeline_state != *initial_persisted_state || item.geom != *analysis_geometry;
+    if !state_changed_during_decode {
+        return ReconciledPreparedProxy {
+            final_state: default_final_state,
+            resolution_key: default_resolution_key,
+            density_provenance: default_density_provenance,
+            contract: default_contract,
+            use_smart_auto_compatibility_proxy: default_use_compat,
+            frame_base: detected_base,
+            frame_highlight: detected_highlight,
+        };
+    }
+
+    let latest_resolution = resolve_image_pipeline(
+        &item.pipeline_state,
+        roll,
+        profiles,
+        file_path,
+        fallback_reason.map(str::to_string),
+    );
+    let latest_contract = latest_resolution.resolved_path;
+    let latest_use_compat = latest_contract == ProcessingContract::SmartAutoProPhotoV11
+        && is_smart_auto_compatibility(&item.pipeline_state);
+    let latest_resolution_key = proxy_runtime_key(
+        &resolution_key(&latest_resolution),
+        latest_use_compat,
+        &item.geom,
+    );
+    let latest_density_provenance = resolution_density_provenance(&latest_resolution);
+    let (effective_base, effective_highlight) = if item.geom != *analysis_geometry {
+        (item.runtime_frame_base, item.runtime_frame_highlight)
+    } else {
+        (
+            item.runtime_frame_base.or(detected_base),
+            item.runtime_frame_highlight.or(detected_highlight),
+        )
+    };
+    let mut latest_final_state = state_from_resolution_with_frame_base(
+        &item.pipeline_state,
+        &latest_resolution,
+        effective_base,
+        effective_highlight,
+    );
+    apply_decode_provenance_to_state(
+        &mut latest_final_state,
+        latest_contract,
+        latest_resolution.resolved_path,
+        file_path,
+        input_domain,
+        working_basis,
+        camera_to_display,
+        scanner_profile_bound,
+        scanner_profile_resolved,
+        fallback_reason,
+    );
+    ReconciledPreparedProxy {
+        final_state: latest_final_state,
+        resolution_key: latest_resolution_key,
+        density_provenance: latest_density_provenance,
+        contract: latest_contract,
+        use_smart_auto_compatibility_proxy: latest_use_compat,
+        frame_base: effective_base,
+        frame_highlight: effective_highlight,
+    }
 }
 
 #[tauri::command]
@@ -12778,13 +13080,23 @@ pub async fn update_geometry(
         ensure_current_development_generation(&epoch, generation)?;
         let previous_geom = item.geom.clone();
         let framing_changed = geometry_framing_changed(&item.geom, &geom);
+        let source_dimensions = item
+            .proxy_image
+            .as_ref()
+            .map(|image| image.dimensions())
+            .or_else(|| {
+                item.prophoto_estimate_proxy
+                    .as_ref()
+                    .map(|image| image.dimensions())
+            });
         let mut next_pipeline = item.pipeline_state.clone();
         let mut next_runtime = item.runtime_pipeline_state.clone();
-        let invalidated = sync_analysis_state_after_geometry_change(
+        let invalidated = sync_analysis_state_after_geometry_change_with_dimensions(
             &mut next_pipeline,
             next_runtime.as_mut(),
             &previous_geom,
             &geom,
+            source_dimensions,
         );
         // Geometry and the analysis state that depends on it form one record.
         // A single transaction keeps a failed write from leaving new geometry
@@ -22198,15 +22510,15 @@ mod import_contract_tests {
         invalidate_analysis_if_geometry_changed, is_better_preview_edge, is_dng_extension,
         is_lightweight_direct_preview, is_noritsu_rendered_image, is_raw_extension,
         is_scanner_fff_tiff, is_smart_auto_compatibility, is_tiff_extension, jpeg_dimensions,
-        legacy_analysis_geometry_fingerprint_v1, libraw_decode_error_message,
-        linear_srgb_u16_to_prophoto_f32, linearize_scanner_fff, measure_roll_highlight_frames,
-        persist_import_batch, pipeline_base_density, pipeline_has_base, point_in_film_area,
-        prepare_content_render_limits, preserve_smart_auto_content_span,
-        prophoto_estimate_to_transport_proxy, raw_decode_failure_hint, read_classic_tiff_directory,
-        reference_density_extreme, render_f32_shader_equivalent, render_shader_equivalent,
-        resolve_direct_encoded_space, resolve_input_domain, rgb16_image_from_bytes,
-        roll_density_mapping_with_frame_base, roll_physical_density_span,
-        sample_reference_frame_path, sampled_frame_paths_from_anchors,
+        legacy_analysis_geometry_fingerprint_v1, legacy_analysis_geometry_fingerprint_v2,
+        libraw_decode_error_message, linear_srgb_u16_to_prophoto_f32, linearize_scanner_fff,
+        measure_roll_highlight_frames, persist_import_batch, pipeline_base_density,
+        pipeline_has_base, point_in_film_area, prepare_content_render_limits,
+        preserve_smart_auto_content_span, prophoto_estimate_to_transport_proxy,
+        raw_decode_failure_hint, read_classic_tiff_directory, reference_density_extreme,
+        render_f32_shader_equivalent, render_shader_equivalent, resolve_direct_encoded_space,
+        resolve_input_domain, rgb16_image_from_bytes, roll_density_mapping_with_frame_base,
+        roll_physical_density_span, sample_reference_frame_path, sampled_frame_paths_from_anchors,
         share_smart_auto_density_scale, smart_auto_working_basis, srgb_proxy_u16_to_prophoto_f32,
         suppress_raw_density_chroma_noise, tiff_smart_auto_input_is_estimated,
         trim_density_endpoints, write_linear_dng_export, AutoColorLimits, DecodeMode,
@@ -32199,6 +32511,66 @@ mod import_contract_tests {
         ));
     }
 
+    fn transform_point_quarter_turn(point: [f32; 2], clockwise: bool) -> [f32; 2] {
+        if clockwise {
+            [1.0 - point[1], point[0]]
+        } else {
+            [point[1], 1.0 - point[0]]
+        }
+    }
+
+    fn transform_point_flip(point: [f32; 2], flip_h: bool, flip_v: bool) -> [f32; 2] {
+        [
+            if flip_h { 1.0 - point[0] } else { point[0] },
+            if flip_v { 1.0 - point[1] } else { point[1] },
+        ]
+    }
+
+    fn reorder_test_quad(
+        points: [[f32; 2]; 4],
+        transform: impl Fn([f32; 2]) -> [f32; 2],
+    ) -> [[f32; 2]; 4] {
+        let canonical = [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut reordered = [[0.0f32; 2]; 4];
+        for (index, corner) in canonical.iter().enumerate() {
+            let destination = transform(*corner);
+            let target_index = canonical
+                .iter()
+                .position(|candidate| {
+                    (candidate[0] - destination[0]).abs() < 1e-6
+                        && (candidate[1] - destination[1]).abs() < 1e-6
+                })
+                .expect("unit quad corner maps to a canonical corner");
+            reordered[target_index] = transform(points[index]);
+        }
+        reordered
+    }
+
+    fn apply_ui_quarter_turn(geom: &mut GeometryState, clockwise: bool) {
+        let mirror_parity = if geom.flip_h != geom.flip_v { -1 } else { 1 };
+        let delta = if clockwise { 1 } else { -1 };
+        geom.rotate_90_count += delta * mirror_parity;
+        if let Some(points) = geom.calibration_points {
+            geom.calibration_points = Some(reorder_test_quad(points, |point| {
+                transform_point_quarter_turn(point, clockwise)
+            }));
+        }
+    }
+
+    fn apply_ui_flip(geom: &mut GeometryState, flip_h: bool, flip_v: bool) {
+        if flip_h {
+            geom.flip_h = !geom.flip_h;
+        }
+        if flip_v {
+            geom.flip_v = !geom.flip_v;
+        }
+        if let Some(points) = geom.calibration_points {
+            geom.calibration_points = Some(reorder_test_quad(points, |point| {
+                transform_point_flip(point, flip_h, flip_v)
+            }));
+        }
+    }
+
     #[test]
     fn analysis_fingerprint_tracks_only_the_film_area() {
         let film_area = analysis_geometry(0.10);
@@ -32210,9 +32582,8 @@ mod import_contract_tests {
             height: 0.72,
         };
         composed.angle = 2.75;
-        composed.rotate_90_count = 3;
-        composed.flip_h = true;
-        composed.flip_v = true;
+        apply_ui_quarter_turn(&mut composed, false);
+        apply_ui_flip(&mut composed, true, true);
         composed.perspective_vertical = 18.0;
         composed.perspective_horizontal = -12.0;
         composed.perspective_aspect = 9.0;
@@ -32221,6 +32592,13 @@ mod import_contract_tests {
         assert_eq!(
             analysis_geometry_fingerprint(&film_area),
             analysis_geometry_fingerprint(&composed)
+        );
+
+        let mut mismatching_rotation = film_area.clone();
+        mismatching_rotation.rotate_90_count = 3;
+        assert_ne!(
+            analysis_geometry_fingerprint(&film_area),
+            analysis_geometry_fingerprint(&mismatching_rotation)
         );
 
         composed.calibration_points = analysis_geometry(0.55).calibration_points;
@@ -32241,7 +32619,8 @@ mod import_contract_tests {
             height: 0.70,
         };
         composed.angle = 1.25;
-        composed.rotate_90_count = 2;
+        apply_ui_quarter_turn(&mut composed, true);
+        apply_ui_quarter_turn(&mut composed, true);
         composed.perspective_horizontal = -7.0;
 
         let base = base_color_from_density([0.19, 0.27, 0.34]);
@@ -32292,8 +32671,8 @@ mod import_contract_tests {
             height: 0.74,
         };
         composed.angle = 1.7;
-        composed.rotate_90_count = 1;
-        composed.flip_h = true;
+        apply_ui_quarter_turn(&mut composed, true);
+        apply_ui_flip(&mut composed, true, false);
         composed.perspective_vertical = 8.5;
         composed.perspective_horizontal = -6.0;
         composed.perspective_scale = 1.2;
@@ -32487,7 +32866,7 @@ mod import_contract_tests {
             height: 0.62,
         };
         composed.angle = -1.8;
-        composed.rotate_90_count = 1;
+        apply_ui_quarter_turn(&mut composed, true);
         composed.perspective_vertical = 11.0;
         composed.lens_distortion = -4.0;
 
@@ -32514,6 +32893,231 @@ mod import_contract_tests {
         ));
         assert!(!super::resolution_upgrade_preserves_analysis(
             2560, 4096, false
+        ));
+    }
+
+    #[test]
+    fn quarter_turns_flips_and_fine_angle_preserve_analyzed_positive_across_switches() {
+        let initial = GeometryState {
+            calibration_points: Some([[0.08, 0.14], [0.89, 0.11], [0.91, 0.86], [0.06, 0.88]]),
+            calibration_confirmed: true,
+            ..GeometryState::default()
+        };
+        let base = base_color_from_density([0.20, 0.28, 0.36]);
+        let proxy = ImageBuffer::from_pixel(1200, 800, Rgb([24_000u16; 3]));
+
+        // Simulate a v2 persisted analyzed state rotated CCW and flipped in the UI.
+        let mut state = PipelineState::smart_auto();
+        state.processing_report.base_source = "detected_film_base".to_string();
+        state.processing_report.analysis_data_domain = "linear_prophoto_estimate".to_string();
+        state.processing_report.analysis_window_rule =
+            crate::app_state::DENSITY_WINDOW_RULE_VERSION;
+        state.processing_report.analysis_geometry_fingerprint =
+            legacy_analysis_geometry_fingerprint_v2(&initial);
+        state.processing_report.analysis_geometry_rule = super::ANALYSIS_GEOMETRY_RULE_VERSION;
+        let mut runtime = state.clone();
+
+        let mut step1_ccw = initial.clone();
+        apply_ui_quarter_turn(&mut step1_ccw, false);
+        assert_eq!(
+            analysis_geometry_fingerprint(&initial),
+            analysis_geometry_fingerprint(&step1_ccw)
+        );
+        assert!(
+            !super::sync_analysis_state_after_geometry_change_with_dimensions(
+                &mut state,
+                Some(&mut runtime),
+                &initial,
+                &step1_ccw,
+                Some(proxy.dimensions()),
+            )
+        );
+        assert_eq!(
+            state.processing_report.analysis_window_rule,
+            crate::app_state::DENSITY_WINDOW_RULE_VERSION
+        );
+        assert!(super::pipeline_base_analysis_complete(
+            &state, &base, &step1_ccw
+        ));
+        let response = build_response_buffer_from_proxy_with_state(
+            &proxy, &base, &runtime, &step1_ccw, None, true,
+        );
+        assert_eq!(
+            u32::from_le_bytes(response[24..28].try_into().unwrap()) & 1,
+            1
+        );
+
+        // Chained Flip H -> Rotate CW -> Rotate CCW -> Flip V preserves fingerprint & positive.
+        let mut chained = step1_ccw.clone();
+        apply_ui_flip(&mut chained, true, false);
+        assert_eq!(
+            analysis_geometry_fingerprint(&initial),
+            analysis_geometry_fingerprint(&chained)
+        );
+        apply_ui_quarter_turn(&mut chained, true);
+        assert_eq!(
+            analysis_geometry_fingerprint(&initial),
+            analysis_geometry_fingerprint(&chained)
+        );
+        apply_ui_quarter_turn(&mut chained, false);
+        assert_eq!(
+            analysis_geometry_fingerprint(&initial),
+            analysis_geometry_fingerprint(&chained)
+        );
+        apply_ui_flip(&mut chained, false, true);
+        assert_eq!(
+            analysis_geometry_fingerprint(&initial),
+            analysis_geometry_fingerprint(&chained)
+        );
+        assert!(
+            !super::sync_analysis_state_after_geometry_change_with_dimensions(
+                &mut state,
+                Some(&mut runtime),
+                &step1_ccw,
+                &chained,
+                Some(proxy.dimensions()),
+            )
+        );
+        assert!(super::pipeline_base_analysis_complete(
+            &runtime, &base, &chained
+        ));
+
+        // Fine rotation re-anchors calibration points in source coordinates;
+        // verify update_geometry with source dimensions preserves analyzed state.
+        let mut fine_rotated = chained.clone();
+        fine_rotated.angle = 3.5;
+        let (width, height) = proxy.dimensions();
+        let source_quad = chained
+            .calibration_points
+            .unwrap()
+            .map(|pt| super::map_oriented_uv_to_source(pt, width, height, &chained));
+        let layout = super::rotation_layout(width as f32, height as f32, fine_rotated.angle);
+        let oriented = super::oriented_image_dimensions(width, height, &fine_rotated);
+        let angle_rad = fine_rotated.angle.to_radians();
+        let (sin_a, cos_a) = (angle_rad.sin(), angle_rad.cos());
+        let turns = fine_rotated.rotate_90_count.rem_euclid(4);
+        let reanchored = source_quad.map(|src| {
+            let sx = src[0] * width as f32;
+            let sy = src[1] * height as f32;
+            let dx = sx + layout.source_offset_x - layout.diagonal / 2.0;
+            let dy = sy + layout.source_offset_y - layout.diagonal / 2.0;
+            let rotated_x = cos_a * dx - sin_a * dy + layout.diagonal / 2.0 - layout.crop_offset_x;
+            let rotated_y = sin_a * dx + cos_a * dy + layout.diagonal / 2.0 - layout.crop_offset_y;
+            let (mut ox, mut oy) = match turns {
+                1 => (layout.height - rotated_y, rotated_x),
+                2 => (layout.width - rotated_x, layout.height - rotated_y),
+                3 => (rotated_y, layout.width - rotated_x),
+                _ => (rotated_x, rotated_y),
+            };
+            if fine_rotated.flip_h {
+                ox = oriented.0 as f32 - ox;
+            }
+            if fine_rotated.flip_v {
+                oy = oriented.1 as f32 - oy;
+            }
+            [ox / oriented.0 as f32, oy / oriented.1 as f32]
+        });
+        fine_rotated.calibration_points = Some(reanchored);
+        assert!(
+            !super::sync_analysis_state_after_geometry_change_with_dimensions(
+                &mut state,
+                Some(&mut runtime),
+                &chained,
+                &fine_rotated,
+                Some(proxy.dimensions()),
+            )
+        );
+        assert!(super::pipeline_base_analysis_complete(
+            &runtime,
+            &base,
+            &fine_rotated
+        ));
+    }
+
+    #[test]
+    fn prepare_proxy_reconciliation_preserves_concurrent_analysis_and_geometry_updates() {
+        let initial_state = PipelineState::smart_auto();
+        let initial_geom = analysis_geometry(0.10);
+        let mut analyzed_state = initial_state.clone();
+        analyzed_state.processing_report.base_source = "detected_film_base".to_string();
+        analyzed_state.processing_report.analysis_data_domain =
+            "linear_prophoto_estimate".to_string();
+        analyzed_state.processing_report.analysis_window_rule =
+            crate::app_state::DENSITY_WINDOW_RULE_VERSION;
+        analyzed_state
+            .processing_report
+            .analysis_geometry_fingerprint = analysis_geometry_fingerprint(&initial_geom);
+        analyzed_state.processing_report.analysis_geometry_rule =
+            super::ANALYSIS_GEOMETRY_RULE_VERSION;
+
+        let mut rotated_geom = initial_geom.clone();
+        apply_ui_quarter_turn(&mut rotated_geom, false);
+
+        let item = FilmItem {
+            id: "concurrent-reconcile".to_string(),
+            roll_id: "LOOSE_DEFAULT".to_string(),
+            file_path: "target/concurrent.nef".to_string(),
+            embedded_thumbnail_base64: String::new(),
+            rendered_thumbnail_base64: Some("rendered".to_string()),
+            original_proxy: None,
+            proxy_image: None,
+            prophoto_estimate_proxy: None,
+            relative_transmission_proxy: None,
+            relative_transmission_quality: None,
+            pristine_proxy: None,
+            base_color: base_color_from_density([0.21, 0.29, 0.37]),
+            runtime_pipeline_state: None,
+            runtime_density_provenance: None,
+            runtime_pipeline_key: None,
+            runtime_frame_base: Some([0.21, 0.29, 0.37]),
+            runtime_frame_highlight: Some(0.85),
+            pipeline_state: analyzed_state.clone(),
+            params: TuningParams::default(),
+            geom: rotated_geom.clone(),
+            is_loose: true,
+            in_library: true,
+        };
+
+        let stale_final = PipelineState::smart_auto();
+        let input_domain = resolve_input_domain(&item.file_path, None);
+        let reconciled = super::reconcile_prepared_proxy_state(
+            &item,
+            &initial_state,
+            &initial_geom,
+            None,
+            &[],
+            &item.file_path,
+            ProcessingContract::SmartAutoProPhotoV11,
+            false,
+            stale_final,
+            "stale".to_string(),
+            super::resolution_density_provenance(&resolve_pipeline(&PipelineResolverInput {
+                persisted_contract: initial_state.contract,
+                roll_profile_id: None,
+                profile: None,
+                image_kind: PipelineImageKind::DirectRgb,
+                density_anchors: initial_state.density_anchors.clone(),
+                raw_decode_version: RAW_DECODE_VERSION,
+                working_basis: Default::default(),
+                runtime_failure: None,
+            })),
+            None,
+            None,
+            &input_domain,
+            crate::app_state::WorkingBasis::ProPhotoEstimate,
+            None,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(
+            reconciled.final_state.processing_report.base_source,
+            "detected_film_base"
+        );
+        assert!(super::pipeline_base_analysis_complete(
+            &reconciled.final_state,
+            &item.base_color,
+            &rotated_geom
         ));
     }
 
