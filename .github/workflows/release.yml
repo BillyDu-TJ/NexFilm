@@ -13,11 +13,13 @@ permissions:
   contents: write
 
 jobs:
-  # 第一步：统一验证代码（在 Linux 上跑最快，验证成功才打包）
+  # 第一步：统一验证代码（验证成功才打包）
   verify:
     name: Verify source code
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
 
     steps:
       - name: Check out repository
@@ -26,9 +28,7 @@ jobs:
           lfs: true
 
       - name: Install macOS build dependencies
-        run: |
-          brew update
-          brew install pkg-config libraw # 👈 关键修复 2：安装 0.22+ 版本的 LibRaw 供测试使用
+        run: brew install pkg-config libraw
 
       - name: Install Node.js LTS
         uses: actions/setup-node@v4
