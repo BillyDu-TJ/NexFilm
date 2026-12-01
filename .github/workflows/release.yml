@@ -125,6 +125,49 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
+      - name: Prepare NSIS Tauri utils
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.6.1/nsis_tauri_utils.zip'
+          $expectedZip = '83AEDE92017AC290A7F2BD606B01950CAB2C0E88093D5F2DC9D2AE83BD94DB96'
+          $cacheDir = Join-Path $env:LOCALAPPDATA 'tauri\NSIS-plugins\nsis_tauri_utils-0.6.1'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'nsis_tauri_utils.zip'
+          $downloaded = $false
+          for ($attempt = 1; $attempt -le 5; $attempt++) {
+            try {
+              $cacheBust = [guid]::NewGuid().ToString('N')
+              Invoke-WebRequest -Uri "${url}?cacheBust=$cacheBust" -OutFile $zipPath -UseBasicParsing -Headers @{ 'Cache-Control' = 'no-cache' }
+              $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+              if ($actual -eq $expectedZip) {
+                $downloaded = $true
+                break
+              }
+              Write-Warning "NSIS helper download attempt $attempt returned SHA256 $actual"
+            } catch {
+              Write-Warning "NSIS helper download attempt $attempt failed: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds (5 * $attempt)
+          }
+          if (-not $downloaded) {
+            throw 'Could not download a valid NSIS Tauri helper archive after 5 attempts.'
+          }
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $cacheDir -Force
+          $expectedDlls = @{
+            'Plugins\x86-unicode\nsis_tauri_utils.dll' = 'FC918620B9B0CF5166BF2D341E961C60A10B27161F668225E6BFF41E5371A8B9'
+            'Plugins\x86-ansi\nsis_tauri_utils.dll' = 'F4987CF181A1B52DCDCE0FC0CE5E1674BEE9B6D10BDA9BFD69E136B36D517014'
+            'Plugins\amd64-unicode\nsis_tauri_utils.dll' = '5DC24F5CEB783D7E90BFBE62548CFBB059B1CB9AD7618CBDBFA28FA5D3B992D6'
+          }
+          foreach ($entry in $expectedDlls.GetEnumerator()) {
+            $dll = Join-Path $cacheDir $entry.Key
+            $actual = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
+            if ($actual -ne $entry.Value) {
+              throw "NSIS helper hash mismatch for $($entry.Key): $actual"
+            }
+          }
+
       - name: Build Installer and Publish Release
         uses: tauri-apps/tauri-action@v0
         env:
