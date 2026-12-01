@@ -15674,9 +15674,10 @@ mod export_name_tests {
     #[test]
     fn export_name_allows_braces_from_metadata_without_replacing_them() {
         let roll = named_roll();
+        let source_path = std::path::Path::new("scans").join("photo_{Seq}.dng");
         let name = render_export_name(
             "{Original}_{Camera}_{Film}",
-            "C:\\scans\\photo_{Seq}.dng",
+            source_path.to_string_lossy().as_ref(),
             Some(&roll),
             7,
         )
