@@ -1,5 +1,74 @@
 [
   {
+    "id": 465090528,
+    "tag_name": "v1.2.2",
+    "name": "NexFilm v1.2.2",
+    "html_url": "https://github.com/BillyDu-TJ/NexFilm/releases/tag/v1.2.2",
+    "published_at": "2026-12-01T16:54:57Z",
+    "created_at": "2026-12-01T16:34:13Z",
+    "draft": false,
+    "prerelease": false,
+    "body": "NexFilm v1.2.2 正式版。\n\n这次更新重点改善了稳定性、导入和日常修图体验。\n\n### 主要更新\n- **应用内更新**：从下一版开始，可以直接在应用里检查并安装更新；安装前会自动备份数据。\n- **更稳定的修图**：旋转、翻转或快速切换照片时，不再出现预览空白、卡住或反相状态丢失。\n- **更可靠的导入与归档**：批量导入不再漏图；照片换位置后可以整卷重新定位，原有调整会保留。\n- **更清晰的预览与导出**：改善预览清晰度，并修复部分导出尺寸、联系表排版和高质量扫描件显示异常。\n- **其他修复**：日期选择器不再漏掉最后一行日历，若干日常使用中的小问题也已修正。\n\n### 升级提示\n- `v1.2.1` 及更早版本需要手动安装一次 `v1.2.2`；从下一版开始可在应用内更新。\n\n### 已知限制\n- 硬件校正功能仍为实验性。\n- 超大扫描文件导出会占用较多内存；Nikon HE/HE* 压缩的 NEF 暂不支持，请改用标准或无损 NEF，或先转换为其他格式。\n\n### 📥 下载指南 (Download)\n- **Windows 用户**：请下载包含 `nsis` 和 `x86_64` 的 `.exe` 安装程序。\n- **Mac (Apple Silicon)**：请下载包含 `aarch64` 的 `.dmg`。\n- **Mac (Intel)**：请下载包含 `x86_64` 的 `.dmg`。\n\n⚠️ *Note: Mac 安装包暂未签名，如提示“文件损坏”，请在终端运行 `xattr -cr \"/Applications/NexFilm Engine.app\"`。*",
+    "assets": [
+      {
+        "id": 818585468,
+        "name": "NexFilm.Engine_1.2.2_aarch64.dmg",
+        "size": 12601595,
+        "browser_download_url": "https://github.com/BillyDu-TJ/NexFilm/releases/download/v1.2.2/NexFilm.Engine_1.2.2_aarch64.dmg",
+        "digest": "sha256:bc6d36608a3c37efbe1cf3b134717f430b879038b5624eb29ca8814d36493aac"
+      },
+      {
+        "id": 818604921,
+        "name": "NexFilm.Engine_1.2.2_x64-setup.exe",
+        "size": 8872732,
+        "browser_download_url": "https://github.com/BillyDu-TJ/NexFilm/releases/download/v1.2.2/NexFilm.Engine_1.2.2_x64-setup.exe",
+        "digest": "sha256:eff0f70cb56874e5fd157a664941df30e81935c72edb5c2c9d2c8b6cbad6f912"
+      },
+      {
+        "id": 818605028,
+        "name": "NexFilm.Engine_1.2.2_x64-setup.exe.sig",
+        "size": 444,
+        "browser_download_url": "https://github.com/BillyDu-TJ/NexFilm/releases/download/v1.2.2/NexFilm.Engine_1.2.2_x64-setup.exe.sig",
+        "digest": "sha256:ebc78a281d792a46ae4d5dc61e3575308e53afc1faf91f41408ea6b5dec6d8af"
+      },
+      {
+        "id": 818615745,
+        "name": "NexFilm.Engine_1.2.2_x64.dmg",
+        "size": 13136197,
+        "browser_download_url": "https://github.com/BillyDu-TJ/NexFilm/releases/download/v1.2.2/NexFilm.Engine_1.2.2_x64.dmg",
+        "digest": "sha256:d988a35f59738112decfbd378d6fd8ad2e4b024c88e28a198ed10e35e2b22782"
+      },
+      {
+        "id": 818585571,
+        "name": "NexFilm.Engine_aarch64.app.tar.gz",
+        "size": 13014477,
+        "browser_download_url": "https://github.com/BillyDu-TJ/NexFilm/releases/download/v1.2.2/NexFilm.Engine_aarch64.app.tar.gz",
+        "digest": "sha256:a8cc4cceeb6de9cad0ca39ba02e4a3dfc7beea4a795e10c22d20b9efdf5608ef"
+      },
+      {
+        "id": 818585675,
+        "name": "NexFilm.Engine_aarch64.app.tar.gz.sig",
+        "size": 432,
+        "browser_download_url": "https://github.com/BillyDu-TJ/NexFilm/releases/download/v1.2.2/NexFilm.Engine_aarch64.app.tar.gz.sig",
+        "digest": "sha256:79bf22c2e88e041d7bb46a0caa8838cfcad0d27ed3af91886d109cac4d22eb73"
+      },
+      {
+        "id": 818615884,
+        "name": "NexFilm.Engine_x64.app.tar.gz",
+        "size": 13415113,
+        "browser_download_url": "https://github.com/BillyDu-TJ/NexFilm/releases/download/v1.2.2/NexFilm.Engine_x64.app.tar.gz",
+        "digest": "sha256:dff7052ed77f36c67520e0d7a3c504274e749cfcc2228ed75d2c2569b46161c0"
+      },
+      {
+        "id": 818616037,
+        "name": "NexFilm.Engine_x64.app.tar.gz.sig",
+        "size": 432,
+        "browser_download_url": "https://github.com/BillyDu-TJ/NexFilm/releases/download/v1.2.2/NexFilm.Engine_x64.app.tar.gz.sig",
+        "digest": "sha256:83148acc8798d7421f8c29c5e7b6440d782ae9187eae1b36b818bb0633053bb8"
+      }
+    ]
+  },
+  {
     "id": 393803345,
     "tag_name": "v1.1.0",
     "name": "NexFilm v1.1.0",
