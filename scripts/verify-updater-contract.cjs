@@ -18,9 +18,9 @@ const mainJs = read('ui/main.js');
 const workflow = read('.github/workflows/release.yml');
 const mirrorScript = read('scripts/sync-release-to-r2.mjs');
 
-assert.match(cargo, /^version = "1\.2\.2"$/m);
-assert.match(lock, /name = "nexfilm_engine"\r?\nversion = "1\.2\.2"/);
-assert.equal(config.version, '1.2.2');
+assert.match(cargo, /^version = "1\.2\.3"$/m);
+assert.match(lock, /name = "nexfilm_engine"\r?\nversion = "1\.2\.3"/);
+assert.equal(config.version, '1.2.3');
 assert.equal(config.bundle.createUpdaterArtifacts, true);
 assert.equal(config.bundle.windows.nsis.installMode, 'currentUser');
 assert.equal(config.plugins.updater.windows.installMode, 'passive');

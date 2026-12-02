@@ -1001,6 +1001,28 @@ fn decode_scanner_fff_tiff_page(
             ImageBuffer::from_raw(width, height, rgb)
                 .ok_or_else(|| "Cannot construct scanner FFF RGB16 image".to_string())
         }
+        (ColorType::Gray(16), DecodingResult::U16(samples)) => {
+            if samples.len() != pixel_count {
+                return Err("Scanner FFF returned an invalid Gray16 buffer".into());
+            }
+            let rgb = samples
+                .par_iter()
+                .flat_map_iter(|sample| [*sample; 3])
+                .collect();
+            ImageBuffer::from_raw(width, height, rgb)
+                .ok_or_else(|| "Cannot construct scanner FFF RGB16 image".to_string())
+        }
+        (ColorType::Gray(8), DecodingResult::U8(samples)) => {
+            if samples.len() != pixel_count {
+                return Err("Scanner FFF returned an invalid Gray8 buffer".into());
+            }
+            let rgb = samples
+                .par_iter()
+                .flat_map_iter(|sample| [u16::from(*sample) * 257; 3])
+                .collect();
+            ImageBuffer::from_raw(width, height, rgb)
+                .ok_or_else(|| "Cannot construct scanner FFF RGB16 image".to_string())
+        }
         (unsupported, _) => Err(format!(
             "Unsupported scanner FFF page format: {unsupported:?}"
         )),
@@ -1319,8 +1341,8 @@ fn read_classic_tiff_directory_impl(
         .collect::<Result<Vec<_>, _>>()?;
     let compression =
         u16::try_from(first(values(259)?, 1)).map_err(|_| "Invalid TIFF compression")?;
-    let photometric =
-        u16::try_from(first(values(262)?, 0)).map_err(|_| "Invalid TIFF photometric type")?;
+    let photometric = u16::try_from(first(values(262)?, u64::from(u16::MAX)))
+        .map_err(|_| "Invalid TIFF photometric type")?;
     let strip_offsets = values(273)?.unwrap_or_default();
     let samples_per_pixel =
         u16::try_from(first(values(277)?, 1)).map_err(|_| "Invalid TIFF sample count")?;
@@ -1501,7 +1523,7 @@ fn read_uncompressed_tiff_row(
     samples.try_reserve_exact(sample_count).map_err(|_| {
         format!("TIFF scanline needs {sample_count} samples, which does not fit in memory")
     })?;
-    Ok(if bits == 8 {
+    let mut samples = if bits == 8 {
         samples.extend(bytes.into_iter().map(|value| u16::from(value) * 257));
         samples
     } else {
@@ -1513,7 +1535,13 @@ fn read_uncompressed_tiff_row(
             }
         }));
         samples
-    })
+    };
+    if directory.photometric == 0 {
+        for sample in &mut samples {
+            *sample = u16::MAX - *sample;
+        }
+    }
+    Ok(samples)
 }
 
 /// Prove every source scanline lies inside the file before the decoder
@@ -1582,14 +1610,15 @@ fn decode_uncompressed_tiff_directory_reduced(
     directory: ClassicTiffDirectory,
     target_long_edge: u32,
 ) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
+    let grayscale = matches!(directory.photometric, 0 | 1) && directory.samples_per_pixel >= 1;
+    let rgb = matches!(directory.photometric, 2 | 34892) && directory.samples_per_pixel >= 3;
     if directory.compression != 1
-        || !matches!(directory.photometric, 2 | 34892)
+        || !(grayscale || rgb)
         || directory.planar_configuration != 1
         || directory.orientation != 1
-        || directory.samples_per_pixel < 3
         || directory.strip_offsets.is_empty()
     {
-        return Err("TIFF is not an uncompressed, top-left, chunky RGB image".into());
+        return Err("TIFF is not an uncompressed, top-left, chunky RGB or grayscale image".into());
     }
     if directory.bits_per_sample.is_empty()
         || !directory
@@ -1598,7 +1627,7 @@ fn decode_uncompressed_tiff_directory_reduced(
             .all(|bits| *bits == directory.bits_per_sample[0])
         || !matches!(directory.bits_per_sample[0], 8 | 16)
     {
-        return Err("TIFF streaming decoder supports uniform RGB8/RGB16 samples only".into());
+        return Err("TIFF streaming decoder supports uniform 8-bit or 16-bit samples only".into());
     }
     let scale = (target_long_edge.max(1) as f64 / f64::from(directory.width.max(directory.height)))
         .min(1.0);
@@ -1639,10 +1668,17 @@ fn decode_uncompressed_tiff_directory_reduced(
                 usize::try_from(output_y).unwrap() * usize::try_from(output_width).unwrap() * 3;
             let output_row = &mut output
                 [output_start..output_start + usize::try_from(output_width).unwrap() * 3];
-            output_row
-                .par_chunks_exact_mut(3)
-                .zip(source_row.par_chunks_exact(samples))
-                .for_each(|(target, source)| target.copy_from_slice(&source[..3]));
+            if grayscale {
+                output_row
+                    .par_chunks_exact_mut(3)
+                    .zip(source_row.par_chunks_exact(samples))
+                    .for_each(|(target, source)| target.copy_from_slice(&[source[0]; 3]));
+            } else {
+                output_row
+                    .par_chunks_exact_mut(3)
+                    .zip(source_row.par_chunks_exact(samples))
+                    .for_each(|(target, source)| target.copy_from_slice(&source[..3]));
+            }
         }
         return ImageBuffer::from_raw(output_width, output_height, output)
             .ok_or_else(|| "Cannot construct full-size TIFF image".to_string());
@@ -1683,15 +1719,27 @@ fn decode_uncompressed_tiff_directory_reduced(
         for (output_x, (left, right, horizontal_weight)) in x_samples.iter().copied().enumerate() {
             let left = usize::try_from(left).unwrap() * samples;
             let right = usize::try_from(right).unwrap() * samples;
-            for channel in 0..3 {
-                let top_value = top_row[left + channel] as f32 * (1.0 - horizontal_weight)
-                    + top_row[right + channel] as f32 * horizontal_weight;
-                let bottom_value = bottom_row[left + channel] as f32 * (1.0 - horizontal_weight)
-                    + bottom_row[right + channel] as f32 * horizontal_weight;
-                output_row[output_x * 3 + channel] =
-                    (top_value * (1.0 - vertical_weight) + bottom_value * vertical_weight)
-                        .round()
-                        .clamp(0.0, 65535.0) as u16;
+            if grayscale {
+                let top_value = top_row[left] as f32 * (1.0 - horizontal_weight)
+                    + top_row[right] as f32 * horizontal_weight;
+                let bottom_value = bottom_row[left] as f32 * (1.0 - horizontal_weight)
+                    + bottom_row[right] as f32 * horizontal_weight;
+                let value = (top_value * (1.0 - vertical_weight) + bottom_value * vertical_weight)
+                    .round()
+                    .clamp(0.0, 65535.0) as u16;
+                output_row[output_x * 3..output_x * 3 + 3].copy_from_slice(&[value; 3]);
+            } else {
+                for channel in 0..3 {
+                    let top_value = top_row[left + channel] as f32 * (1.0 - horizontal_weight)
+                        + top_row[right + channel] as f32 * horizontal_weight;
+                    let bottom_value = bottom_row[left + channel] as f32
+                        * (1.0 - horizontal_weight)
+                        + bottom_row[right + channel] as f32 * horizontal_weight;
+                    output_row[output_x * 3 + channel] =
+                        (top_value * (1.0 - vertical_weight) + bottom_value * vertical_weight)
+                            .round()
+                            .clamp(0.0, 65535.0) as u16;
+                }
             }
         }
     }
@@ -1725,8 +1773,9 @@ fn tiff_decode_budget_bytes() -> usize {
 
 fn tiff_rgb_channels(color_type: tiff::ColorType) -> Option<(usize, u8)> {
     match color_type {
-        tiff::ColorType::RGB(bits) => Some((3, bits)),
-        tiff::ColorType::RGBA(bits) => Some((4, bits)),
+        tiff::ColorType::Gray(bits) if matches!(bits, 8 | 16 | 32 | 64) => Some((1, bits)),
+        tiff::ColorType::RGB(bits) if matches!(bits, 8 | 16 | 32 | 64) => Some((3, bits)),
+        tiff::ColorType::RGBA(bits) if matches!(bits, 8 | 16 | 32 | 64) => Some((4, bits)),
         _ => None,
     }
 }
@@ -1754,31 +1803,58 @@ fn tiff_pixels_to_rgb_f32(
     match pixels {
         tiff::decoder::DecodingResult::U8(samples) => {
             check_len(samples.len())?;
-            for pixel in samples.chunks_exact(channels) {
-                rgb.extend(pixel[..3].iter().map(|value| f32::from(*value) / 255.0));
+            if channels == 1 {
+                for value in samples {
+                    let value = f32::from(value) / 255.0;
+                    rgb.extend([value, value, value]);
+                }
+            } else {
+                for pixel in samples.chunks_exact(channels) {
+                    rgb.extend(pixel[..3].iter().map(|value| f32::from(*value) / 255.0));
+                }
             }
         }
         tiff::decoder::DecodingResult::U16(samples) => {
             check_len(samples.len())?;
-            for pixel in samples.chunks_exact(channels) {
-                rgb.extend(pixel[..3].iter().map(|value| f32::from(*value) / 65535.0));
+            if channels == 1 {
+                for value in samples {
+                    let value = f32::from(value) / 65535.0;
+                    rgb.extend([value, value, value]);
+                }
+            } else {
+                for pixel in samples.chunks_exact(channels) {
+                    rgb.extend(pixel[..3].iter().map(|value| f32::from(*value) / 65535.0));
+                }
             }
         }
         tiff::decoder::DecodingResult::F32(samples) => {
             check_len(samples.len())?;
-            for pixel in samples.chunks_exact(channels) {
-                rgb.extend_from_slice(&pixel[..3]);
+            if channels == 1 {
+                for value in samples {
+                    rgb.extend([value, value, value]);
+                }
+            } else {
+                for pixel in samples.chunks_exact(channels) {
+                    rgb.extend_from_slice(&pixel[..3]);
+                }
             }
         }
         tiff::decoder::DecodingResult::F64(samples) => {
             check_len(samples.len())?;
-            for pixel in samples.chunks_exact(channels) {
-                rgb.extend(pixel[..3].iter().map(|value| *value as f32));
+            if channels == 1 {
+                for value in samples {
+                    let value = value as f32;
+                    rgb.extend([value, value, value]);
+                }
+            } else {
+                for pixel in samples.chunks_exact(channels) {
+                    rgb.extend(pixel[..3].iter().map(|value| *value as f32));
+                }
             }
         }
         _ => {
             return Err(format!(
-                "Unsupported TIFF sample representation for {width}x{height} RGB image"
+                "Unsupported TIFF sample representation for {width}x{height} image"
             ));
         }
     }
@@ -2691,13 +2767,34 @@ fn decode_scanner_fff_preview_base64(path: &str, max_edge: u32) -> Option<String
     encode_preview_jpeg_base64(image::DynamicImage::ImageRgb8(preview), preview_edge, 86)
 }
 
+const IMPORT_TIFF_FALLBACK_DECODE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
 fn decode_tiff_page_preview_base64(path: &str, max_edge: u32) -> Option<String> {
     // Scanner exports commonly store a compact RGB page after the full-size
     // page. Reading that page first avoids touching hundreds of megabytes of
-    // pixel data during import.
+    // pixel data during import, while skipping full-size companion channels
+    // such as monochrome infrared dust masks.
+    let root = read_classic_tiff_directory(path, 0).ok()?;
+    let root_long_edge = root.width.max(root.height);
+    let root_is_rgb = matches!(root.photometric, 2 | 34892) && root.samples_per_pixel >= 3;
     for page in 1..=4 {
-        let Ok(preview) = decode_scanner_fff_tiff_page(path, page) else {
+        let Ok(directory) = read_classic_tiff_directory(path, page) else {
             break;
+        };
+        if directory.new_subfile_type & 0b100 != 0 {
+            continue;
+        }
+        let page_long_edge = directory.width.max(directory.height);
+        let is_reduced_preview = (directory.new_subfile_type & 0b001 != 0)
+            || (page_long_edge < root_long_edge && page_long_edge <= max_edge.max(2560));
+        if !is_reduced_preview {
+            continue;
+        }
+        if root_is_rgb && matches!(directory.photometric, 0 | 1) {
+            continue;
+        }
+        let Ok(preview) = decode_scanner_fff_tiff_page(path, page) else {
+            continue;
         };
         if preview.width() >= 64 && preview.height() >= 64 {
             let preview = image::DynamicImage::ImageRgb16(preview).to_rgb8();
@@ -2711,8 +2808,22 @@ fn decode_tiff_page_preview_base64(path: &str, max_edge: u32) -> Option<String> 
     None
 }
 
-fn decode_reduced_tiff_preview_base64(path: &str, max_edge: u32) -> Option<String> {
-    let image = decode_uncompressed_tiff_reduced(path, max_edge).ok()?;
+fn decode_reduced_tiff_preview_base64(
+    path: &str,
+    max_edge: u32,
+    fallback_budget_bytes: usize,
+) -> Option<String> {
+    let image = decode_uncompressed_tiff_reduced(path, max_edge)
+        .ok()
+        .or_else(|| {
+            decode_tiff_direct_f32_with_budget(
+                path,
+                max_edge,
+                fallback_budget_bytes.min(tiff_decode_budget_bytes()),
+            )
+            .ok()
+            .map(|image| image::DynamicImage::ImageRgb32F(image).to_rgb16())
+        })?;
     encode_stretched_preview_jpeg_base64(image::DynamicImage::ImageRgb16(image), max_edge, 86)
 }
 
@@ -2749,7 +2860,13 @@ fn decode_import_preview_base64(path: &str, max_edge: u32) -> Option<String> {
     if is_tiff_extension(path) {
         return extract_tiff_jpeg_preview_base64(path, max_edge)
             .or_else(|| decode_tiff_page_preview_base64(path, max_edge))
-            .or_else(|| decode_reduced_tiff_preview_base64(path, max_edge))
+            .or_else(|| {
+                decode_reduced_tiff_preview_base64(
+                    path,
+                    max_edge,
+                    IMPORT_TIFF_FALLBACK_DECODE_BUDGET_BYTES,
+                )
+            })
             .or_else(|| {
                 let is_small = std::fs::metadata(path)
                     .is_ok_and(|metadata| metadata.len() <= 128 * 1024 * 1024);
@@ -2790,7 +2907,9 @@ fn decode_develop_preview_base64(path: &str, max_edge: u32) -> Option<String> {
     if is_tiff_extension(path) {
         return extract_tiff_jpeg_preview_base64(path, max_edge)
             .or_else(|| decode_tiff_page_preview_base64(path, max_edge))
-            .or_else(|| decode_reduced_tiff_preview_base64(path, max_edge));
+            .or_else(|| {
+                decode_reduced_tiff_preview_base64(path, max_edge, tiff_decode_budget_bytes())
+            });
     }
     extract_embedded_preview_base64(path, max_edge).or_else(|| {
         is_fff_extension(path)
@@ -22493,13 +22612,15 @@ mod import_contract_tests {
         build_response_buffer_from_proxy_with_state, clear_retired_legacy_domain,
         compute_auto_base, compute_auto_base_f32, compute_auto_color_limits,
         compute_content_limits_f32, compute_content_limits_f32_with_bounds,
-        compute_frame_base_density_f32, decode_direct_rgb_prophoto_estimate, decode_image_buffer,
-        decode_import_preview_base64, decode_linear_raw_dng_prophoto_estimate, decode_modern_input,
+        compute_frame_base_density_f32, decode_develop_preview_base64,
+        decode_direct_rgb_prophoto_estimate, decode_image_buffer, decode_import_preview_base64,
+        decode_linear_raw_dng_prophoto_estimate, decode_modern_input,
         decode_profiled_tiff_prophoto_estimate, decode_prophoto_basis_estimate,
         decode_prophoto_estimate_image_buffer, decode_prophoto_estimate_image_buffer_with_policy,
         decode_prophoto_transport_sample, decode_reduced_dng_for_working_space,
-        decode_reduced_tiff_for_working_space, decode_scanner_profiled_estimate_image_buffer,
-        decode_tiff_direct_f32, decode_tiff_direct_f32_with_budget, decode_tiff_for_smart_auto,
+        decode_reduced_tiff_for_working_space, decode_scanner_fff_tiff_page,
+        decode_scanner_profiled_estimate_image_buffer, decode_tiff_direct_f32,
+        decode_tiff_direct_f32_with_budget, decode_tiff_for_smart_auto,
         decode_uncompressed_linear_dng_reduced, decode_uncompressed_tiff_reduced,
         default_pipeline_state_for_import, density_luma, detect_frame_base_density,
         detect_frame_highlight_fraction, dng_linear_raw_directory, dng_sample_kind,
@@ -22507,7 +22628,7 @@ mod import_contract_tests {
         encoded_pixel_to_prophoto_estimate, encoded_pixel_to_prophoto_estimate_with_transfer,
         estimate_film_base_f32, extract_tiff_jpeg_preview, film_block_luma_profile,
         fixed_roll_density_mapping, frame_needs_analysis_geometry_reanalysis,
-        frame_needs_window_reanalysis, highlight_block_index,
+        frame_needs_window_reanalysis, highlight_block_index, input_domain_fallback_reasons,
         invalidate_analysis_if_geometry_changed, is_better_preview_edge, is_dng_extension,
         is_lightweight_direct_preview, is_noritsu_rendered_image, is_raw_extension,
         is_scanner_fff_tiff, is_smart_auto_compatibility, is_tiff_extension, jpeg_dimensions,
@@ -31626,6 +31747,617 @@ mod import_contract_tests {
         );
 
         std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn gray16_tiff_decodes_as_neutral_rgb_on_streaming_and_generic_paths() {
+        let directory = std::env::temp_dir().join(format!(
+            "nexfilm-gray16-tiff-{}-{}",
+            std::process::id(),
+            super::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let width = 7u32;
+        let height = 5u32;
+        let pixels = (0..width * height)
+            .map(|index| (3_000 + index * 1_731) as u16)
+            .collect::<Vec<_>>();
+        let assert_preview = |preview: Option<String>, label: &str| {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(preview.unwrap_or_else(|| panic!("{label} preview is missing")))
+                .unwrap();
+            let decoded = image::load_from_memory(&bytes).unwrap();
+            assert_eq!(decoded.dimensions(), (width, height), "{label} preview");
+        };
+        let assert_neutral = |image: &ImageBuffer<Rgb<f32>, Vec<f32>>, label: &str| {
+            for pixel in image.pixels() {
+                let spread = pixel.0.iter().copied().fold(f32::MIN, f32::max)
+                    - pixel.0.iter().copied().fold(f32::MAX, f32::min);
+                assert!(spread < 1.0e-6, "{label} must stay neutral: {:?}", pixel.0);
+            }
+        };
+
+        let uncompressed_path = directory.join("uncompressed-gray16.tif");
+        {
+            let file = std::fs::File::create(&uncompressed_path).unwrap();
+            let writer = std::io::BufWriter::new(file);
+            let mut encoder = tiff::encoder::TiffEncoder::new(writer).unwrap();
+            encoder
+                .write_image::<tiff::encoder::colortype::Gray16>(width, height, &pixels)
+                .unwrap();
+        }
+        let uncompressed_string = uncompressed_path.to_string_lossy().to_string();
+        let encoded = decode_uncompressed_tiff_reduced(&uncompressed_string, u32::MAX).unwrap();
+        assert_eq!(encoded.dimensions(), (width, height));
+        for (actual, expected) in encoded.pixels().zip(pixels.iter().copied()) {
+            assert_eq!(actual.0, [expected; 3]);
+        }
+        let direct = decode_tiff_direct_f32(&uncompressed_string, u32::MAX).unwrap();
+        for (actual, expected) in direct.pixels().zip(pixels.iter().copied()) {
+            let expected = f32::from(expected) / 65535.0;
+            assert_eq!(actual.0, [expected; 3]);
+        }
+        let scanner_page =
+            decode_scanner_fff_tiff_page(&uncompressed_string, 0).expect("gray page decode");
+        assert_eq!(scanner_page.dimensions(), (width, height));
+        for (actual, expected) in scanner_page.pixels().zip(pixels.iter().copied()) {
+            assert_eq!(actual.0, [expected; 3]);
+        }
+        let working =
+            decode_reduced_tiff_for_working_space(&uncompressed_string, u32::MAX).unwrap();
+        for pixel in working.pixels() {
+            let spread = pixel.0.iter().copied().max().unwrap_or_default()
+                - pixel.0.iter().copied().min().unwrap_or_default();
+            assert!(
+                spread <= 1,
+                "working buffer must stay neutral: {:?}",
+                pixel.0
+            );
+        }
+        let legacy = decode_image_buffer(&uncompressed_string, DecodeMode::ExportFull).unwrap();
+        assert_eq!(legacy.dimensions(), (width, height));
+        let modern = decode_modern_input(
+            &uncompressed_string,
+            DecodeMode::ExportFull,
+            None,
+            u32::MAX,
+            false,
+        )
+        .unwrap();
+        assert_neutral(&modern.image, "modern Gray16 decode");
+        assert_preview(
+            decode_import_preview_base64(&uncompressed_string, 64),
+            "uncompressed import",
+        );
+        assert_preview(
+            decode_develop_preview_base64(&uncompressed_string, 64),
+            "uncompressed develop",
+        );
+
+        let compressed_path = directory.join("lzw-gray16.tif");
+        {
+            let file = std::fs::File::create(&compressed_path).unwrap();
+            let writer = std::io::BufWriter::new(file);
+            let mut encoder = tiff::encoder::TiffEncoder::new(writer).unwrap();
+            encoder
+                .write_image_with_compression::<
+                    tiff::encoder::colortype::Gray16,
+                    tiff::encoder::compression::Lzw,
+                >(width, height, Default::default(), &pixels)
+                .unwrap();
+        }
+        let compressed_string = compressed_path.to_string_lossy().to_string();
+        assert!(
+            decode_uncompressed_tiff_reduced(&compressed_string, u32::MAX).is_err(),
+            "the streaming reader must reject compressed gray samples"
+        );
+        let estimate = decode_direct_rgb_prophoto_estimate(
+            &compressed_string,
+            u32::MAX,
+            DecodeMode::ExportFull,
+        )
+        .unwrap();
+        assert_eq!(estimate.dimensions(), (width, height));
+        assert_neutral(&estimate, "compressed Gray16 direct decode");
+        let modern = decode_modern_input(
+            &compressed_string,
+            DecodeMode::ExportFull,
+            None,
+            u32::MAX,
+            false,
+        )
+        .unwrap();
+        assert_neutral(&modern.image, "compressed Gray16 modern decode");
+        let export = decode_scanner_profiled_estimate_image_buffer(
+            &compressed_string,
+            DecodeMode::ExportFull,
+            None,
+            u32::MAX,
+        )
+        .unwrap();
+        assert_neutral(&export, "compressed Gray16 export decode");
+        assert_preview(
+            decode_import_preview_base64(&compressed_string, 64),
+            "compressed import",
+        );
+        assert_preview(
+            decode_develop_preview_base64(&compressed_string, 64),
+            "compressed develop",
+        );
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    fn write_uncompressed_gray_tiff(
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+        bits_per_sample: u16,
+        samples_per_pixel: u16,
+        photometric: u16,
+        orientation: u16,
+        icc: Option<&[u8]>,
+        raw_samples: &[u8],
+    ) {
+        fn push_entry(bytes: &mut Vec<u8>, tag: u16, type_code: u16, count: u32, value: u32) {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&type_code.to_le_bytes());
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+
+        const IFD_OFFSET: u32 = 8;
+        const SHORT: u16 = 3;
+        const LONG: u16 = 4;
+        const UNDEFINED: u16 = 7;
+        let entry_count: u16 = 11 + u16::from(icc.is_some());
+        let mut cursor = IFD_OFFSET + 2 + u32::from(entry_count) * 12 + 4;
+        let bits_offset = cursor;
+        if samples_per_pixel > 2 {
+            cursor += u32::from(samples_per_pixel) * 2;
+        }
+        let icc_offset = cursor;
+        if let Some(icc) = icc {
+            cursor += icc.len() as u32;
+        }
+        let pixel_offset = cursor;
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"II");
+        bytes.extend_from_slice(&42u16.to_le_bytes());
+        bytes.extend_from_slice(&IFD_OFFSET.to_le_bytes());
+        bytes.extend_from_slice(&entry_count.to_le_bytes());
+
+        push_entry(&mut bytes, 256, LONG, 1, width);
+        push_entry(&mut bytes, 257, LONG, 1, height);
+        if samples_per_pixel == 1 {
+            push_entry(&mut bytes, 258, SHORT, 1, u32::from(bits_per_sample));
+        } else if samples_per_pixel == 2 {
+            let packed = u32::from(bits_per_sample) | (u32::from(bits_per_sample) << 16);
+            push_entry(&mut bytes, 258, SHORT, 2, packed);
+        } else {
+            push_entry(
+                &mut bytes,
+                258,
+                SHORT,
+                u32::from(samples_per_pixel),
+                bits_offset,
+            );
+        }
+        push_entry(&mut bytes, 259, SHORT, 1, 1);
+        push_entry(&mut bytes, 262, SHORT, 1, u32::from(photometric));
+        push_entry(&mut bytes, 273, LONG, 1, pixel_offset);
+        push_entry(&mut bytes, 274, SHORT, 1, u32::from(orientation));
+        push_entry(&mut bytes, 277, SHORT, 1, u32::from(samples_per_pixel));
+        push_entry(&mut bytes, 278, LONG, 1, height);
+        push_entry(&mut bytes, 279, LONG, 1, raw_samples.len() as u32);
+        push_entry(&mut bytes, 284, SHORT, 1, 1);
+        if let Some(icc) = icc {
+            push_entry(&mut bytes, 34675, UNDEFINED, icc.len() as u32, icc_offset);
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        if samples_per_pixel > 2 {
+            for _ in 0..samples_per_pixel {
+                bytes.extend_from_slice(&bits_per_sample.to_le_bytes());
+            }
+        }
+        if let Some(icc) = icc {
+            bytes.extend_from_slice(icc);
+        }
+        bytes.extend_from_slice(raw_samples);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn write_two_page_rgb_plus_gray_tiff(
+        path: &std::path::Path,
+        page0_width: u32,
+        page0_height: u32,
+        page0_rgb: [u16; 3],
+        page1_width: u32,
+        page1_height: u32,
+        page1_subfile_type: u32,
+        page1_gray: u16,
+    ) {
+        fn push_entry(bytes: &mut Vec<u8>, tag: u16, type_code: u16, count: u32, value: u32) {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&type_code.to_le_bytes());
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+
+        const IFD0_OFFSET: u32 = 8;
+        const SHORT: u16 = 3;
+        const LONG: u16 = 4;
+        let ifd0_entries: u16 = 11;
+        let bits0_offset = IFD0_OFFSET + 2 + u32::from(ifd0_entries) * 12 + 4;
+        let pixels0_offset = bits0_offset + 6;
+        let pixels0_bytes = page0_width * page0_height * 6;
+        let ifd1_offset = pixels0_offset + pixels0_bytes;
+        let ifd1_entries: u16 = 10;
+        let pixels1_offset = ifd1_offset + 2 + u32::from(ifd1_entries) * 12 + 4;
+        let pixels1_bytes = page1_width * page1_height * 2;
+
+        let mut bytes = Vec::with_capacity((pixels1_offset + pixels1_bytes) as usize);
+        bytes.extend_from_slice(b"II");
+        bytes.extend_from_slice(&42u16.to_le_bytes());
+        bytes.extend_from_slice(&IFD0_OFFSET.to_le_bytes());
+
+        bytes.extend_from_slice(&ifd0_entries.to_le_bytes());
+        push_entry(&mut bytes, 254, LONG, 1, 0);
+        push_entry(&mut bytes, 256, LONG, 1, page0_width);
+        push_entry(&mut bytes, 257, LONG, 1, page0_height);
+        push_entry(&mut bytes, 258, SHORT, 3, bits0_offset);
+        push_entry(&mut bytes, 259, SHORT, 1, 1);
+        push_entry(&mut bytes, 262, SHORT, 1, 2);
+        push_entry(&mut bytes, 273, LONG, 1, pixels0_offset);
+        push_entry(&mut bytes, 274, SHORT, 1, 1);
+        push_entry(&mut bytes, 277, SHORT, 1, 3);
+        push_entry(&mut bytes, 278, LONG, 1, page0_height);
+        push_entry(&mut bytes, 279, LONG, 1, pixels0_bytes);
+        bytes.extend_from_slice(&ifd1_offset.to_le_bytes());
+        for _ in 0..3 {
+            bytes.extend_from_slice(&16u16.to_le_bytes());
+        }
+        for _ in 0..(page0_width * page0_height) {
+            for channel in page0_rgb {
+                bytes.extend_from_slice(&channel.to_le_bytes());
+            }
+        }
+
+        bytes.extend_from_slice(&ifd1_entries.to_le_bytes());
+        push_entry(&mut bytes, 254, LONG, 1, page1_subfile_type);
+        push_entry(&mut bytes, 256, LONG, 1, page1_width);
+        push_entry(&mut bytes, 257, LONG, 1, page1_height);
+        push_entry(&mut bytes, 258, SHORT, 1, 16);
+        push_entry(&mut bytes, 259, SHORT, 1, 1);
+        push_entry(&mut bytes, 262, SHORT, 1, 1);
+        push_entry(&mut bytes, 273, LONG, 1, pixels1_offset);
+        push_entry(&mut bytes, 274, SHORT, 1, 1);
+        push_entry(&mut bytes, 277, SHORT, 1, 1);
+        push_entry(&mut bytes, 279, LONG, 1, pixels1_bytes);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..(page1_width * page1_height) {
+            bytes.extend_from_slice(&page1_gray.to_le_bytes());
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn grayscale_tiff_variants_cover_downscale_white_is_zero_gray8_rotation_extra_samples_and_icc()
+    {
+        let directory = std::env::temp_dir().join(format!(
+            "nexfilm-gray-variants-{}-{}",
+            std::process::id(),
+            super::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+
+        // 1. Streaming downscale of uncompressed Gray16.
+        let (down_w, down_h) = (12u32, 8u32);
+        let down_pixels = (0..down_w * down_h)
+            .map(|index| (4_000 + index * 500) as u16)
+            .collect::<Vec<_>>();
+        let mut down_bytes = Vec::with_capacity(down_pixels.len() * 2);
+        for sample in &down_pixels {
+            down_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let downscale_path = directory.join("downscale-gray16.tif");
+        write_uncompressed_gray_tiff(
+            &downscale_path,
+            down_w,
+            down_h,
+            16,
+            1,
+            1,
+            1,
+            None,
+            &down_bytes,
+        );
+        let downscaled =
+            decode_uncompressed_tiff_reduced(downscale_path.to_string_lossy().as_ref(), 6).unwrap();
+        assert_eq!(downscaled.dimensions(), (6, 4));
+        for pixel in downscaled.pixels() {
+            assert_eq!(pixel.0[0], pixel.0[1]);
+            assert_eq!(pixel.0[1], pixel.0[2]);
+        }
+
+        // 2. WhiteIsZero (photometric = 0) parity between streaming and generic LZW paths.
+        let white_zero_w = 5u32;
+        let white_zero_h = 4u32;
+        let white_zero_samples = (0..white_zero_w * white_zero_h)
+            .map(|index| (5_000 + index * 2_500) as u16)
+            .collect::<Vec<_>>();
+        let mut white_zero_bytes = Vec::with_capacity(white_zero_samples.len() * 2);
+        for sample in &white_zero_samples {
+            white_zero_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let white_zero_uncompressed = directory.join("white-is-zero-raw.tif");
+        write_uncompressed_gray_tiff(
+            &white_zero_uncompressed,
+            white_zero_w,
+            white_zero_h,
+            16,
+            1,
+            0,
+            1,
+            None,
+            &white_zero_bytes,
+        );
+        let white_zero_lzw = directory.join("white-is-zero-lzw.tif");
+        {
+            let file = std::fs::File::create(&white_zero_lzw).unwrap();
+            let writer = std::io::BufWriter::new(file);
+            let mut encoder = tiff::encoder::TiffEncoder::new(writer).unwrap();
+            encoder
+                .write_image_with_compression::<
+                    tiff::encoder::colortype::Gray16,
+                    tiff::encoder::compression::Lzw,
+                >(
+                    white_zero_w,
+                    white_zero_h,
+                    Default::default(),
+                    &white_zero_samples,
+                )
+                .unwrap();
+        }
+        patch_little_endian_tiff_short_tag(&white_zero_lzw, 262, 0);
+
+        let streamed_w0 =
+            decode_tiff_direct_f32(white_zero_uncompressed.to_string_lossy().as_ref(), u32::MAX)
+                .unwrap();
+        let lzw_w0 =
+            decode_tiff_direct_f32(white_zero_lzw.to_string_lossy().as_ref(), u32::MAX).unwrap();
+        for ((actual_s, actual_l), raw) in streamed_w0
+            .pixels()
+            .zip(lzw_w0.pixels())
+            .zip(white_zero_samples.iter().copied())
+        {
+            let expected = f32::from(u16::MAX - raw) / 65535.0;
+            assert_eq!(actual_s.0, [expected; 3]);
+            assert_eq!(actual_l.0, [expected; 3]);
+        }
+
+        // 3. Gray(8) uncompressed and LZW compressed.
+        let gray8_samples = (0..6u8 * 4u8)
+            .map(|index| 16u8.saturating_add(index * 9))
+            .collect::<Vec<_>>();
+        let gray8_uncompressed = directory.join("gray8-raw.tif");
+        write_uncompressed_gray_tiff(&gray8_uncompressed, 6, 4, 8, 1, 1, 1, None, &gray8_samples);
+        let gray8_lzw = directory.join("gray8-lzw.tif");
+        {
+            let file = std::fs::File::create(&gray8_lzw).unwrap();
+            let writer = std::io::BufWriter::new(file);
+            let mut encoder = tiff::encoder::TiffEncoder::new(writer).unwrap();
+            encoder
+                .write_image_with_compression::<
+                    tiff::encoder::colortype::Gray8,
+                    tiff::encoder::compression::Lzw,
+                >(6, 4, Default::default(), &gray8_samples)
+                .unwrap();
+        }
+        let g8_stream = decode_uncompressed_tiff_reduced(
+            gray8_uncompressed.to_string_lossy().as_ref(),
+            u32::MAX,
+        )
+        .unwrap();
+        let g8_page =
+            decode_scanner_fff_tiff_page(gray8_lzw.to_string_lossy().as_ref(), 0).unwrap();
+        let g8_direct =
+            decode_tiff_direct_f32(gray8_lzw.to_string_lossy().as_ref(), u32::MAX).unwrap();
+        for (((s_px, p_px), d_px), raw) in g8_stream
+            .pixels()
+            .zip(g8_page.pixels())
+            .zip(g8_direct.pixels())
+            .zip(gray8_samples.iter().copied())
+        {
+            assert_eq!(s_px.0, [u16::from(raw) * 257; 3]);
+            assert_eq!(p_px.0, [u16::from(raw) * 257; 3]);
+            assert_eq!(d_px.0, [f32::from(raw) / 255.0; 3]);
+        }
+        let g8_modern = decode_modern_input(
+            gray8_lzw.to_string_lossy().as_ref(),
+            DecodeMode::ExportFull,
+            None,
+            u32::MAX,
+            false,
+        )
+        .unwrap();
+        assert_eq!(g8_modern.image.dimensions(), (6, 4));
+
+        // 4. Rotated (orientation = 6) Gray16 uses generic orientation path.
+        let rotated_path = directory.join("rotated-gray16.tif");
+        let rot_samples = (0..6u16 * 4u16)
+            .map(|index| 2_000 + index * 2_000)
+            .collect::<Vec<_>>();
+        let mut rot_bytes = Vec::with_capacity(rot_samples.len() * 2);
+        for sample in &rot_samples {
+            rot_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        write_uncompressed_gray_tiff(&rotated_path, 6, 4, 16, 1, 1, 6, None, &rot_bytes);
+        let rot_string = rotated_path.to_string_lossy().to_string();
+        assert!(decode_uncompressed_tiff_reduced(&rot_string, u32::MAX).is_err());
+        let rot_direct = decode_tiff_direct_f32(&rot_string, u32::MAX).unwrap();
+        assert_eq!(rot_direct.dimensions(), (4, 6));
+        assert_eq!(
+            rot_direct.get_pixel(3, 0).0,
+            [f32::from(rot_samples[0]) / 65535.0; 3]
+        );
+        let rot_modern =
+            decode_modern_input(&rot_string, DecodeMode::ExportFull, None, u32::MAX, false)
+                .unwrap();
+        assert_eq!(rot_modern.image.dimensions(), (4, 6));
+
+        // 5. Uncompressed Gray16 with extra channel (e.g. Gray16 + IR/alpha) drops extra sample.
+        let extra_path = directory.join("gray16-extra-sample.tif");
+        let mut extra_bytes = Vec::with_capacity(4 * 3 * 4);
+        for index in 0..12u16 {
+            let main = 10_000 + index * 3_000;
+            let ir = 65_000 - index * 1_000;
+            extra_bytes.extend_from_slice(&main.to_le_bytes());
+            extra_bytes.extend_from_slice(&ir.to_le_bytes());
+        }
+        write_uncompressed_gray_tiff(&extra_path, 4, 3, 16, 2, 1, 1, None, &extra_bytes);
+        let extra_decoded =
+            decode_uncompressed_tiff_reduced(extra_path.to_string_lossy().as_ref(), u32::MAX)
+                .unwrap();
+        for (index, pixel) in extra_decoded.pixels().enumerate() {
+            let expected = 10_000 + (index as u16) * 3_000;
+            assert_eq!(pixel.0, [expected; 3]);
+        }
+
+        // 6. Sub-8-bit gray is explicitly rejected rather than mis-scaled.
+        assert!(super::tiff_rgb_channels(tiff::ColorType::Gray(4)).is_none());
+        assert!(super::tiff_rgb_channels(tiff::ColorType::Gray(1)).is_none());
+
+        // 7. Embedded Gray ICC profiles (Linear and Gamma 1.8).
+        let linear_gray_icc =
+            crate::color_science::build_gray_icc_profile(None, false, "Linear Gray");
+        let linear_gray_path = directory.join("linear-gray16-icc.tif");
+        let mid_samples = vec![32_768u16; 6 * 4];
+        let mut mid_bytes = Vec::with_capacity(mid_samples.len() * 2);
+        for sample in &mid_samples {
+            mid_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        write_uncompressed_gray_tiff(
+            &linear_gray_path,
+            6,
+            4,
+            16,
+            1,
+            1,
+            1,
+            Some(&linear_gray_icc),
+            &mid_bytes,
+        );
+        let linear_string = linear_gray_path.to_string_lossy().to_string();
+        let linear_domain = resolve_input_domain(&linear_string, None);
+        assert_eq!(linear_domain.source, InputDomainSource::EmbeddedIcc);
+        assert_eq!(linear_domain.transfer, InputTransferCurve::Linear);
+        assert_eq!(linear_domain.reference, InputReference::LinearTransmission);
+        assert!(!linear_domain.estimated);
+        assert!(
+            input_domain_fallback_reasons(&linear_domain).is_empty(),
+            "linear gray ICC must not trigger fallback reasons: {:?}",
+            linear_domain
+        );
+        let linear_modern = decode_modern_input(
+            &linear_string,
+            DecodeMode::ExportFull,
+            None,
+            u32::MAX,
+            false,
+        )
+        .unwrap();
+        let linear_px = linear_modern.image.get_pixel(0, 0).0;
+        assert!(
+            (linear_px[0] - 0.5).abs() < 5.0e-3,
+            "linear gray ICC must stay linear (~0.5), not gamma-darkened (~0.21): {linear_px:?}"
+        );
+        assert!((linear_px[0] - linear_px[1]).abs() < 1.0e-4);
+
+        let gamma18_gray_icc =
+            crate::color_science::build_gray_icc_profile(Some(1.8), false, "Gray Gamma 1.8");
+        let gamma18_gray_path = directory.join("gamma18-gray16-icc.tif");
+        write_uncompressed_gray_tiff(
+            &gamma18_gray_path,
+            6,
+            4,
+            16,
+            1,
+            1,
+            1,
+            Some(&gamma18_gray_icc),
+            &mid_bytes,
+        );
+        let gamma18_string = gamma18_gray_path.to_string_lossy().to_string();
+        let gamma18_domain = resolve_input_domain(&gamma18_string, None);
+        assert_eq!(gamma18_domain.source, InputDomainSource::EmbeddedIcc);
+        assert_eq!(gamma18_domain.transfer, InputTransferCurve::Gamma18);
+        assert_eq!(gamma18_domain.reference, InputReference::DisplayReferred);
+        assert!(!gamma18_domain.estimated);
+        let gamma18_modern = decode_modern_input(
+            &gamma18_string,
+            DecodeMode::ExportFull,
+            None,
+            u32::MAX,
+            false,
+        )
+        .unwrap();
+        let gamma18_px = gamma18_modern.image.get_pixel(0, 0).0;
+        let expected_gamma18 = 0.5f32.powf(1.8);
+        assert!(
+            (gamma18_px[0] - expected_gamma18).abs() < 5.0e-3,
+            "gamma 1.8 gray ICC mismatch: {gamma18_px:?} vs {expected_gamma18}"
+        );
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn multipage_rgb_tiff_with_gray_infrared_page_previews_the_rgb_page() {
+        let directory = std::env::temp_dir().join(format!(
+            "nexfilm-rgb-ir-preview-{}-{}",
+            std::process::id(),
+            super::NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+
+        for (name, page1_w, page1_h, page1_subfile) in [
+            ("fullsize-ir.tif", 80u32, 80u32, 0u32),
+            ("reduced-ir-mask.tif", 64u32, 64u32, 4u32),
+            ("reduced-ir-companion.tif", 64u32, 64u32, 1u32),
+        ] {
+            let path = directory.join(name);
+            write_two_page_rgb_plus_gray_tiff(
+                &path,
+                80,
+                80,
+                [60_000, 5_000, 5_000],
+                page1_w,
+                page1_h,
+                page1_subfile,
+                32_000,
+            );
+            let path_string = path.to_string_lossy().to_string();
+            for (label, preview) in [
+                ("import", decode_import_preview_base64(&path_string, 128)),
+                ("develop", decode_develop_preview_base64(&path_string, 128)),
+            ] {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(preview.unwrap_or_else(|| panic!("{name} {label} preview missing")))
+                    .unwrap();
+                let decoded = image::load_from_memory(&bytes).unwrap().to_rgb8();
+                assert_eq!(decoded.dimensions(), (80, 80), "{name} {label}");
+                let center = decoded.get_pixel(40, 40).0;
+                assert!(
+                    center[0] > center[1].saturating_add(80)
+                        && center[0] > center[2].saturating_add(80),
+                    "{name} {label} preview must come from red RGB page 0, not gray page 1: {center:?}"
+                );
+            }
+        }
+
         std::fs::remove_dir_all(&directory).ok();
     }
 

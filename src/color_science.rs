@@ -554,6 +554,7 @@ pub fn profile_name(id: ColorSpaceId) -> &'static str {
 pub struct IccRgbTransform {
     transform: Arc<TransformF32Executor>,
     linear_transfer: bool,
+    gray_source: bool,
 }
 
 impl std::fmt::Debug for IccRgbTransform {
@@ -561,6 +562,7 @@ impl std::fmt::Debug for IccRgbTransform {
         formatter
             .debug_struct("IccRgbTransform")
             .field("linear_transfer", &self.linear_transfer)
+            .field("gray_source", &self.gray_source)
             .finish_non_exhaustive()
     }
 }
@@ -569,9 +571,11 @@ impl IccRgbTransform {
     pub fn from_icc_to(icc: &[u8], target: ColorSpaceId) -> Result<Self, String> {
         let source = ColorProfile::new_from_slice(icc)
             .map_err(|error| format!("Invalid ICC profile: {error}"))?;
-        if source.color_space != DataColorSpace::Rgb {
-            return Err("ICC profile is not an RGB profile".to_string());
-        }
+        let (source_layout, gray_source) = match source.color_space {
+            DataColorSpace::Rgb => (Layout::Rgb, false),
+            DataColorSpace::Gray => (Layout::Gray, true),
+            _ => return Err("ICC profile is not an RGB or Gray profile".to_string()),
+        };
         let mut destination = match target {
             ColorSpaceId::SRgb => ColorProfile::new_srgb(),
             ColorSpaceId::DisplayP3 => ColorProfile::new_display_p3(),
@@ -594,11 +598,12 @@ impl IccRgbTransform {
             ..TransformOptions::default()
         };
         let transform = source
-            .create_transform_f32(Layout::Rgb, &destination, Layout::Rgb, options)
+            .create_transform_f32(source_layout, &destination, Layout::Rgb, options)
             .map_err(|error| format!("Cannot build ICC transform: {error}"))?;
         Ok(Self {
             transform,
             linear_transfer: icc_declares_linear_transfer(icc),
+            gray_source,
         })
     }
 
@@ -615,6 +620,31 @@ impl IccRgbTransform {
     /// the final physical clamp.
     pub fn apply_encoded_rgb(&self, pixels: &mut [f32]) -> Result<(), String> {
         const CHUNK_VALUES: usize = 8192 * 3;
+        if self.gray_source {
+            if !pixels.len().is_multiple_of(3) {
+                return Err("ICC pixel buffer length is not a multiple of 3".to_string());
+            }
+            let chunk_pixels = pixels.len().min(CHUNK_VALUES) / 3;
+            let mut gray_input = Vec::with_capacity(chunk_pixels);
+            let mut output = vec![0.0f32; pixels.len().min(CHUNK_VALUES)];
+            for chunk in pixels.chunks_mut(CHUNK_VALUES) {
+                gray_input.clear();
+                for pixel in chunk.chunks_exact(3) {
+                    let gray = if pixel[0] == pixel[1] && pixel[1] == pixel[2] {
+                        pixel[0]
+                    } else {
+                        0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]
+                    };
+                    gray_input.push(gray);
+                }
+                output.resize(chunk.len(), 0.0);
+                self.transform
+                    .transform(&gray_input, &mut output)
+                    .map_err(|error| format!("ICC pixel transform failed: {error}"))?;
+                chunk.copy_from_slice(&output);
+            }
+            return Ok(());
+        }
         let mut output = vec![0.0f32; pixels.len().min(CHUNK_VALUES)];
         for chunk in pixels.chunks_mut(CHUNK_VALUES) {
             output.resize(chunk.len(), 0.0);
@@ -633,6 +663,9 @@ impl IccRgbTransform {
 /// matrix, so the report has to follow it too.
 pub fn icc_color_space(icc: &[u8]) -> Option<ColorSpaceId> {
     let actual = ColorProfile::new_from_slice(icc).ok()?;
+    if actual.color_space != DataColorSpace::Rgb {
+        return None;
+    }
     let colorant_xy = |colorant: moxcms::Xyzd| {
         let sum = colorant.x + colorant.y + colorant.z;
         (sum > 0.0).then_some((colorant.x / sum, colorant.y / sum))
@@ -712,6 +745,10 @@ fn curve_samples(curve: &ToneReprCurve) -> Option<Vec<f32>> {
 }
 
 fn profile_trc_samples(profile: &ColorProfile) -> Option<[Vec<f32>; 3]> {
+    if profile.color_space == DataColorSpace::Gray {
+        let gray = curve_samples(profile.gray_trc.as_ref()?)?;
+        return Some([gray.clone(), gray.clone(), gray]);
+    }
     Some([
         curve_samples(profile.red_trc.as_ref()?)?,
         curve_samples(profile.green_trc.as_ref()?)?,
@@ -871,6 +908,7 @@ pub fn icc_declares_linear_transfer(icc: &[u8]) -> bool {
     if icc.len() < 132 || &icc[36..40] != b"acsp" {
         return false;
     }
+    let is_gray = &icc[16..20] == b"GRAY";
     let count = u32::from_be_bytes([icc[128], icc[129], icc[130], icc[131]]) as usize;
     let mut curves = 0usize;
     let mut linear = 0usize;
@@ -879,7 +917,12 @@ pub fn icc_declares_linear_transfer(icc: &[u8]) -> bool {
         let Some(entry) = icc.get(start..start + 12) else {
             return false;
         };
-        if !matches!(&entry[0..4], b"rTRC" | b"gTRC" | b"bTRC") {
+        let is_trc = if is_gray {
+            &entry[0..4] == b"kTRC"
+        } else {
+            matches!(&entry[0..4], b"rTRC" | b"gTRC" | b"bTRC")
+        };
+        if !is_trc {
             continue;
         }
         curves += 1;
@@ -1002,6 +1045,33 @@ pub fn build_linear_icc_profile(id: ColorSpaceId) -> Vec<u8> {
     build_icc_profile_with_transfer(id, Transfer::Linear)
 }
 
+#[cfg(test)]
+pub(crate) fn build_gray_icc_profile(gamma: Option<f64>, srgb: bool, description: &str) -> Vec<u8> {
+    let ktrc = match (gamma, srgb) {
+        (_, true) => curve_tag(Transfer::SRgb),
+        (None, false) => curve_tag(Transfer::Linear),
+        (Some(gamma), false) => {
+            let mut out = b"curv".to_vec();
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            let count = 4096u32;
+            out.extend_from_slice(&count.to_be_bytes());
+            for index in 0..count {
+                let encoded = index as f64 / (count - 1) as f64;
+                let linear = encoded.powf(gamma).clamp(0.0, 1.0);
+                out.extend_from_slice(&((linear * 65535.0).round() as u16).to_be_bytes());
+            }
+            out
+        }
+    };
+    let tags = [
+        (b"desc" as &[u8; 4], description_tag(description)),
+        (b"cprt", text_tag("Copyright 2026 NexFilm")),
+        (b"wtpt", xyz_tag(white_xyz(D50))),
+        (b"kTRC", ktrc),
+    ];
+    build_icc_profile_bytes(b"GRAY", &tags)
+}
+
 fn build_icc_profile_with_transfer(id: ColorSpaceId, transfer: Transfer) -> Vec<u8> {
     let source = profile(id);
     let d50_adaptation = bradford_adaptation(source.white, D50);
@@ -1022,13 +1092,17 @@ fn build_icc_profile_with_transfer(id: ColorSpaceId, transfer: Transfer) -> Vec<
         (b"gTRC", curve_tag(transfer)),
         (b"bTRC", curve_tag(transfer)),
     ];
+    build_icc_profile_bytes(b"RGB ", &tags)
+}
+
+fn build_icc_profile_bytes(color_space: &[u8; 4], tags: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
     let header_size = 128usize;
     let tag_table_size = 4 + tags.len() * 12;
     let mut output = vec![0u8; header_size + tag_table_size];
     output[4..8].copy_from_slice(b"nexf");
     output[8..12].copy_from_slice(&0x02100000u32.to_be_bytes());
     output[12..16].copy_from_slice(b"mntr");
-    output[16..20].copy_from_slice(b"RGB ");
+    output[16..20].copy_from_slice(color_space);
     output[20..24].copy_from_slice(b"XYZ ");
     output[36..40].copy_from_slice(b"acsp");
     output[64..68].copy_from_slice(&0u32.to_be_bytes());
@@ -1482,5 +1556,76 @@ mod tests {
             let profile = build_icc_profile(space);
             assert_eq!(identify_icc_profile(&profile), Some(space));
         }
+    }
+
+    #[test]
+    fn gray_icc_profiles_transform_to_linear_prophoto_and_report_trc() {
+        let linear_gray = build_gray_icc_profile(None, false, "Gray Gamma 1.0");
+        assert!(icc_declares_linear_transfer(&linear_gray));
+        assert_eq!(icc_transfer_class(&linear_gray), IccTransferClass::Linear);
+        assert_eq!(icc_color_space(&linear_gray), None);
+
+        let linear_transform = IccRgbTransform::from_icc_to_linear_prophoto(&linear_gray)
+            .expect("linear gray ICC transform");
+        assert!(linear_transform.declares_linear_transfer());
+        let mut linear_pixels = [0.25f32, 0.25, 0.25, 0.75, 0.75, 0.75];
+        linear_transform
+            .apply_encoded_rgb(&mut linear_pixels)
+            .expect("linear gray ICC transform pixels");
+        for (actual, expected) in linear_pixels
+            .iter()
+            .zip([0.25f32, 0.25, 0.25, 0.75, 0.75, 0.75])
+        {
+            assert!(
+                (actual - expected).abs() < 1.0e-3,
+                "linear gray must stay linear: actual={actual} expected={expected}"
+            );
+        }
+
+        let gamma18_gray = build_gray_icc_profile(Some(1.8), false, "Gray Gamma 1.8");
+        assert!(!icc_declares_linear_transfer(&gamma18_gray));
+        assert_eq!(icc_transfer_class(&gamma18_gray), IccTransferClass::Gamma18);
+        assert_eq!(icc_color_space(&gamma18_gray), None);
+
+        let gamma18_transform = IccRgbTransform::from_icc_to_linear_prophoto(&gamma18_gray)
+            .expect("gamma 1.8 gray ICC transform");
+        assert!(!gamma18_transform.declares_linear_transfer());
+        let mut gamma18_pixels = [0.5f32, 0.5, 0.5];
+        gamma18_transform
+            .apply_encoded_rgb(&mut gamma18_pixels)
+            .expect("gamma 1.8 gray ICC transform pixels");
+        let expected_18 = 0.5f32.powf(1.8);
+        for channel in gamma18_pixels {
+            assert!(
+                (channel - expected_18).abs() < 2.0e-3,
+                "gamma 1.8 gray mismatch: actual={channel} expected={expected_18}"
+            );
+            assert!(
+                (channel - gamma18_pixels[0]).abs() < 1.0e-5,
+                "gray transform must stay neutral: {gamma18_pixels:?}"
+            );
+        }
+
+        let sgray = build_gray_icc_profile(None, true, "sGray");
+        assert!(!icc_declares_linear_transfer(&sgray));
+        assert_eq!(icc_transfer_class(&sgray), IccTransferClass::Srgb);
+        assert_eq!(icc_color_space(&sgray), None);
+
+        let sgray_transform =
+            IccRgbTransform::from_icc_to_linear_prophoto(&sgray).expect("sGray ICC transform");
+        let mut sgray_pixels = [0.5f32, 0.5, 0.5];
+        sgray_transform
+            .apply_encoded_rgb(&mut sgray_pixels)
+            .expect("sGray ICC transform pixels");
+        let expected_srgb = decode_transfer(0.5, Transfer::SRgb) as f32;
+        for channel in sgray_pixels {
+            assert!(
+                (channel - expected_srgb).abs() < 2.0e-3,
+                "sGray mismatch: actual={channel} expected={expected_srgb}"
+            );
+        }
+
+        let cmyk_profile = build_icc_profile_bytes(b"CMYK", &[]);
+        assert!(IccRgbTransform::from_icc_to_linear_prophoto(&cmyk_profile).is_err());
     }
 }
