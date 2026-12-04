@@ -166,6 +166,9 @@ const btnCloseSponsor = document.getElementById('btn-close-sponsor');
 // DOM: Library View
 const libraryGrid = document.getElementById('library-grid');
 const libraryEmpty = document.getElementById('library-empty');
+const stripSuggestionBanner = document.getElementById('strip-suggestion-banner');
+const btnStripSuggestionOpen = document.getElementById('btn-strip-suggestion-open');
+const btnStripSuggestionDismiss = document.getElementById('btn-strip-suggestion-dismiss');
 const btnSelectAll = document.getElementById('btn-select-all');
 const librarySelectionCount = document.getElementById('library-selection-count');
 const btnDeleteLibraryImages = document.getElementById('btn-delete-library-images');
@@ -481,6 +484,7 @@ let currentImportCount = 0;
 let importFailedCount = 0;
 let importInProgress = false;
 let activeImportSessionId = null;
+let pendingStripWorkbenchRollId = null;
 const completedImportSessionIds = new Set();
 let lastCompletedImportSessionId = null;
 let importDialogOpen = false;
@@ -660,8 +664,29 @@ function normalizePath(path) {
 }
 
 function itemIdentity(item) {
+    if (item?.id && item.status !== 'importing') return `id:${item.id}`;
+    return itemPathIdentity(item);
+}
+
+function itemPathIdentity(item) {
     const rollId = item?.roll_id || 'LOOSE_DEFAULT';
-    return `${rollId}::${normalizePath(item?.file_path)}`;
+    return `path:${rollId}::${normalizePath(item?.file_path)}`;
+}
+
+function rollFrameItems(roll, candidates) {
+    const pool = Array.from(candidates || []);
+    const frameIds = Array.isArray(roll?.frame_ids) ? roll.frame_ids : [];
+    if (frameIds.length > 0) {
+        return frameIds
+            .map(frameId => pool.find(item => item.id === frameId && item.roll_id === roll.roll_id))
+            .filter(Boolean);
+    }
+    return (roll?.image_paths || [])
+        .map(path => pool.find(item =>
+            item.roll_id === roll.roll_id
+            && normalizePath(item.file_path) === normalizePath(path)
+        ))
+        .filter(Boolean);
 }
 
 function rememberItem(item) {
@@ -719,20 +744,20 @@ function getImageDeletionTargets(ids) {
             roll_id: item.roll_id || 'LOOSE_DEFAULT',
             file_path: item.file_path
         };
-        targets.set(itemIdentity(target), target);
+        targets.set(target.id, target);
     }
     return [...targets.values()];
 }
 
 function forgetImageItems(targets) {
-    const deletedIdentities = new Set((targets || []).map(itemIdentity));
-    if (deletedIdentities.size === 0) return new Set();
+    const deletedIds = new Set((targets || []).map(target => target.id).filter(Boolean));
+    if (deletedIds.size === 0) return new Set();
 
     const removedIds = new Set();
     for (const [id, item] of itemIndex.entries()) {
-        if (deletedIdentities.has(itemIdentity(item))) removedIds.add(id);
+        if (deletedIds.has(id)) removedIds.add(id);
     }
-    allLibraryItems = allLibraryItems.filter(item => !deletedIdentities.has(itemIdentity(item)));
+    allLibraryItems = allLibraryItems.filter(item => !deletedIds.has(item.id));
     for (const id of removedIds) {
         itemIndex.delete(id);
         liveThumbnailById.delete(id);
@@ -1262,6 +1287,7 @@ function closeDensityCalibration() {
 }
 
 btnCalibrateDensity.addEventListener('click', () => {
+    if (currentView !== 'library') switchView('library');
     if (!isDensityReferenceSelectionMode) {
         setDensityReferenceSelectionMode(true);
         return;
@@ -2045,15 +2071,15 @@ async function requestImageDeletion(ids) {
     const choice = await showDeleteImagesDialog(targets.length);
     if (!choice) return;
 
-    const removedIdentities = new Set(targets.map(itemIdentity));
+    const removedIdentities = new Set(targets.map(target => target.id));
     const activeItem = activeId ? findKnownItem(activeId) : null;
-    const activeTargeted = !!activeItem && removedIdentities.has(itemIdentity(activeItem));
+    const activeTargeted = !!activeItem && removedIdentities.has(activeItem.id);
     const filmstripIds = Array.from(filmstripContainer.querySelectorAll('.film-item[data-id]'))
         .map(element => element.dataset.id);
     const activeIndex = filmstripIds.indexOf(activeId);
     const remainingFilmstripIds = filmstripIds.filter(id => {
         const item = findKnownItem(id);
-        return item && !removedIdentities.has(itemIdentity(item));
+        return item && !removedIdentities.has(item.id);
     });
     const nextId = activeTargeted
         ? remainingFilmstripIds[Math.min(Math.max(activeIndex, 0), remainingFilmstripIds.length - 1)] || null
@@ -2076,7 +2102,7 @@ async function requestImageDeletion(ids) {
         }
 
         const result = await invoke('delete_images', {
-            images: targets.map(({ roll_id, file_path }) => ({ roll_id, file_path })),
+            images: targets.map(({ id, roll_id, file_path }) => ({ frame_id: id, roll_id, file_path })),
             deleteSourceFiles: choice === 'files'
         });
         const removedIds = forgetImageItems(targets);
@@ -8657,6 +8683,17 @@ libraryContextMenu?.addEventListener('click', event => {
     const action = event.target.closest?.('[data-library-context-action]')?.dataset.libraryContextAction;
     if (action === 'negative' || action === 'positive') {
         void applyLibraryPolarity(action);
+    } else if (action === 'strip-crop') {
+        void openStripWorkbenchForSelection();
+    } else if (action === 'calibrate') {
+        const selected = libraryContextSelection
+            .map(findKnownItem)
+            .filter(item => item && item.status !== 'importing' && !item.file_missing);
+        closeLibraryContextMenu();
+        if (selected.length > 0) {
+            openDensityCalibration(selected);
+            if (isDensityReferenceSelectionMode) setDensityReferenceSelectionMode(false);
+        }
     }
 });
 
@@ -8668,6 +8705,182 @@ window.addEventListener('keydown', event => {
     if (event.key === 'Escape') closeLibraryContextMenu();
 });
 window.addEventListener('blur', closeLibraryContextMenu);
+
+function stripWorkbenchSelectionItems() {
+    const ids = selectedLibraryIds.size > 0
+        ? [...selectedLibraryIds]
+        : (activeId ? [activeId] : []);
+    return ids
+        .map(findKnownItem)
+        .filter(item => item && item.status !== 'importing' && !item.file_missing);
+}
+
+async function openStripWorkbenchForSelection() {
+    closeLibraryContextMenu();
+    // Explicit selection is an opt-in. RAW/FFF files may not expose dimensions
+    // through image::image_dimensions, so the automatic aspect threshold must
+    // not reject a frame the user deliberately asked to split.
+    const items = stripWorkbenchSelectionItems();
+    if (items.length === 0) {
+        showToast(i18nText('strip.selectStrip'), 'error');
+        return;
+    }
+    await window.NexFilmStripWorkbench?.open(items);
+}
+
+async function openStripWorkbenchForRoll(rollId) {
+    if (!rollId) return;
+    try {
+        const candidateIds = new Set(await invoke('get_strip_candidate_ids', { rollId }));
+        const items = (await invoke('get_roll_filmstrip', { rollId }))
+            .filter(item => candidateIds.has(item.id) || item.source_region);
+        if (items.length > 0) {
+            await window.NexFilmStripWorkbench?.open(items);
+        }
+    } catch (error) {
+        showToast(`${i18nText('strip.detectFailed')}: ${error}`, 'error');
+    }
+}
+
+let stripSuggestionTimer = null;
+let stripSuggestionSignature = '';
+const dismissedStripSuggestionSignatures = new Set();
+
+function scheduleStripSuggestionRefresh() {
+    if (stripSuggestionTimer !== null) clearTimeout(stripSuggestionTimer);
+    stripSuggestionTimer = setTimeout(() => {
+        stripSuggestionTimer = null;
+        void refreshStripSuggestionBanner();
+    }, 350);
+}
+
+async function refreshStripSuggestionBanner() {
+    if (!stripSuggestionBanner) return;
+    const visible = getLibraryVisibleItems();
+    const visibleIds = new Set(visible.map(item => item.id));
+    const rollIds = [...new Set(visible.map(item => item.roll_id).filter(Boolean))];
+    const candidateIds = [];
+    for (const rollId of rollIds) {
+        try {
+            const ids = await invoke('get_strip_candidate_ids', { rollId });
+            (ids || []).forEach(id => {
+                if (visibleIds.has(id)) candidateIds.push(id);
+            });
+        } catch (error) {
+            console.debug('strip suggestion scan skipped', error);
+        }
+    }
+    const uniqueIds = [...new Set(candidateIds)].sort();
+    const signature = uniqueIds.join('|');
+    stripSuggestionSignature = signature;
+    const shouldShow = uniqueIds.length > 0 && !dismissedStripSuggestionSignatures.has(signature);
+    stripSuggestionBanner.hidden = !shouldShow;
+    stripSuggestionBanner.dataset.frameIds = JSON.stringify(uniqueIds);
+}
+
+btnStripSuggestionOpen?.addEventListener('click', async () => {
+    let ids = [];
+    try {
+        ids = JSON.parse(stripSuggestionBanner?.dataset.frameIds || '[]');
+    } catch (error) {
+        ids = [];
+    }
+    const items = ids.map(findKnownItem).filter(Boolean);
+    if (items.length > 0) {
+        await window.NexFilmStripWorkbench?.open(items);
+    } else {
+        await openStripWorkbenchForSelection();
+    }
+});
+
+btnStripSuggestionDismiss?.addEventListener('click', () => {
+    if (stripSuggestionSignature) dismissedStripSuggestionSignatures.add(stripSuggestionSignature);
+    if (stripSuggestionBanner) stripSuggestionBanner.hidden = true;
+});
+
+function reconcileStripWorkbenchRefresh(previousItems, previousActiveId, previousSelection) {
+    const currentIds = new Set(allLibraryItems.map(item => item.id));
+    const previousById = new Map((previousItems || []).map(item => [item.id, item]));
+    const removed = (previousItems || []).filter(item => !currentIds.has(item.id));
+    if (removed.length === 0) {
+        return { selectionChanged: false, activeReplacement: null };
+    }
+    const groupFor = item => item?.source_region?.parent_frame_id || item?.id || '';
+    const replacementFor = groupId => allLibraryItems.find(item =>
+        item.id === groupId || item.source_region?.parent_frame_id === groupId
+    ) || null;
+    const replacementByGroup = new Map();
+    for (const item of removed) {
+        const groupId = groupFor(item);
+        if (!replacementByGroup.has(groupId)) {
+            replacementByGroup.set(groupId, replacementFor(groupId));
+        }
+    }
+    const removedIds = new Set(removed.map(item => item.id));
+    for (const id of removedIds) {
+        itemIndex.delete(id);
+        liveThumbnailById.delete(id);
+        proxyCache.delete(id);
+        imageStates.delete(id);
+        readyProxyIds.delete(id);
+        proxyAnalyzedBaseIds.delete(id);
+        proxyPreparePromises.delete(id);
+        proxyDisplayPromises.delete(id);
+        delete undoStacks[id];
+        delete redoStacks[id];
+    }
+
+    let selectionChanged = false;
+    if (previousSelection?.size) {
+        const nextSelection = new Set();
+        for (const id of previousSelection) {
+            if (currentIds.has(id)) {
+                nextSelection.add(id);
+                continue;
+            }
+            const previous = previousById.get(id);
+            const replacement = replacementByGroup.get(groupFor(previous));
+            if (replacement) nextSelection.add(replacement.id);
+            selectionChanged = true;
+        }
+        selectedLibraryIds = nextSelection;
+        if (!selectedLibraryIds.has(lastSelectedLibraryId)) {
+            lastSelectedLibraryId = selectedLibraryIds.values().next().value || null;
+            lastSelectionScope = lastSelectedLibraryId ? lastSelectionScope : null;
+        }
+    }
+
+    let activeReplacement = null;
+    if (previousActiveId && !currentIds.has(previousActiveId)) {
+        activeReplacement = replacementByGroup.get(groupFor(previousById.get(previousActiveId)));
+        activeId = null;
+        pendingSelectId = null;
+    }
+    return { selectionChanged, activeReplacement };
+}
+
+window.NexFilmStripWorkbench?.init({
+    i18nText,
+    showToast,
+    getRollCandidateIds: (rollId) => invoke('get_strip_candidate_ids', { rollId }),
+    onChanged: async () => {
+        const previousItems = allLibraryItems.map(item => ({ ...item }));
+        const previousActiveId = activeId;
+        const previousSelection = new Set(selectedLibraryIds);
+        await renderLibraryAndFilmstrip(false);
+        const change = reconcileStripWorkbenchRefresh(
+            previousItems,
+            previousActiveId,
+            previousSelection
+        );
+        if (currentView === 'develop' && change.activeReplacement) {
+            resetDevelopViewport();
+            await selectImage(change.activeReplacement.id, { force: true });
+        } else if (change.activeReplacement || change.selectionChanged) {
+            await renderLibraryAndFilmstrip(true);
+        }
+    },
+});
 
 let renderVersion = 0;
 async function renderLibraryAndFilmstrip(skipFetch = false) {
@@ -8684,9 +8897,9 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
             if (renderVersion !== currentVersion) return;
             if (currentView === 'library') libraryViewNeedsRefresh = false;
             const fetchedIds = new Set(items.map(item => item.id));
-            const fetchedIdentities = new Set(items.map(itemIdentity));
+            const fetchedIdentities = new Set(items.map(itemPathIdentity));
             const stillTransient = transientItems.filter(item =>
-                !fetchedIds.has(item.id) && !fetchedIdentities.has(itemIdentity(item))
+                !fetchedIds.has(item.id) && !fetchedIdentities.has(itemPathIdentity(item))
             );
             allLibraryItems = uniqueItemsByPath([...items, ...stillTransient]);
             items = [...allLibraryItems];
@@ -8793,12 +9006,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                     
                     document.getElementById('history-view-title').textContent = i18nText('history.rollContents');
 
-                    const historyItems = currentRoll.image_paths.map(path =>
-                        items.find(i =>
-                            i.roll_id === historyRollViewId &&
-                            normalizePath(i.file_path) === normalizePath(path)
-                        )
-                    ).filter(Boolean);
+                    const historyItems = rollFrameItems(currentRoll, items);
                     const historyItemIds = historyItems.map(item => item.id);
                     currentHistoryRollItemIds = new Set(historyItemIds);
                     historyItems.forEach(existingItem => {
@@ -8961,11 +9169,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                             </div>
                         </div>
                     `;
-                    const knownRollItems = (roll.image_paths || [])
-                        .map(path => Array.from(itemIndex.values()).find(item =>
-                            item.roll_id === roll.roll_id
-                            && normalizePath(item.file_path) === normalizePath(path)
-                        ))
+                    const knownRollItems = rollFrameItems(roll, itemIndex.values())
                         .filter(item => item?.thumbnail_base64 && item.thumbnail_base64 !== 'FILE_MISSING')
                         .slice(0, 8);
                     card.querySelectorAll('.roll-preview-grid img').forEach((img, index) => {
@@ -9050,6 +9254,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
         });
         updateLibrarySelectionUI();
         btnDeleteDevelopImage.disabled = importInProgress || getImageDeletionTargets([activeId]).length === 0;
+        scheduleStripSuggestionRefresh();
         
     } catch (e) { console.error("Filmstrip error:", e); }
 }
@@ -9771,6 +9976,7 @@ const doImportRoll = async () => {
             ? 'positive'
             : 'negative';
         const notes = document.getElementById('roll-notes').value.trim();
+        const openStripAfterImport = Boolean(document.getElementById('roll-strip-scan')?.checked);
         
         if(!film) {
             showToast("Film stock is required", "error");
@@ -9818,6 +10024,7 @@ const doImportRoll = async () => {
             
             await invoke('import_roll', { roll, paths });
             importStarted = true;
+            if (openStripAfterImport) pendingStripWorkbenchRollId = roll_id;
             
             // Persist Camera and Film
             if (camera) {
@@ -12054,6 +12261,7 @@ function requestFilmAreaDetection(id) {
         return Promise.reject(new Error('Cached image identity is unavailable.'));
     }
     const request = invoke('auto_detect_film_border', {
+        frame_id: source.id,
         roll_id: source.roll_id || 'LOOSE_DEFAULT',
         file_path: source.file_path
     }).finally(() => {
@@ -12657,10 +12865,12 @@ btnConfirmBatchApply.addEventListener('click', async () => {
         const modules = ['film_area', 'base_color'];
         const result = await invoke('batch_copy_settings', {
             source: {
+                frame_id: source.id,
                 roll_id: source.roll_id || 'LOOSE_DEFAULT',
                 file_path: source.file_path
             },
             targets: targets.map(item => ({
+                frame_id: item.id,
                 roll_id: item.roll_id || 'LOOSE_DEFAULT',
                 file_path: item.file_path
             })),
@@ -12686,16 +12896,38 @@ btnConfirmBatchApply.addEventListener('click', async () => {
 listen('settings_updated', (event) => {
     const targets = event.payload?.targets || [];
     for (const target of targets) {
-        const identity = `${target.roll_id || 'LOOSE_DEFAULT'}::${normalizePath(target.file_path)}`;
-        const item = Array.from(itemIndex.values()).find(candidate => itemIdentity(candidate) === identity);
-        if (!item) continue;
-        imageStates.delete(item.id);
-        document.querySelectorAll(`.film-item[data-id="${CSS.escape(item.id)}"]`).forEach(element => {
-            const elementRect = element.getBoundingClientRect();
-            const stripRect = filmstripContainer.getBoundingClientRect();
-            const visible = elementRect.right > stripRect.left && elementRect.left < stripRect.right;
-            if (visible) element.classList.add('settings-updated');
-        });
+        const matchedIds = new Set();
+        const frameId = target.frame_id == null ? '' : String(target.frame_id);
+        const direct = frameId
+            ? (itemIndex.get(frameId) || allLibraryItems.find(item => item.id === frameId))
+            : null;
+        if (direct) {
+            matchedIds.add(direct.id);
+        } else {
+            const rollId = target.roll_id || 'LOOSE_DEFAULT';
+            const path = normalizePath(target.file_path);
+            for (const candidate of itemIndex.values()) {
+                if ((candidate.roll_id || 'LOOSE_DEFAULT') === rollId
+                    && normalizePath(candidate.file_path) === path) {
+                    matchedIds.add(candidate.id);
+                }
+            }
+            for (const candidate of allLibraryItems) {
+                if ((candidate.roll_id || 'LOOSE_DEFAULT') === rollId
+                    && normalizePath(candidate.file_path) === path) {
+                    matchedIds.add(candidate.id);
+                }
+            }
+        }
+        for (const id of matchedIds) {
+            imageStates.delete(id);
+            document.querySelectorAll(`.film-item[data-id="${CSS.escape(id)}"]`).forEach(element => {
+                const elementRect = element.getBoundingClientRect();
+                const stripRect = filmstripContainer.getBoundingClientRect();
+                const visible = elementRect.right > stripRect.left && elementRect.left < stripRect.right;
+                if (visible) element.classList.add('settings-updated');
+            });
+        }
     }
 });
 
@@ -13892,8 +14124,8 @@ listen('import_progress', (event) => {
     }
 
     // Find skeleton by matching file_path, or find real item by id
-    const payloadIdentity = itemIdentity(payload);
-    let item = allLibraryItems.find(i => i.status === 'importing' && itemIdentity(i) === payloadIdentity);
+    const payloadIdentity = itemPathIdentity(payload);
+    let item = allLibraryItems.find(i => i.status === 'importing' && itemPathIdentity(i) === payloadIdentity);
     let searchId = payload.id;
     const activeWasTransient = !!item && activeId === item.id;
     let appendedMissingItem = false;
@@ -14136,12 +14368,12 @@ listen('import_complete', async (event) => {
         try {
             const refreshedItems = await invoke('get_filmstrip');
             const fetchedIds = new Set(refreshedItems.map(item => item.id));
-            const fetchedIdentities = new Set(refreshedItems.map(itemIdentity));
+            const fetchedIdentities = new Set(refreshedItems.map(itemPathIdentity));
             const transientItems = allLibraryItems.filter(item =>
                 item.transient_edit || item.in_working_set
             );
             const stillTransient = transientItems.filter(item =>
-                !fetchedIds.has(item.id) && !fetchedIdentities.has(itemIdentity(item))
+                !fetchedIds.has(item.id) && !fetchedIdentities.has(itemPathIdentity(item))
             );
             allLibraryItems = uniqueItemsByPath([...refreshedItems, ...stillTransient]);
             rememberItems(allLibraryItems);
@@ -14154,6 +14386,12 @@ listen('import_complete', async (event) => {
     } else {
         libraryViewNeedsRefresh = false;
         renderLibraryAndFilmstrip(false);
+    }
+    if (pendingStripWorkbenchRollId
+        && (!payload.roll_id || pendingStripWorkbenchRollId === payload.roll_id || pendingStripWorkbenchRollId === currentRollViewId)) {
+        const pendingRollId = pendingStripWorkbenchRollId;
+        pendingStripWorkbenchRollId = null;
+        await openStripWorkbenchForRoll(pendingRollId);
     }
 });
 
@@ -14511,6 +14749,9 @@ document.getElementById('menu-view-library')?.addEventListener('click', () => {
 document.getElementById('menu-view-develop')?.addEventListener('click', () => switchView('develop'));
 document.getElementById('menu-view-calibration')?.addEventListener('click', () => switchView('calibration'));
 document.getElementById('menu-view-rolls')?.addEventListener('click', () => switchView('history'));
+document.getElementById('menu-tools-strip-crop')?.addEventListener('click', () => {
+    void openStripWorkbenchForSelection();
+});
 document.getElementById('menu-view-reset')?.addEventListener('click', () => {
     resetDevelopViewTransform();
     if (currentView === 'develop') updateCanvasTransform();

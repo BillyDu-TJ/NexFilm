@@ -1,0 +1,617 @@
+(() => {
+    'use strict';
+
+    const invoke = window.__TAURI__?.core?.invoke;
+    let options = null;
+    let modal = null;
+    let canvas = null;
+    let ctx = null;
+    let strips = [];
+    let activeIndex = -1;
+    let selectedFrame = -1;
+    let zoom = 1;
+    let panX = 0;
+    let panY = 0;
+    let drag = null;
+    let spaceHeld = false;
+
+    const clamp = (value, minimum, maximum) => Math.min(maximum, Math.max(minimum, value));
+    const t = (key) => options?.i18nText?.(key) || key;
+    const dataUrl = (encoded) => encoded?.startsWith?.('data:')
+        ? encoded
+        : `data:image/jpeg;base64,${encoded || ''}`;
+
+    async function loadStrips(frameItems) {
+        const parents = new Map();
+        for (const item of frameItems || []) {
+            if (!item?.id) continue;
+            const parentId = item.source_region?.parent_frame_id || item.id;
+            if (!parents.has(parentId)) {
+                parents.set(parentId, {
+                    parentId,
+                    item,
+                    useExisting: Boolean(item.source_region),
+                });
+            } else if (item.source_region) {
+                parents.get(parentId).useExisting = true;
+            }
+        }
+        const next = [];
+        for (const entry of parents.values()) {
+            const detection = await invoke('detect_strip_frames', {
+                frameId: entry.parentId,
+                safeInset: Number(document.getElementById('strip-safe-inset')?.value || 0.015),
+                useExisting: entry.useExisting,
+            });
+            let preview = '';
+            try {
+                preview = await invoke('get_embedded_preview', { id: entry.parentId });
+            } catch (error) {
+                console.debug('strip preview unavailable', error);
+            }
+            next.push({
+                ...detection,
+                item: entry.item,
+                rollId: detection.roll_id,
+                preview,
+                image: null,
+                frames: (detection.frames || []).map((frame, index) => ({
+                    ...frame,
+                    frame_index: frame.frame_index || index + 1,
+                })),
+            });
+        }
+        strips = next;
+        activeIndex = strips.length ? 0 : -1;
+        selectedFrame = strips[0]?.frames?.length ? 0 : -1;
+        await selectStrip(activeIndex);
+    }
+
+    async function loadImage(strip) {
+        if (!strip?.preview) return null;
+        return new Promise((resolve) => {
+            const image = new Image();
+            image.onload = () => resolve(image);
+            image.onerror = () => resolve(null);
+            image.src = dataUrl(strip.preview);
+        });
+    }
+
+    function renderStripList() {
+        const list = document.getElementById('strip-workbench-strip-list');
+        const count = document.getElementById('strip-workbench-count');
+        if (count) count.textContent = String(strips.length);
+        if (!list) return;
+        list.replaceChildren();
+        strips.forEach((strip, index) => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = `strip-workbench-strip${index === activeIndex ? ' is-active' : ''}`;
+            const image = document.createElement('img');
+            image.src = strip.preview ? dataUrl(strip.preview) : '';
+            image.alt = '';
+            const label = document.createElement('span');
+            const name = document.createElement('strong');
+            name.textContent = strip.file_path.split(/[\\/]/).pop() || strip.file_path;
+            const meta = document.createElement('small');
+            meta.textContent = `${strip.axis === 'vertical' ? t('strip.vertical') : t('strip.horizontal')} · ${strip.frames.length} ${t('strip.frames')}`;
+            label.append(name, meta);
+            const badge = document.createElement('span');
+            badge.className = 'strip-workbench-strip-count';
+            badge.textContent = String(strip.frames.length);
+            button.append(image, label, badge);
+            button.addEventListener('click', () => void selectStrip(index));
+            list.appendChild(button);
+        });
+    }
+
+    async function selectStrip(index) {
+        activeIndex = index;
+        selectedFrame = strips[index]?.frames?.length ? 0 : -1;
+        if (strips[index] && !strips[index].image && strips[index].preview) {
+            strips[index].image = await loadImage(strips[index]);
+        }
+        const aspect = document.getElementById('strip-frame-aspect');
+        if (aspect && strips[index]?.gate_aspect) {
+            aspect.value = String(strips[index].gate_aspect);
+        }
+        renderStripList();
+        syncControls();
+        draw();
+    }
+
+    function activeStrip() {
+        return strips[activeIndex] || null;
+    }
+
+    function selectedRegion() {
+        return activeStrip()?.frames?.[selectedFrame] || null;
+    }
+
+    function syncControls() {
+        const frame = selectedRegion();
+        const angle = document.getElementById('strip-frame-angle');
+        if (angle) angle.value = String(frame?.angle_degrees || 0);
+        const empty = document.getElementById('strip-workbench-empty');
+        if (empty) empty.hidden = Boolean(activeStrip()?.image);
+        const status = document.getElementById('strip-workbench-status');
+        if (status && !status.textContent) {
+            status.textContent = activeStrip()
+                ? `${activeStrip().frames.length} ${t('strip.framesDetected')}`
+                : t('strip.noStrip');
+        }
+        const zoomLabel = document.getElementById('strip-workbench-zoom');
+        if (zoomLabel) zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+    }
+
+    function canvasSize() {
+        const dpr = window.devicePixelRatio || 1;
+        const width = canvas.clientWidth || 800;
+        const height = canvas.clientHeight || 600;
+        if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+            canvas.width = Math.round(width * dpr);
+            canvas.height = Math.round(height * dpr);
+        }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        return { width, height, dpr };
+    }
+
+    function imageLayout(strip, size) {
+        const imageWidth = strip?.image?.naturalWidth || strip?.source_width || 1;
+        const imageHeight = strip?.image?.naturalHeight || strip?.source_height || 1;
+        const fit = Math.min(size.width / imageWidth, size.height / imageHeight) * 0.94;
+        const scale = fit * zoom;
+        const width = imageWidth * scale;
+        const height = imageHeight * scale;
+        const left = (size.width - width) / 2 + panX;
+        const top = (size.height - height) / 2 + panY;
+        return { left, top, width, height, scale, imageWidth, imageHeight };
+    }
+
+    function frameCanvasRect(frame, layout) {
+        const centerX = layout.left + (frame.x + frame.width / 2) * layout.width;
+        const centerY = layout.top + (frame.y + frame.height / 2) * layout.height;
+        return {
+            centerX,
+            centerY,
+            width: frame.width * layout.width,
+            height: frame.height * layout.height,
+        };
+    }
+
+    function draw() {
+        if (!ctx || !canvas) return;
+        const size = canvasSize();
+        ctx.clearRect(0, 0, size.width, size.height);
+        const strip = activeStrip();
+        if (!strip) return;
+        const layout = imageLayout(strip, size);
+        if (strip.image) {
+            ctx.drawImage(strip.image, layout.left, layout.top, layout.width, layout.height);
+        }
+        strip.frames.forEach((frame, index) => {
+            const rect = frameCanvasRect(frame, layout);
+            ctx.save();
+            ctx.translate(rect.centerX, rect.centerY);
+            ctx.rotate((frame.angle_degrees || 0) * Math.PI / 180);
+            ctx.lineWidth = index === selectedFrame ? 2.5 : 1.5;
+            ctx.strokeStyle = index === selectedFrame ? '#f4d35e' : '#6fd3ff';
+            ctx.fillStyle = index === selectedFrame ? 'rgba(244,211,94,.12)' : 'rgba(111,211,255,.06)';
+            ctx.fillRect(-rect.width / 2, -rect.height / 2, rect.width, rect.height);
+            ctx.strokeRect(-rect.width / 2, -rect.height / 2, rect.width, rect.height);
+            ctx.fillStyle = index === selectedFrame ? '#f4d35e' : '#6fd3ff';
+            ctx.font = '700 12px system-ui, sans-serif';
+            ctx.fillText(`#${frame.frame_index || index + 1}`, -rect.width / 2 + 7, -rect.height / 2 + 16);
+            ctx.restore();
+        });
+    }
+
+    function pointerToImagePixels(event, layout) {
+        return {
+            x: (event.offsetX - layout.left) / Math.max(1e-6, layout.scale),
+            y: (event.offsetY - layout.top) / Math.max(1e-6, layout.scale),
+        };
+    }
+
+    function hitFrame(event, layout) {
+        const strip = activeStrip();
+        if (!strip) return null;
+        const point = pointerToImagePixels(event, layout);
+        for (let index = strip.frames.length - 1; index >= 0; index--) {
+            const frame = strip.frames[index];
+            const centerX = (frame.x + frame.width / 2) * layout.imageWidth;
+            const centerY = (frame.y + frame.height / 2) * layout.imageHeight;
+            const radians = -(frame.angle_degrees || 0) * Math.PI / 180;
+            const dx = point.x - centerX;
+            const dy = point.y - centerY;
+            const localX = dx * Math.cos(radians) - dy * Math.sin(radians);
+            const localY = dx * Math.sin(radians) + dy * Math.cos(radians);
+            const nx = localX / Math.max(1e-6, frame.width * layout.imageWidth / 2);
+            const ny = localY / Math.max(1e-6, frame.height * layout.imageHeight / 2);
+            if (Math.abs(nx) <= 1.03 && Math.abs(ny) <= 1.03) {
+                let edge = null;
+                if (Math.abs(nx) > 0.86 && Math.abs(ny) < 0.86) edge = nx < 0 ? 'left' : 'right';
+                else if (Math.abs(ny) > 0.86 && Math.abs(nx) < 0.86) edge = ny < 0 ? 'top' : 'bottom';
+                return { index, edge, point };
+            }
+        }
+        return null;
+    }
+
+    function beginDrag(event) {
+        if (event.button !== 0 && event.button !== 1) return;
+        const size = canvasSize();
+        const strip = activeStrip();
+        if (!strip) return;
+        const layout = imageLayout(strip, size);
+        const hit = hitFrame(event, layout);
+        const panning = event.button === 1 || spaceHeld || !hit;
+        if (hit) {
+            selectedFrame = hit.index;
+            syncControls();
+            draw();
+        }
+        drag = {
+            panning,
+            startX: event.clientX,
+            startY: event.clientY,
+            startPanX: panX,
+            startPanY: panY,
+            startFrame: hit ? { ...strip.frames[hit.index] } : null,
+            edge: hit?.edge || null,
+            layout,
+        };
+        canvas.classList.add('is-dragging');
+        canvas.setPointerCapture?.(event.pointerId);
+        event.preventDefault();
+    }
+
+    function updateDrag(event) {
+        if (!drag) return;
+        const dxPixels = event.clientX - drag.startX;
+        const dyPixels = event.clientY - drag.startY;
+        if (drag.panning) {
+            panX = drag.startPanX + dxPixels;
+            panY = drag.startPanY + dyPixels;
+            draw();
+            return;
+        }
+        const strip = activeStrip();
+        const frame = strip?.frames?.[selectedFrame];
+        if (!frame || !drag.startFrame) return;
+        const start = drag.startFrame;
+        const imageWidth = Math.max(1, drag.layout.imageWidth);
+        const imageHeight = Math.max(1, drag.layout.imageHeight);
+        const dx = dxPixels / Math.max(1e-6, drag.layout.scale);
+        const dy = dyPixels / Math.max(1e-6, drag.layout.scale);
+        const radians = -(start.angle_degrees || 0) * Math.PI / 180;
+        const localDx = dx * Math.cos(radians) - dy * Math.sin(radians);
+        const localDy = dx * Math.sin(radians) + dy * Math.cos(radians);
+        const centerX = start.x + start.width / 2;
+        const centerY = start.y + start.height / 2;
+        if (!drag.edge) {
+            frame.x = clamp(start.x + dx / imageWidth, 0, 1 - frame.width);
+            frame.y = clamp(start.y + dy / imageHeight, 0, 1 - frame.height);
+            draw();
+            return;
+        }
+        let width = start.width;
+        let height = start.height;
+        let localCenterDx = 0;
+        let localCenterDy = 0;
+        if (drag.edge === 'left' || drag.edge === 'right') {
+            const sign = drag.edge === 'left' ? -1 : 1;
+            width = clamp(start.width + sign * localDx / imageWidth, 0.02, 1);
+            localCenterDx = sign * (width - start.width) * imageWidth / 2;
+        } else {
+            const sign = drag.edge === 'top' ? -1 : 1;
+            height = clamp(start.height + sign * localDy / imageHeight, 0.02, 1);
+            localCenterDy = sign * (height - start.height) * imageHeight / 2;
+        }
+        const rotate = (start.angle_degrees || 0) * Math.PI / 180;
+        const sourceCenterDx = localCenterDx * Math.cos(rotate) - localCenterDy * Math.sin(rotate);
+        const sourceCenterDy = localCenterDx * Math.sin(rotate) + localCenterDy * Math.cos(rotate);
+        const nextCenterX = centerX + sourceCenterDx / imageWidth;
+        const nextCenterY = centerY + sourceCenterDy / imageHeight;
+        frame.width = width;
+        frame.height = height;
+        frame.x = clamp(nextCenterX - width / 2, 0, 1 - width);
+        frame.y = clamp(nextCenterY - height / 2, 0, 1 - height);
+        draw();
+    }
+
+    function endDrag(event) {
+        if (!drag) return;
+        drag = null;
+        canvas.classList.remove('is-dragging');
+        canvas.releasePointerCapture?.(event.pointerId);
+        draw();
+    }
+
+    function addFrame() {
+        const strip = activeStrip();
+        if (!strip) return;
+        const aspect = clamp(Number(document.getElementById('strip-frame-aspect')?.value || 1.5), 0.3, 4);
+        const imageAspect = strip.source_width / Math.max(1, strip.source_height);
+        let width = 0.18;
+        let height = width * imageAspect / aspect;
+        if (strip.axis === 'vertical') {
+            height = 0.18;
+            width = height / imageAspect * aspect;
+        }
+        const previous = selectedRegion();
+        const x = previous ? Math.min(0.98 - width, previous.x + previous.width + 0.01) : 0.05;
+        const y = previous ? previous.y : (1 - height) / 2;
+        strip.frames.push({
+            x: clamp(x, 0, 1 - width),
+            y: clamp(y, 0, 1 - height),
+            width,
+            height,
+            angle_degrees: Number(document.getElementById('strip-frame-angle')?.value || 0),
+            frame_index: strip.frames.length + 1,
+        });
+        selectedFrame = strip.frames.length - 1;
+        draw();
+        renderStripList();
+    }
+
+    function deleteFrame() {
+        const strip = activeStrip();
+        if (!strip || selectedFrame < 0) return;
+        strip.frames.splice(selectedFrame, 1);
+        strip.frames.forEach((frame, index) => { frame.frame_index = index + 1; });
+        selectedFrame = Math.min(selectedFrame, strip.frames.length - 1);
+        renderStripList();
+        draw();
+    }
+
+    function clearFrames() {
+        const strip = activeStrip();
+        if (!strip) return;
+        strip.frames = [];
+        selectedFrame = -1;
+        renderStripList();
+        draw();
+    }
+
+    async function detectActive() {
+        const strip = activeStrip();
+        if (!strip) return;
+        setStatus(t('strip.detecting'));
+        try {
+            const detection = await invoke('detect_strip_frames', {
+                frameId: strip.parent_frame_id,
+                safeInset: Number(document.getElementById('strip-safe-inset')?.value || 0.015),
+                useExisting: false,
+            });
+            strip.frames = detection.frames.map((frame, index) => ({
+                ...frame,
+                frame_index: index + 1,
+            }));
+            selectedFrame = strip.frames.length ? 0 : -1;
+            syncControls();
+            draw();
+            renderStripList();
+            setStatus(`${strip.frames.length} ${t('strip.framesDetected')}`);
+        } catch (error) {
+            setStatus(String(error));
+        }
+    }
+
+    function setStatus(message) {
+        const status = document.getElementById('strip-workbench-status');
+        if (status) status.textContent = message;
+    }
+
+    function regionsFor(strip) {
+        return strip.frames.map((frame, index) => ({
+            x: frame.x,
+            y: frame.y,
+            width: frame.width,
+            height: frame.height,
+            angle_degrees: frame.angle_degrees || 0,
+            parent_frame_id: strip.parent_frame_id,
+            frame_index: index + 1,
+        }));
+    }
+
+    async function exportSubframes(frameId, regions) {
+        try {
+            await invoke('export_strip_subframes_as_tiff', {
+                frameId,
+                frames: regions,
+            });
+        } catch (error) {
+            if (String(error) !== 'Cancelled') {
+                console.warn('Subframe TIFF export skipped', error);
+            }
+        }
+    }
+
+    async function splitOne(strip) {
+        if (!strip.frames.length) return;
+        const regions = regionsFor(strip);
+        await invoke('split_strip_frame', {
+            frameId: strip.parent_frame_id,
+            frames: regions,
+        });
+        if (document.getElementById('strip-save-tiff')?.checked) {
+            await exportSubframes(strip.parent_frame_id, regions);
+        }
+    }
+
+    async function ultraWideCandidates(rollId, currentParents) {
+        if (!options?.getRollCandidateIds) return [];
+        const seen = new Set(currentParents);
+        const candidates = await options.getRollCandidateIds(rollId);
+        return (candidates || []).filter(id => !seen.has(id));
+    }
+
+    async function confirmSplit() {
+        const splitTargets = strips.filter(strip => strip.frames?.length);
+        if (!splitTargets.length) return;
+        const saveTiff = Boolean(document.getElementById('strip-save-tiff')?.checked);
+        if (saveTiff && splitTargets.length > 1) {
+            options?.showToast?.(t('strip.batchTiffHint'), 'info');
+        }
+        setStatus(t('strip.splitting'));
+        const failures = [];
+        try {
+            const currentParents = new Set(strips.map(item => item.parent_frame_id));
+            const applyRoll = Boolean(document.getElementById('strip-apply-roll')?.checked);
+            const extra = applyRoll
+                ? await ultraWideCandidates(splitTargets[0].roll_id, currentParents)
+                : [];
+            for (const strip of splitTargets) {
+                try {
+                    await splitOne(strip);
+                } catch (error) {
+                    failures.push(error);
+                    console.warn('Strip split skipped', strip.parent_frame_id, error);
+                }
+            }
+            for (const frameId of extra) {
+                try {
+                    const detection = await invoke('detect_strip_frames', {
+                        frameId,
+                        safeInset: Number(document.getElementById('strip-safe-inset')?.value || 0.015),
+                        useExisting: false,
+                    });
+                    const regions = detection.frames.map((frame, index) => ({
+                        x: frame.x,
+                        y: frame.y,
+                        width: frame.width,
+                        height: frame.height,
+                        angle_degrees: frame.angle_degrees || 0,
+                        parent_frame_id: frameId,
+                        frame_index: index + 1,
+                    }));
+                    await invoke('split_strip_frame', {
+                        frameId,
+                        frames: regions,
+                    });
+                    if (saveTiff) await exportSubframes(frameId, regions);
+                } catch (error) {
+                    failures.push(error);
+                    console.warn('Strip batch split skipped', frameId, error);
+                }
+            }
+            await options?.onChanged?.();
+            close();
+            if (failures.length > 0) {
+                options?.showToast?.(
+                    t('strip.splitPartial', { count: failures.length }),
+                    'error'
+                );
+            } else {
+                options?.showToast?.(t('strip.splitDone'), 'success');
+            }
+        } catch (error) {
+            setStatus(`${t('strip.splitFailed')}: ${error}`);
+        }
+    }
+
+    async function restoreOriginal() {
+        const strip = activeStrip();
+        if (!strip) return;
+        try {
+            await invoke('restore_strip_parent', { frameId: strip.parent_frame_id });
+            await options?.onChanged?.();
+            close();
+            options?.showToast?.(t('strip.restored'), 'success');
+        } catch (error) {
+            setStatus(`${t('strip.restoreFailed')}: ${error}`);
+        }
+    }
+
+    function close() {
+        if (!modal) return;
+        modal.hidden = true;
+        modal.setAttribute('aria-hidden', 'true');
+        strips = [];
+        activeIndex = -1;
+        selectedFrame = -1;
+        drag = null;
+    }
+
+    async function open(frameItems) {
+        if (!options || !modal) return;
+        modal.hidden = false;
+        modal.setAttribute('aria-hidden', 'false');
+        setStatus(t('strip.loading'));
+        try {
+            await loadStrips(frameItems);
+            setStatus(activeStrip()
+                ? `${activeStrip().frames.length} ${t('strip.framesDetected')}`
+                : t('strip.noStrip'));
+        } catch (error) {
+            setStatus(`${t('strip.detectFailed')}: ${error}`);
+        }
+    }
+
+    function init(config) {
+        options = config || {};
+        modal = document.getElementById('strip-workbench-modal');
+        canvas = document.getElementById('strip-workbench-canvas');
+        ctx = canvas?.getContext('2d') || null;
+        if (!modal || !canvas || !ctx) return;
+
+        document.getElementById('btn-close-strip-workbench')?.addEventListener('click', close);
+        modal.addEventListener('pointerdown', (event) => {
+            if (event.target === modal) close();
+        });
+        document.getElementById('btn-strip-detection')?.addEventListener('click', detectActive);
+        document.getElementById('btn-strip-add-frame')?.addEventListener('click', addFrame);
+        document.getElementById('btn-strip-delete-frame')?.addEventListener('click', deleteFrame);
+        document.getElementById('btn-strip-clear-frames')?.addEventListener('click', clearFrames);
+        document.getElementById('btn-strip-confirm')?.addEventListener('click', confirmSplit);
+        document.getElementById('btn-strip-restore')?.addEventListener('click', restoreOriginal);
+        document.getElementById('strip-frame-angle')?.addEventListener('input', (event) => {
+            const frame = selectedRegion();
+            if (frame) frame.angle_degrees = Number(event.target.value || 0);
+            draw();
+        });
+        document.getElementById('strip-safe-inset')?.addEventListener('change', detectActive);
+        canvas.addEventListener('pointerdown', beginDrag);
+        canvas.addEventListener('pointermove', updateDrag);
+        canvas.addEventListener('pointerup', endDrag);
+        canvas.addEventListener('pointercancel', endDrag);
+        canvas.addEventListener('wheel', (event) => {
+            event.preventDefault();
+            const next = clamp(zoom * Math.exp(-event.deltaY * 0.001), 0.25, 8);
+            const size = canvasSize();
+            const strip = activeStrip();
+            const layout = imageLayout(strip, size);
+            const pointX = event.offsetX - layout.left;
+            const pointY = event.offsetY - layout.top;
+            const ratio = next / zoom;
+            panX -= pointX * (ratio - 1);
+            panY -= pointY * (ratio - 1);
+            zoom = next;
+            syncControls();
+            draw();
+        }, { passive: false });
+        window.addEventListener('keydown', (event) => {
+            if (modal.hidden) return;
+            if (event.key === 'Escape') close();
+            const target = event.target;
+            const isEditable = target instanceof HTMLElement && (
+                target.matches('input, textarea, select') || target.isContentEditable
+            );
+            if (isEditable) return;
+            if (event.code === 'Space') {
+                spaceHeld = true;
+                event.preventDefault();
+            }
+            if (event.key === 'Delete' || event.key === 'Backspace') deleteFrame();
+        });
+        window.addEventListener('keyup', (event) => {
+            if (event.code === 'Space') spaceHeld = false;
+        });
+        window.addEventListener('resize', () => {
+            if (!modal.hidden) draw();
+        });
+    }
+
+    window.NexFilmStripWorkbench = { init, open, close };
+})();

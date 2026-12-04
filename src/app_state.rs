@@ -1470,7 +1470,8 @@ pub struct TuningParams {
     /// negative inversion, regardless of this flag.
     #[serde(default = "default_inversion_enabled")]
     pub inversion_enabled: bool,
-    /// Placeholder for Phase 2 virtual subframes.
+    /// Normalized crop into the shared source scan. Multiple virtual frames may
+    /// point at one file while keeping independent edit state.
     #[serde(default)]
     pub source_region: Option<SourceRegion>,
     #[serde(flatten)]
@@ -1834,6 +1835,7 @@ pub struct FilmstripItem {
     pub id: String,
     pub roll_id: String,
     pub file_path: String,
+    pub source_region: Option<SourceRegion>,
     pub film_polarity: FilmPolarity,
     pub inversion_enabled: bool,
     /// Preferred thumbnail retained for compatibility with the current UI.

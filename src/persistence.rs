@@ -141,8 +141,7 @@ pub fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
             pipeline_state TEXT NOT NULL DEFAULT '{}',
             math_version INTEGER NOT NULL DEFAULT 3,
             raw_decode_version INTEGER NOT NULL DEFAULT 6,
-            updated_at INTEGER NOT NULL DEFAULT 0,
-            UNIQUE (roll_id, file_path)
+            updated_at INTEGER NOT NULL DEFAULT 0
         )",
         [],
     )?;
@@ -263,6 +262,7 @@ pub fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
     add_roll_column_if_missing(connection, "notes", "TEXT NOT NULL DEFAULT ''")?;
     add_calibration_profile_column_if_missing(connection, "payload", "TEXT NOT NULL DEFAULT '{}'")?;
     migrate_frame_identity_schema(connection)?;
+    migrate_virtual_frame_uniqueness(connection)?;
     backfill_roll_frame_ids(connection)?;
     migrate_legacy_thumbnails(connection)?;
     migrate_raw_decode_settings(connection)?;
@@ -434,7 +434,7 @@ fn migrate_frame_identity_schema(connection: &Connection) -> rusqlite::Result<()
             frame_id TEXT NOT NULL PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
             roll_id TEXT NOT NULL,
             file_path TEXT NOT NULL,
-            source_path TEXT NOT NULL,
+            source_path TEXT NOT NULL DEFAULT '',
             film_polarity TEXT NOT NULL DEFAULT 'negative',
             inversion_enabled INTEGER NOT NULL DEFAULT 0,
             source_region TEXT,
@@ -447,8 +447,7 @@ fn migrate_frame_identity_schema(connection: &Connection) -> rusqlite::Result<()
             pipeline_state TEXT NOT NULL DEFAULT '{}',
             math_version INTEGER NOT NULL DEFAULT 3,
             raw_decode_version INTEGER NOT NULL DEFAULT 6,
-            updated_at INTEGER NOT NULL DEFAULT 0,
-            UNIQUE (roll_id, file_path)
+            updated_at INTEGER NOT NULL DEFAULT 0
          );",
     )?;
 
@@ -568,6 +567,80 @@ fn migrate_frame_identity_schema(connection: &Connection) -> rusqlite::Result<()
     Ok(())
 }
 
+fn image_states_has_legacy_path_unique_index(connection: &Connection) -> rusqlite::Result<bool> {
+    let mut indexes = connection.prepare("PRAGMA index_list(image_states)")?;
+    let index_rows = indexes.query_map([], |row| {
+        Ok((row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+    })?;
+    for row in index_rows {
+        let (index_name, unique) = row?;
+        if unique == 0 {
+            continue;
+        }
+        let mut columns = connection.prepare(&format!("PRAGMA index_info('{index_name}')"))?;
+        let names = columns
+            .query_map([], |row| row.get::<_, String>(2))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if names.len() == 2 && names[0] == "roll_id" && names[1] == "file_path" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Phase 2 allows multiple logical frames to share one source file. Older
+/// databases still carry the `(roll_id, file_path)` UNIQUE index, so the table
+/// is rebuilt once without that stale constraint. Frame ids remain the primary
+/// key and every other column is copied verbatim.
+fn migrate_virtual_frame_uniqueness(connection: &Connection) -> rusqlite::Result<()> {
+    if !image_states_has_legacy_path_unique_index(connection)? {
+        return Ok(());
+    }
+    let transaction = connection.unchecked_transaction()?;
+    transaction.execute_batch(
+        "DROP TABLE IF EXISTS image_states_virtual_v13;
+         CREATE TABLE image_states_virtual_v13 (
+            frame_id TEXT NOT NULL PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+            roll_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            source_path TEXT NOT NULL DEFAULT '',
+            film_polarity TEXT NOT NULL DEFAULT 'negative',
+            inversion_enabled INTEGER NOT NULL DEFAULT 0,
+            source_region TEXT,
+            thumbnail_base64 TEXT,
+            embedded_thumb_base64 TEXT,
+            rendered_thumb_base64 TEXT,
+            params TEXT,
+            geom TEXT,
+            base_color TEXT,
+            pipeline_state TEXT NOT NULL DEFAULT '{}',
+            math_version INTEGER NOT NULL DEFAULT 3,
+            raw_decode_version INTEGER NOT NULL DEFAULT 6,
+            updated_at INTEGER NOT NULL DEFAULT 0
+         );
+         INSERT INTO image_states_virtual_v13 (
+            frame_id, roll_id, file_path, source_path, film_polarity,
+            inversion_enabled, source_region, thumbnail_base64,
+            embedded_thumb_base64, rendered_thumb_base64, params, geom,
+            base_color, pipeline_state, math_version, raw_decode_version,
+            updated_at
+         )
+         SELECT
+            frame_id, roll_id, file_path, source_path, film_polarity,
+            inversion_enabled, source_region, thumbnail_base64,
+            embedded_thumb_base64, rendered_thumb_base64, params, geom,
+            base_color, pipeline_state, math_version, raw_decode_version,
+            updated_at
+         FROM image_states;
+         DROP TABLE image_states;
+         ALTER TABLE image_states_virtual_v13 RENAME TO image_states;
+         CREATE INDEX IF NOT EXISTS image_states_frame_id_idx ON image_states(frame_id);
+         CREATE INDEX IF NOT EXISTS image_states_roll_path_idx ON image_states(roll_id, file_path);",
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
 fn backfill_roll_frame_ids(connection: &Connection) -> rusqlite::Result<()> {
     let rolls = {
         let mut statement =
@@ -587,6 +660,12 @@ fn backfill_roll_frame_ids(connection: &Connection) -> rusqlite::Result<()> {
         let image_paths: Vec<String> = serde_json::from_str(&image_paths_json).unwrap_or_default();
         let existing_frame_ids: Vec<String> =
             serde_json::from_str(&frame_ids_json).unwrap_or_default();
+        if !existing_frame_ids.is_empty() {
+            // Phase 2 rolls can repeat one source path across several virtual
+            // frames, so a path-driven backfill would collapse or duplicate
+            // their ids. An existing ordered id list is authoritative.
+            continue;
+        }
         let mut frame_ids = Vec::with_capacity(image_paths.len());
         for path in &image_paths {
             let path_key = crate::app_state::normalize_frame_path(path);
@@ -1673,6 +1752,175 @@ pub fn delete_images_and_update_rolls(
     replace_rolls(&transaction, updated_rolls)?;
     transaction.commit()?;
     Ok(removed_states)
+}
+
+pub fn save_virtual_frames_and_rolls(
+    connection: &mut Connection,
+    frames: &[crate::app_state::FilmItem],
+    updated_rolls: &[Roll],
+) -> rusqlite::Result<()> {
+    let transaction = connection.transaction()?;
+    for item in frames {
+        let params = serde_json::to_string(&item.params)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let geom = serde_json::to_string(&item.geom)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let base_color = serde_json::to_string(&item.base_color)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let pipeline_state = serde_json::to_string(&item.pipeline_state)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let source_region = item
+            .params
+            .source_region
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        transaction.execute(
+            "INSERT INTO image_states (
+                frame_id, roll_id, file_path, source_path, film_polarity,
+                inversion_enabled, source_region, thumbnail_base64,
+                embedded_thumb_base64, rendered_thumb_base64, params, geom,
+                base_color, pipeline_state, math_version, raw_decode_version,
+                updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(frame_id) DO UPDATE SET
+                roll_id=excluded.roll_id,
+                file_path=excluded.file_path,
+                source_path=excluded.source_path,
+                film_polarity=excluded.film_polarity,
+                inversion_enabled=excluded.inversion_enabled,
+                source_region=excluded.source_region,
+                thumbnail_base64=excluded.thumbnail_base64,
+                embedded_thumb_base64=excluded.embedded_thumb_base64,
+                rendered_thumb_base64=excluded.rendered_thumb_base64,
+                params=excluded.params,
+                geom=excluded.geom,
+                base_color=excluded.base_color,
+                pipeline_state=excluded.pipeline_state,
+                math_version=excluded.math_version,
+                raw_decode_version=excluded.raw_decode_version,
+                updated_at=excluded.updated_at",
+            rusqlite::params![
+                item.id,
+                item.roll_id,
+                item.file_path,
+                item.file_path,
+                item.params.film_polarity.as_str(),
+                i64::from(item.params.inversion_enabled),
+                source_region,
+                item.preferred_thumbnail(),
+                item.embedded_thumbnail_base64,
+                item.rendered_thumbnail_base64,
+                params,
+                geom,
+                base_color,
+                pipeline_state,
+                math_version_for_contract(item.pipeline_state.contract),
+                RAW_DECODE_VERSION,
+                now_timestamp(),
+            ],
+        )?;
+    }
+    replace_rolls(&transaction, updated_rolls)?;
+    transaction.commit()
+}
+
+pub fn replace_virtual_frames_and_rolls(
+    connection: &mut Connection,
+    remove_frame_ids: &[String],
+    frames: &[crate::app_state::FilmItem],
+    updated_rolls: &[Roll],
+) -> rusqlite::Result<()> {
+    let transaction = connection.transaction()?;
+    for frame_id in remove_frame_ids {
+        transaction.execute(
+            "DELETE FROM image_states WHERE frame_id = ?1",
+            rusqlite::params![frame_id],
+        )?;
+    }
+    for item in frames {
+        let params = serde_json::to_string(&item.params)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let geom = serde_json::to_string(&item.geom)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let base_color = serde_json::to_string(&item.base_color)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let pipeline_state = serde_json::to_string(&item.pipeline_state)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let source_region = item
+            .params
+            .source_region
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        transaction.execute(
+            "INSERT INTO image_states (
+                frame_id, roll_id, file_path, source_path, film_polarity,
+                inversion_enabled, source_region, thumbnail_base64,
+                embedded_thumb_base64, rendered_thumb_base64, params, geom,
+                base_color, pipeline_state, math_version, raw_decode_version,
+                updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(frame_id) DO UPDATE SET
+                roll_id=excluded.roll_id,
+                file_path=excluded.file_path,
+                source_path=excluded.source_path,
+                film_polarity=excluded.film_polarity,
+                inversion_enabled=excluded.inversion_enabled,
+                source_region=excluded.source_region,
+                thumbnail_base64=excluded.thumbnail_base64,
+                embedded_thumb_base64=excluded.embedded_thumb_base64,
+                rendered_thumb_base64=excluded.rendered_thumb_base64,
+                params=excluded.params,
+                geom=excluded.geom,
+                base_color=excluded.base_color,
+                pipeline_state=excluded.pipeline_state,
+                math_version=excluded.math_version,
+                raw_decode_version=excluded.raw_decode_version,
+                updated_at=excluded.updated_at",
+            rusqlite::params![
+                item.id,
+                item.roll_id,
+                item.file_path,
+                item.file_path,
+                item.params.film_polarity.as_str(),
+                i64::from(item.params.inversion_enabled),
+                source_region,
+                item.preferred_thumbnail(),
+                item.embedded_thumbnail_base64,
+                item.rendered_thumbnail_base64,
+                params,
+                geom,
+                base_color,
+                pipeline_state,
+                math_version_for_contract(item.pipeline_state.contract),
+                RAW_DECODE_VERSION,
+                now_timestamp(),
+            ],
+        )?;
+    }
+    replace_rolls(&transaction, updated_rolls)?;
+    transaction.commit()
+}
+
+pub fn delete_frame_ids_and_update_rolls(
+    connection: &mut Connection,
+    frame_ids: &[String],
+    updated_rolls: &[Roll],
+) -> rusqlite::Result<usize> {
+    let transaction = connection.transaction()?;
+    let mut removed = 0usize;
+    for frame_id in frame_ids {
+        removed += transaction.execute(
+            "DELETE FROM image_states WHERE frame_id = ?1",
+            rusqlite::params![frame_id],
+        )?;
+    }
+    replace_rolls(&transaction, updated_rolls)?;
+    transaction.commit()?;
+    Ok(removed)
 }
 
 pub fn relocate_roll_image(
@@ -3025,7 +3273,7 @@ mod tests {
     }
 
     #[test]
-    fn relocation_collision_rolls_back_image_and_roll_metadata() {
+    fn relocation_allows_virtual_frames_to_share_a_source_path() {
         let mut connection = Connection::open_in_memory().unwrap();
         init_schema(&connection).unwrap();
         let original = sample_roll("roll-a", &["old.dng", "occupied.dng"]);
@@ -3040,17 +3288,17 @@ mod tests {
         }
         let updated = sample_roll("roll-a", &["occupied.dng", "occupied.dng"]);
 
-        assert!(relocate_roll_image(
+        relocate_roll_image(
             &mut connection,
             "roll-a",
             "old.dng",
             "occupied.dng",
-            &[updated]
+            &[updated],
         )
-        .is_err());
+        .unwrap();
 
-        assert!(row_exists(&connection, "roll-a", "old.dng").unwrap());
-        assert_eq!(load_rolls(&connection).unwrap()[0], original);
+        assert!(row_exists(&connection, "roll-a", "occupied.dng").unwrap());
+        assert!(!row_exists(&connection, "roll-a", "old.dng").unwrap());
     }
 
     #[test]
@@ -3469,5 +3717,70 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn phase2_migration_allows_multiple_frames_to_share_one_source_path() {
+        let connection = Connection::open_in_memory().unwrap();
+        configure_connection(&connection).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE image_states (
+                    frame_id TEXT NOT NULL PRIMARY KEY,
+                    roll_id TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    source_path TEXT NOT NULL DEFAULT '',
+                    film_polarity TEXT NOT NULL DEFAULT 'negative',
+                    inversion_enabled INTEGER NOT NULL DEFAULT 0,
+                    source_region TEXT,
+                    thumbnail_base64 TEXT,
+                    embedded_thumb_base64 TEXT,
+                    rendered_thumb_base64 TEXT,
+                    params TEXT,
+                    geom TEXT,
+                    base_color TEXT,
+                    pipeline_state TEXT NOT NULL DEFAULT '{}',
+                    math_version INTEGER NOT NULL DEFAULT 3,
+                    raw_decode_version INTEGER NOT NULL DEFAULT 6,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE (roll_id, file_path)
+                );",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO image_states (frame_id, roll_id, file_path, params)
+                 VALUES ('frame-parent', 'roll-a', 'strip.tif', '{}')",
+                [],
+            )
+            .unwrap();
+        assert!(image_states_has_legacy_path_unique_index(&connection).unwrap());
+
+        init_schema(&connection).unwrap();
+
+        assert!(!image_states_has_legacy_path_unique_index(&connection).unwrap());
+        connection
+            .execute(
+                "INSERT INTO image_states (frame_id, roll_id, file_path, params)
+                 VALUES ('frame-child-1', 'roll-a', 'strip.tif', '{}')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO image_states (frame_id, roll_id, file_path, params)
+                 VALUES ('frame-child-2', 'roll-a', 'strip.tif', '{}')",
+                [],
+            )
+            .unwrap();
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM image_states
+                 WHERE roll_id = 'roll-a' AND file_path = 'strip.tif'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 3);
     }
 }

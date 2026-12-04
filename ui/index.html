@@ -63,6 +63,13 @@
             </div>
         </div>
         <div class="menu-group hover:text-zinc-100 px-2 py-1 relative group">
+            <button type="button" class="menu-trigger" data-i18n="menu.tools" aria-haspopup="menu" aria-expanded="false" aria-controls="menu-tools-popover">Tools</button>
+            <div id="menu-tools-popover" role="menu" class="menu-popover absolute left-0 top-full mt-0 hidden group-hover:block bg-[#1C1C1E] border border-[#28282c] shadow-lg rounded w-56 py-1 z-50">
+                <button type="button" class="menu-item" id="menu-tools-strip-crop" data-i18n="strip.menuOpen">Strip Auto-Crop</button>
+                <button type="button" class="menu-item" id="btn-calibrate-density" data-i18n="calibration.action">Calibrate Film</button>
+            </div>
+        </div>
+        <div class="menu-group hover:text-zinc-100 px-2 py-1 relative group">
             <button type="button" class="menu-trigger" data-i18n="menu.help" aria-haspopup="menu" aria-expanded="false" aria-controls="menu-help-popover">Help</button>
             <div id="menu-help-popover" role="menu" class="menu-popover absolute left-0 top-full mt-0 hidden group-hover:block bg-[#1C1C1E] border border-[#28282c] shadow-lg rounded w-40 py-1 z-50">
                 <button type="button" class="menu-item" id="menu-about" data-i18n="menu.about">About NexFilm</button>
@@ -217,10 +224,14 @@
                     <span id="library-selection-count" class="text-[11px] text-zinc-400 font-medium">0 selected</span>
                     <button id="btn-select-all" type="button" class="library-toolbar-button" data-i18n="actions.selectAll">Select All</button>
                     <button id="btn-delete-library-images" type="button" class="library-toolbar-button library-toolbar-button-danger" data-i18n="actions.deleteSelected" disabled>Delete Selected</button>
-                    <button id="btn-calibrate-density" type="button" class="library-toolbar-button library-toolbar-button-primary" data-i18n="calibration.action">Calibrate Film</button>
                 </div>
             </div>
             <div class="view-content library-content flex-1 p-8 overflow-y-auto custom-scrollbar">
+                <div id="strip-suggestion-banner" class="strip-suggestion-banner" hidden>
+                    <span data-i18n="strip.suggestion">This scan looks like a long strip. Split it into virtual subframes?</span>
+                    <button id="btn-strip-suggestion-open" type="button" data-i18n="strip.openSuggestion">Open Split Workbench</button>
+                    <button id="btn-strip-suggestion-dismiss" type="button" aria-label="Dismiss" data-i18n-aria-label="strip.dismissSuggestion">&times;</button>
+                </div>
                 <div id="library-empty" class="w-full h-full flex flex-col items-center justify-center text-zinc-600 gap-4">
                     <svg xmlns="http://www.w3.org/2000/svg" class="h-16 w-16 opacity-50" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
@@ -1372,6 +1383,13 @@
                         </select>
                     </div>
                     <div class="import-form-row flex items-center justify-between">
+                        <label for="roll-strip-scan" class="text-[11px] font-bold tracking-widest text-zinc-500 uppercase" data-i18n="strip.rollScan">Strip scan</label>
+                        <label class="flex items-center gap-2 text-[11px] text-zinc-400">
+                            <input id="roll-strip-scan" type="checkbox" class="accent-zinc-300">
+                            <span data-i18n="strip.rollScanHint">Open the split workbench after import</span>
+                        </label>
+                    </div>
+                    <div class="import-form-row flex items-center justify-between">
                         <label for="roll-date" class="text-[11px] font-bold tracking-widest text-zinc-500 uppercase">Date</label>
                         <input type="date" id="roll-date" class="bg-[#1C1C1E] border border-[#28282c] text-zinc-300 text-[12px] rounded px-3 py-1.5 focus:outline-none focus:border-zinc-500 w-48">
                     </div>
@@ -1877,6 +1895,70 @@
         <div class="library-context-menu-heading" id="library-context-menu-heading">1 frame selected</div>
         <button type="button" role="menuitem" data-library-context-action="negative" data-i18n="context.setNegative">Switch to Negative</button>
         <button type="button" role="menuitem" data-library-context-action="positive" data-i18n="context.setPositive">Switch to Positive</button>
+        <button type="button" role="menuitem" data-library-context-action="strip-crop" data-i18n="strip.menuOpen">Strip Auto-Crop</button>
+        <button type="button" role="menuitem" data-library-context-action="calibrate" data-i18n="calibration.action">Calibrate Film</button>
+    </div>
+
+    <div id="strip-workbench-modal" class="strip-workbench-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="strip-workbench-title" hidden>
+        <section class="strip-workbench-dialog">
+            <header class="strip-workbench-header">
+                <div>
+                    <h2 id="strip-workbench-title" data-i18n="strip.title">Strip Auto-Crop</h2>
+                    <p id="strip-workbench-subtitle" data-i18n="strip.subtitle">Review the detected frames, then split the source into virtual subframes.</p>
+                </div>
+                <button id="btn-close-strip-workbench" type="button" class="calibration-dialog-close" data-i18n-aria-label="actions.close" aria-label="Close">&times;</button>
+            </header>
+            <div class="strip-workbench-body">
+                <aside class="strip-workbench-list">
+                    <div class="strip-workbench-list-heading">
+                        <span data-i18n="strip.strips">Strips</span>
+                        <span id="strip-workbench-count">0</span>
+                    </div>
+                    <div id="strip-workbench-strip-list" class="strip-workbench-strips"></div>
+                </aside>
+                <main class="strip-workbench-canvas-column">
+                    <div id="strip-workbench-canvas-wrap" class="strip-workbench-canvas-wrap">
+                        <canvas id="strip-workbench-canvas" tabindex="0"></canvas>
+                        <div id="strip-workbench-empty" class="strip-workbench-empty" data-i18n="strip.noStrip">Select a long strip to begin.</div>
+                    </div>
+                    <div class="strip-workbench-toolbar">
+                        <button id="btn-strip-detection" type="button" data-i18n="strip.detect">Detect Frames</button>
+                        <button id="btn-strip-add-frame" type="button" data-i18n="strip.addFrame">Add Frame</button>
+                        <button id="btn-strip-delete-frame" type="button" data-i18n="strip.deleteFrame">Delete Frame</button>
+                        <button id="btn-strip-clear-frames" type="button" data-i18n="strip.clearFrames">Clear</button>
+                        <span id="strip-workbench-zoom" class="strip-workbench-zoom">100%</span>
+                    </div>
+                </main>
+                <aside class="strip-workbench-properties">
+                    <h3 data-i18n="strip.guides">Guides</h3>
+                    <label class="strip-workbench-field">
+                        <span data-i18n="strip.aspect">Frame aspect</span>
+                        <input id="strip-frame-aspect" type="number" min="0.3" max="4" step="0.001" value="1.5">
+                    </label>
+                    <label class="strip-workbench-field">
+                        <span data-i18n="strip.safeInset">Safe inset</span>
+                        <input id="strip-safe-inset" type="range" min="0" max="0.12" step="0.005" value="0.015">
+                    </label>
+                    <label class="strip-workbench-field">
+                        <span data-i18n="strip.angle">Tilt</span>
+                        <input id="strip-frame-angle" type="range" min="-8" max="8" step="0.1" value="0">
+                    </label>
+                    <label class="strip-workbench-check">
+                        <input id="strip-save-tiff" type="checkbox">
+                        <span data-i18n="strip.saveTiff">Also save each subframe as a 16-bit TIFF</span>
+                    </label>
+                    <label class="strip-workbench-check">
+                        <input id="strip-apply-roll" type="checkbox">
+                        <span data-i18n="strip.applyRoll">Apply to the other strips in this roll</span>
+                    </label>
+                    <div class="strip-workbench-actions">
+                        <button id="btn-strip-restore" type="button" data-i18n="strip.restore">Restore Original</button>
+                        <button id="btn-strip-confirm" type="button" class="primary" data-i18n="strip.confirm">Confirm Split</button>
+                    </div>
+                    <p id="strip-workbench-status" class="strip-workbench-status" aria-live="polite"></p>
+                </aside>
+            </div>
+        </section>
     </div>
 
     <script src="geometry.js"></script>
@@ -1891,6 +1973,7 @@
     <script src="tone-curve.js"></script>
     <script src="export-settings.js"></script>
     <script src="i18n.js"></script>
+    <script src="strip-workbench.js"></script>
     <script src="main.js"></script>
     <script src="import-controls.js"></script>
 </body>

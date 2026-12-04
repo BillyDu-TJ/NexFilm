@@ -10,8 +10,9 @@ use crate::app_state::{
     InputDomainConfidence, InputDomainRecord, InputDomainSource, InputPrimaries, InputReference,
     InputTransferCurve, PipelineProcessingReport, PipelineState, ProcessingContract, RenderMapping,
     RenderMode, Roll, RollBaseStatus, RollCalibrationFormat, RollCalibrationMode,
-    RollCalibrationStatus, RollDmaxStatus, RollFrameStatus, RollToneStatus, TuningParams,
-    WorkingBasis, CALIBRATION_PROFILE_PAYLOAD_VERSION, CALIBRATION_PROFILE_SCHEMA_VERSION,
+    RollCalibrationStatus, RollDmaxStatus, RollFrameStatus, RollToneStatus, SourceRegion,
+    TuningParams, WorkingBasis, CALIBRATION_PROFILE_PAYLOAD_VERSION,
+    CALIBRATION_PROFILE_SCHEMA_VERSION,
 };
 use crate::batch_settings::{BatchCopyResult, ImageKey};
 use crate::calibration_fit::{
@@ -122,6 +123,10 @@ fn ensure_current_development_generation(epoch: &AtomicU64, generation: u64) -> 
     (epoch.load(Ordering::Acquire) == generation)
         .then_some(())
         .ok_or_else(|| STALE_DEVELOPMENT_OPERATION.to_string())
+}
+
+fn preserve_virtual_source_region(item: &FilmItem, params: &mut TuningParams) {
+    params.source_region = item.params.source_region.clone();
 }
 
 fn forward_indexed_results_in_order<T>(
@@ -6957,7 +6962,12 @@ fn decode_direct_rgb_encoded_f32(
     target_long_edge: u32,
     mode: DecodeMode,
 ) -> Result<ImageBuffer<Rgb<f32>, Vec<f32>>, String> {
-    let target_long_edge = target_long_edge.min(estimate_target_long_edge(mode)).max(1);
+    let target_long_edge = if mode == DecodeMode::DevelopProxy {
+        target_long_edge.min(MAX_PREVIEW_PROXY_LONG_EDGE)
+    } else {
+        target_long_edge
+    }
+    .max(1);
     if is_tiff_extension(path) {
         return decode_tiff_direct_f32(path, target_long_edge);
     }
@@ -8388,7 +8398,9 @@ fn persist_import_batch(
                      math_version, raw_decode_version, updated_at
                  )
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-                 ON CONFLICT(roll_id, file_path) DO UPDATE SET
+                 ON CONFLICT(frame_id) DO UPDATE SET
+                 roll_id=excluded.roll_id,
+                 file_path=excluded.file_path,
                  source_path=excluded.source_path,
                  film_polarity=excluded.film_polarity,
                  inversion_enabled=excluded.inversion_enabled,
@@ -9372,6 +9384,7 @@ fn filmstrip_item(item: &FilmItem) -> FilmstripItem {
         id: item.id.clone(),
         roll_id: item.roll_id.clone(),
         file_path: item.file_path.clone(),
+        source_region: item.params.source_region.clone(),
         film_polarity: item.params.film_polarity,
         inversion_enabled: item.params.inversion_enabled,
         thumbnail_base64: item.preferred_thumbnail().to_string(),
@@ -9412,10 +9425,12 @@ fn activate_library_roll(state: &EngineState, roll: &Roll) -> Result<Vec<String>
     let mut activated_ids = Vec::new();
     for entry in state.items.iter() {
         let mut item = write_lock(entry.value());
-        if item.roll_id == roll.roll_id
-            && (roll_frame_ids.contains(item.id.as_str())
-                || roll_paths.contains(&normalize_path(&item.file_path)))
-        {
+        let belongs_to_roll = if roll_frame_ids.is_empty() {
+            roll_paths.contains(&normalize_path(&item.file_path))
+        } else {
+            roll_frame_ids.contains(item.id.as_str())
+        };
+        if item.roll_id == roll.roll_id && belongs_to_roll {
             item.in_library = true;
             item.is_loose = is_loose_roll;
             activated_ids.push(item.id.clone());
@@ -9486,6 +9501,7 @@ pub async fn get_roll_filmstrip(
                 id: format!("archive_missing_{}_{}", roll_id, strip.len()),
                 roll_id: roll_id.clone(),
                 file_path: path.clone(),
+                source_region: None,
                 film_polarity: roll.film_polarity,
                 inversion_enabled: false,
                 thumbnail_base64: if std::fs::File::open(path).is_ok() {
@@ -9503,6 +9519,531 @@ pub async fn get_roll_filmstrip(
         }
     }
     Ok(strip)
+}
+
+#[derive(Serialize)]
+pub struct StripFrameView {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub angle_degrees: f32,
+    pub frame_index: u32,
+}
+
+#[derive(Serialize)]
+pub struct StripDetectionView {
+    pub parent_frame_id: String,
+    pub roll_id: String,
+    pub file_path: String,
+    pub axis: String,
+    pub angle_degrees: f32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub gate_aspect: f32,
+    pub frames: Vec<StripFrameView>,
+}
+
+fn strip_parent_id(state: &EngineState, frame_id: &str) -> Result<String, String> {
+    let entry = state
+        .items
+        .get(frame_id)
+        .ok_or_else(|| format!("Frame is no longer available: {frame_id}"))?;
+    let item = read_lock(entry.value());
+    Ok(item
+        .params
+        .source_region
+        .as_ref()
+        .and_then(|region| region.parent_frame_id.clone())
+        .unwrap_or_else(|| item.id.clone()))
+}
+
+fn existing_strip_children(state: &EngineState, parent_id: &str) -> Vec<String> {
+    let mut children = state
+        .items
+        .iter()
+        .filter_map(|entry| {
+            let item = read_lock(entry.value());
+            (item
+                .params
+                .source_region
+                .as_ref()
+                .and_then(|region| region.parent_frame_id.as_deref())
+                == Some(parent_id))
+            .then(|| {
+                (
+                    item.params
+                        .source_region
+                        .as_ref()
+                        .and_then(|region| region.frame_index)
+                        .unwrap_or(u32::MAX),
+                    item.id.clone(),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    children.sort_by_key(|(index, _)| *index);
+    children.into_iter().map(|(_, id)| id).collect()
+}
+
+fn replace_roll_strip_group(
+    roll: &mut Roll,
+    parent_id: &str,
+    old_child_ids: &[String],
+    replacements: &[(String, String)],
+) {
+    let mut replaced = false;
+    let mut image_paths = Vec::with_capacity(roll.image_paths.len() + replacements.len());
+    let mut frame_ids = Vec::with_capacity(roll.frame_ids.len() + replacements.len());
+    for index in 0..roll.image_paths.len().max(roll.frame_ids.len()) {
+        let frame_id = roll.frame_ids.get(index).cloned();
+        let path = roll.image_paths.get(index).cloned();
+        let belongs_to_group = frame_id.as_deref() == Some(parent_id)
+            || frame_id
+                .as_deref()
+                .is_some_and(|id| old_child_ids.iter().any(|child| child == id));
+        if belongs_to_group {
+            if !replaced {
+                for (child_id, child_path) in replacements {
+                    frame_ids.push(child_id.clone());
+                    image_paths.push(child_path.clone());
+                }
+                replaced = true;
+            }
+            continue;
+        }
+        if let Some(path) = path {
+            image_paths.push(path);
+        }
+        if let Some(frame_id) = frame_id {
+            frame_ids.push(frame_id);
+        }
+    }
+    if !replaced {
+        for (child_id, child_path) in replacements {
+            frame_ids.push(child_id.clone());
+            image_paths.push(child_path.clone());
+        }
+    }
+    roll.image_paths = image_paths;
+    roll.frame_ids = frame_ids;
+}
+
+#[tauri::command]
+pub async fn detect_strip_frames(
+    frame_id: String,
+    safe_inset: Option<f32>,
+    use_existing: Option<bool>,
+    state: State<'_, EngineState>,
+) -> Result<StripDetectionView, String> {
+    let parent_id = strip_parent_id(&state, &frame_id)?;
+    let parent_entry = state
+        .items
+        .get(&parent_id)
+        .ok_or_else(|| format!("Parent strip is no longer available: {parent_id}"))?;
+    let (file_path, roll_id) = {
+        let item = read_lock(parent_entry.value());
+        (item.file_path.clone(), item.roll_id.clone())
+    };
+    let roll_format = read_lock(&state.rolls)
+        .iter()
+        .find(|roll| roll.roll_id == roll_id)
+        .map(|roll| roll.format.clone())
+        .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
+    let gate_aspect = crate::strip_split::format_gate_aspect(&roll_format);
+    if use_existing.unwrap_or(false) {
+        let mut frames = {
+            let children = existing_strip_children(&state, &parent_id);
+            children
+                .into_iter()
+                .filter_map(|child_id| {
+                    let entry = state.items.get(&child_id)?;
+                    let item = read_lock(entry.value());
+                    let region = item.params.source_region.clone()?;
+                    Some(StripFrameView {
+                        x: region.x,
+                        y: region.y,
+                        width: region.width,
+                        height: region.height,
+                        angle_degrees: region.angle_degrees,
+                        frame_index: region.frame_index.unwrap_or(0),
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        frames.sort_by_key(|frame| frame.frame_index);
+        if !frames.is_empty() {
+            let (source_width, source_height) = {
+                let item = read_lock(parent_entry.value());
+                let fallback = decode_image_buffer(&item.file_path, DecodeMode::DevelopProxy)?;
+                fallback.dimensions()
+            };
+            return Ok(StripDetectionView {
+                parent_frame_id: parent_id,
+                roll_id,
+                file_path,
+                axis: if source_width >= source_height {
+                    "horizontal".to_string()
+                } else {
+                    "vertical".to_string()
+                },
+                angle_degrees: frames
+                    .first()
+                    .map(|frame| frame.angle_degrees)
+                    .unwrap_or(0.0),
+                source_width,
+                source_height,
+                gate_aspect,
+                frames,
+            });
+        }
+    }
+
+    let pitch_ratio = crate::strip_split::strip_pitch_ratio(&roll_format);
+    let rebate_inset = crate::strip_split::format_rebate_inset(&roll_format);
+    let requested_inset = safe_inset.unwrap_or(0.015);
+    let detection = tokio::task::spawn_blocking(move || {
+        let image = decode_image_buffer(&file_path, DecodeMode::DevelopProxy)?;
+        let detection = crate::strip_split::detect_strip_frames_with_insets(
+            &image::DynamicImage::ImageRgb16(image),
+            pitch_ratio,
+            requested_inset,
+            requested_inset + rebate_inset,
+        )?;
+        Ok::<_, String>((detection, file_path))
+    })
+    .await
+    .map_err(|error| format!("Strip detection worker failed: {error}"))??;
+    let (detection, file_path) = detection;
+    let frames = detection
+        .frames
+        .into_iter()
+        .enumerate()
+        .map(|(index, frame)| StripFrameView {
+            x: frame.x,
+            y: frame.y,
+            width: frame.width,
+            height: frame.height,
+            angle_degrees: frame.angle_degrees,
+            frame_index: index as u32 + 1,
+        })
+        .collect();
+    Ok(StripDetectionView {
+        parent_frame_id: parent_id,
+        roll_id,
+        file_path,
+        axis: detection.axis,
+        angle_degrees: detection.angle_degrees,
+        source_width: detection.source_width,
+        source_height: detection.source_height,
+        gate_aspect,
+        frames,
+    })
+}
+
+#[tauri::command]
+pub fn get_strip_candidate_ids(
+    roll_id: String,
+    state: State<'_, EngineState>,
+) -> Result<Vec<String>, String> {
+    let mut candidates = state
+        .items
+        .iter()
+        .filter_map(|entry| strip_candidate_id(&read_lock(entry.value()), &roll_id))
+        .collect::<Vec<_>>();
+    candidates.sort();
+    Ok(candidates)
+}
+
+fn embedded_thumbnail_dimensions(encoded: &str) -> Option<(u32, u32)> {
+    let payload = encoded
+        .split_once(',')
+        .map(|(_, payload)| payload)
+        .unwrap_or(encoded);
+    let bytes = general_purpose::STANDARD.decode(payload.trim()).ok()?;
+    image::io::Reader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+fn strip_candidate_dimensions(item: &FilmItem) -> Option<(u32, u32)> {
+    embedded_thumbnail_dimensions(&item.embedded_thumbnail_base64)
+        .or_else(|| image::image_dimensions(&item.file_path).ok())
+}
+
+fn strip_candidate_id(item: &FilmItem, roll_id: &str) -> Option<String> {
+    if item.roll_id != roll_id || !item.in_library || item.params.source_region.is_some() {
+        return None;
+    }
+    let (width, height) = strip_candidate_dimensions(item)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let ratio = width as f32 / height as f32;
+    (ratio >= 2.8 || ratio <= 0.36).then(|| item.id.clone())
+}
+
+#[tauri::command]
+pub async fn split_strip_frame(
+    frame_id: String,
+    frames: Vec<SourceRegion>,
+    state: State<'_, EngineState>,
+) -> Result<Vec<FilmstripItem>, String> {
+    if frames.is_empty() {
+        return Err("At least one subframe is required.".to_string());
+    }
+    let parent_id = strip_parent_id(&state, &frame_id)?;
+    let _mutation = state.roll_mutation.lock().await;
+    let parent_entry = state
+        .items
+        .get(&parent_id)
+        .ok_or_else(|| format!("Parent strip is no longer available: {parent_id}"))?
+        .clone();
+    let (roll_id, file_path, embedded_thumbnail, parent_params, pipeline_state, is_loose) = {
+        let item = read_lock(&parent_entry);
+        (
+            item.roll_id.clone(),
+            item.file_path.clone(),
+            item.embedded_thumbnail_base64.clone(),
+            item.params.clone(),
+            item.pipeline_state.clone(),
+            item.is_loose,
+        )
+    };
+    let old_child_ids = existing_strip_children(&state, &parent_id);
+    let mut rolls = read_lock(&state.rolls).clone();
+    let roll = rolls
+        .iter_mut()
+        .find(|roll| roll.roll_id == roll_id)
+        .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
+    let mut children = Vec::with_capacity(frames.len());
+    let mut replacements = Vec::with_capacity(frames.len());
+    for (index, mut region) in frames.into_iter().enumerate() {
+        let frame_index = index as u32 + 1;
+        region.parent_frame_id = Some(parent_id.clone());
+        region.frame_index = Some(frame_index);
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut params = parent_params.clone();
+        params.source_region = Some(region.clone());
+        params.inversion_enabled = false;
+        params.density = crate::app_state::DensityParams::default();
+        let thumbnail = crate::source_region::crop_base64_thumbnail(&embedded_thumbnail, &region)
+            .unwrap_or_else(|| FALLBACK_THUMB.to_string());
+        let child = FilmItem {
+            id: id.clone(),
+            roll_id: roll_id.clone(),
+            file_path: file_path.clone(),
+            embedded_thumbnail_base64: thumbnail,
+            rendered_thumbnail_base64: None,
+            original_proxy: None,
+            proxy_image: None,
+            prophoto_estimate_proxy: None,
+            relative_transmission_proxy: None,
+            relative_transmission_quality: None,
+            pristine_proxy: None,
+            base_color: BaseColor::default(),
+            runtime_pipeline_state: None,
+            runtime_density_provenance: None,
+            runtime_pipeline_key: None,
+            runtime_frame_base: None,
+            runtime_frame_highlight: None,
+            pipeline_state: pipeline_state.clone(),
+            params,
+            geom: GeometryState::default(),
+            is_loose,
+            in_library: true,
+        };
+        replacements.push((id, file_path.clone()));
+        children.push(child);
+    }
+    replace_roll_strip_group(roll, &parent_id, &old_child_ids, &replacements);
+    let persisted_rolls = rolls.clone();
+    let persisted_remove_ids = old_child_ids.clone();
+    let children = tokio::task::spawn_blocking(move || {
+        let mut connection = persistence::open_connection()
+            .map_err(|error| format!("Failed to open image database: {error}"))?;
+        persistence::replace_virtual_frames_and_rolls(
+            &mut connection,
+            &persisted_remove_ids,
+            &children,
+            &persisted_rolls,
+        )
+        .map_err(|error| format!("Failed to persist virtual subframes: {error}"))?;
+        update_rolls_compatibility_mirror(&persisted_rolls);
+        Ok::<_, String>(children)
+    })
+    .await
+    .map_err(|error| format!("Virtual subframe worker failed: {error}"))??;
+
+    for child_id in &old_child_ids {
+        state.items.remove(child_id);
+    }
+    {
+        let mut parent = write_lock(&parent_entry);
+        parent.in_library = false;
+        parent.original_proxy = None;
+        parent.proxy_image = None;
+        parent.prophoto_estimate_proxy = None;
+        parent.relative_transmission_proxy = None;
+        parent.relative_transmission_quality = None;
+        parent.pristine_proxy = None;
+        parent.runtime_pipeline_state = None;
+        parent.runtime_density_provenance = None;
+        parent.runtime_pipeline_key = None;
+    }
+    let child_ids = children
+        .iter()
+        .map(|child| child.id.clone())
+        .collect::<Vec<_>>();
+    let insertion_anchor = {
+        let order = read_lock(&state.item_order);
+        order
+            .iter()
+            .position(|id| id == &parent_id || old_child_ids.iter().any(|child| child == id))
+            .unwrap_or(order.len())
+    };
+    {
+        let mut order = write_lock(&state.item_order);
+        order.retain(|id| id != &parent_id && !old_child_ids.iter().any(|child| child == id));
+        let insertion = insertion_anchor.min(order.len());
+        for (offset, child_id) in child_ids.iter().enumerate() {
+            order.insert(insertion + offset, child_id.clone());
+        }
+        write_lock(&state.proxy_loaded_order)
+            .retain(|id| id != &parent_id && !old_child_ids.iter().any(|child| child == id));
+    }
+    let mut stored_children = children;
+    for child in stored_children.drain(..) {
+        state
+            .items
+            .insert(child.id.clone(), Arc::new(RwLock::new(child)));
+    }
+    *write_lock(&state.rolls) = rolls;
+    Ok(child_ids
+        .iter()
+        .filter_map(|id| state.items.get(id))
+        .map(|entry| filmstrip_item(&read_lock(entry.value())))
+        .collect())
+}
+
+#[tauri::command]
+pub async fn restore_strip_parent(
+    frame_id: String,
+    state: State<'_, EngineState>,
+) -> Result<FilmstripItem, String> {
+    let parent_id = strip_parent_id(&state, &frame_id)?;
+    let _mutation = state.roll_mutation.lock().await;
+    let parent_entry = state
+        .items
+        .get(&parent_id)
+        .ok_or_else(|| format!("Parent strip is no longer available: {parent_id}"))?
+        .clone();
+    let (roll_id, file_path) = {
+        let parent = read_lock(&parent_entry);
+        (parent.roll_id.clone(), parent.file_path.clone())
+    };
+    let old_child_ids = existing_strip_children(&state, &parent_id);
+    let mut rolls = read_lock(&state.rolls).clone();
+    let roll = rolls
+        .iter_mut()
+        .find(|roll| roll.roll_id == roll_id)
+        .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
+    replace_roll_strip_group(
+        roll,
+        &parent_id,
+        &old_child_ids,
+        &[(parent_id.clone(), file_path)],
+    );
+    let persisted_rolls = rolls.clone();
+    let remove_ids = old_child_ids.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut connection = persistence::open_connection()
+            .map_err(|error| format!("Failed to open image database: {error}"))?;
+        persistence::delete_frame_ids_and_update_rolls(
+            &mut connection,
+            &remove_ids,
+            &persisted_rolls,
+        )
+        .map_err(|error| format!("Failed to restore the parent strip: {error}"))?;
+        update_rolls_compatibility_mirror(&persisted_rolls);
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|error| format!("Strip restore worker failed: {error}"))??;
+    for child_id in &old_child_ids {
+        state.items.remove(child_id);
+    }
+    {
+        let mut parent = write_lock(&parent_entry);
+        parent.in_library = true;
+    }
+    {
+        let mut order = write_lock(&state.item_order);
+        let insertion = order
+            .iter()
+            .position(|id| old_child_ids.iter().any(|child| child == id))
+            .unwrap_or(order.len());
+        order.retain(|id| id != &parent_id && !old_child_ids.iter().any(|child| child == id));
+        let insertion = insertion.min(order.len());
+        order.insert(insertion, parent_id.clone());
+        write_lock(&state.proxy_loaded_order)
+            .retain(|id| !old_child_ids.iter().any(|child| child == id));
+    }
+    *write_lock(&state.rolls) = rolls;
+    let result = filmstrip_item(&read_lock(&parent_entry));
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn export_strip_subframes_as_tiff(
+    frame_id: String,
+    frames: Vec<SourceRegion>,
+    state: State<'_, EngineState>,
+) -> Result<Vec<String>, String> {
+    if frames.is_empty() {
+        return Err("At least one subframe is required.".to_string());
+    }
+    let parent_id = strip_parent_id(&state, &frame_id)?;
+    let parent_entry = state
+        .items
+        .get(&parent_id)
+        .ok_or_else(|| format!("Parent strip is no longer available: {parent_id}"))?;
+    let file_path = read_lock(parent_entry.value()).file_path.clone();
+    let folder = tokio::task::spawn_blocking(|| {
+        FileDialog::new()
+            .set_title("Export Subframes as 16-bit TIFF")
+            .pick_folder()
+    })
+    .await
+    .map_err(|error| format!("Dialog error: {error:?}"))?
+    .ok_or_else(|| "Cancelled".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let source = decode_export_source(&file_path)?;
+        let stem = std::path::Path::new(&file_path)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let mut written = Vec::with_capacity(frames.len());
+        for (index, region) in frames.into_iter().enumerate() {
+            let mut suffix = format!("{:02}", index + 1);
+            let mut output = folder.join(format!("{stem}_subframe_{suffix}.tif"));
+            while output.exists() {
+                suffix.push_str("_1");
+                output = folder.join(format!("{stem}_subframe_{suffix}.tif"));
+            }
+            let crop = crate::source_region::crop_u16(&source, &region);
+            image::DynamicImage::ImageRgb16(crop)
+                .save_with_format(&output, image::ImageFormat::Tiff)
+                .map_err(|error| format!("Failed to write {}: {error}", output.display()))?;
+            written.push(output.to_string_lossy().to_string());
+        }
+        Ok::<_, String>(written)
+    })
+    .await
+    .map_err(|error| format!("Subframe TIFF export worker failed: {error}"))?
 }
 
 #[derive(Serialize)]
@@ -10137,6 +10678,24 @@ fn collect_roll_previews_by_id(state: &EngineState, roll_id: &str, limit: usize)
 
 fn collect_roll_previews(roll: &Roll, state: &EngineState, limit: usize) -> Vec<String> {
     let mut previews = Vec::with_capacity(limit.min(roll.image_paths.len()));
+    if !roll.frame_ids.is_empty() {
+        for frame_id in &roll.frame_ids {
+            let Some(entry) = state.items.get(frame_id) else {
+                continue;
+            };
+            let item = read_lock(entry.value());
+            if item.roll_id == roll.roll_id {
+                let thumbnail = item.preferred_thumbnail();
+                if !thumbnail.is_empty() {
+                    previews.push(thumbnail.to_string());
+                }
+            }
+            if previews.len() == limit {
+                break;
+            }
+        }
+        return previews;
+    }
     for path in &roll.image_paths {
         for entry in state.items.iter() {
             let item = read_lock(entry.value());
@@ -10241,6 +10800,32 @@ mod history_contract_tests {
         assert_eq!(
             collect_roll_previews(&roll, &state, 3),
             vec!["orange-first", "positive-second", "positive-third"]
+        );
+    }
+
+    #[test]
+    fn roll_card_previews_virtual_subframes_by_frame_id() {
+        let state = EngineState::new();
+        let roll = Roll {
+            roll_id: "strip-roll".into(),
+            date: String::new(),
+            format: "135".into(),
+            film_stock: String::new(),
+            camera: String::new(),
+            notes: String::new(),
+            image_paths: vec!["strip.tif".into(), "strip.tif".into()],
+            frame_ids: vec!["frame-1".into(), "frame-2".into()],
+            film_polarity: crate::app_state::FilmPolarity::Negative,
+            density_anchors: Default::default(),
+            calibration_profile_id: None,
+            scanner_profile_id: None,
+        };
+        insert_history_item(&state, "frame-1", "strip-roll", "strip.tif", None);
+        insert_history_item(&state, "frame-2", "strip-roll", "strip.tif", None);
+
+        assert_eq!(
+            collect_roll_previews(&roll, &state, 2),
+            vec!["orange-frame-1", "orange-frame-2"]
         );
     }
 
@@ -10846,17 +11431,25 @@ pub async fn get_embedded_preview(
     id: String,
     state: State<'_, EngineState>,
 ) -> Result<String, String> {
-    let file_path = {
+    let (file_path, source_region) = {
         let item_arc = state.items.get(&id).ok_or("Image ID not found")?;
         let item = read_lock(&item_arc);
         if std::fs::File::open(&item.file_path).is_err() {
             return Err("FILE_MISSING".into());
         }
-        item.file_path.clone()
+        (item.file_path.clone(), item.params.source_region.clone())
     };
 
     tokio::task::spawn_blocking(move || {
         decode_develop_preview_base64(&file_path, 2560)
+            .and_then(|encoded| {
+                source_region
+                    .as_ref()
+                    .and_then(|region| {
+                        crate::source_region::crop_base64_thumbnail(&encoded, region)
+                    })
+                    .or(Some(encoded))
+            })
             .unwrap_or_else(|| FALLBACK_THUMB.to_string())
     })
     .await
@@ -10871,17 +11464,20 @@ pub async fn get_density_calibration_preview(
     id: String,
     state: State<'_, EngineState>,
 ) -> Result<String, String> {
-    let file_path = {
+    let (file_path, source_region) = {
         let item_arc = state.items.get(&id).ok_or("Image ID not found")?;
         let item = read_lock(&item_arc);
         if std::fs::File::open(&item.file_path).is_err() {
             return Err("FILE_MISSING".into());
         }
-        item.file_path.clone()
+        (item.file_path.clone(), item.params.source_region.clone())
     };
 
     tokio::task::spawn_blocking(move || {
-        let image = decode_image_buffer(&file_path, DecodeMode::ExportFull)?;
+        let mut image = decode_image_buffer(&file_path, DecodeMode::ExportFull)?;
+        if let Some(region) = source_region.as_ref() {
+            image = crate::source_region::crop_u16(&image, region);
+        }
         encode_stretched_preview_jpeg_base64(
             image::DynamicImage::ImageRgb16(image),
             MAX_PREVIEW_PROXY_LONG_EDGE,
@@ -11088,6 +11684,7 @@ pub async fn prepare_proxy(
     let (
         file_path,
         roll_id,
+        source_region,
         current_long_edge,
         initial_persisted_state,
         cached_resolution_key,
@@ -11111,6 +11708,7 @@ pub async fn prepare_proxy(
         (
             item.file_path.clone(),
             item.roll_id.clone(),
+            item.params.source_region.clone(),
             current_long_edge,
             item.pipeline_state.clone(),
             item.runtime_pipeline_key.clone(),
@@ -11127,6 +11725,10 @@ pub async fn prepare_proxy(
             ),
         )
     };
+    let decode_target_long_edge = crate::source_region::region_adjusted_decode_target(
+        target_long_edge,
+        source_region.as_ref(),
+    );
     let mut persisted_state = initial_persisted_state.clone();
     let rolls = read_lock(&state.rolls).clone();
     let roll = rolls.iter().find(|roll| roll.roll_id == roll_id);
@@ -11258,15 +11860,16 @@ pub async fn prepare_proxy(
 
     let decode_path = file_path.clone();
     let resolved_input_domain = input_domain.clone();
-    let prepared =
+    let source_region_for_decode = source_region.clone();
+    let mut prepared =
         tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let decode_mode = preview_proxy_decode_mode(&decode_path, target_long_edge);
+            let decode_mode = preview_proxy_decode_mode(&decode_path, decode_target_long_edge);
             if contract == ProcessingContract::CaptureCorrectedV11 {
                 let capture_attempt = capture_profile
                     .as_ref()
                     .ok_or_else(|| "capture_profile_unavailable".to_string())
                     .and_then(|profile| decode_capture_corrected_image_buffer(&decode_path, profile))
-                    .map(|capture| resize_capture_corrected_proxy(capture, target_long_edge));
+                    .map(|capture| resize_capture_corrected_proxy(capture, decode_target_long_edge));
                 match capture_attempt {
                     Ok(capture_corrected) => {
                         let transport = relative_transmission_to_transport_proxy(&capture_corrected);
@@ -11289,11 +11892,11 @@ pub async fn prepare_proxy(
                                 &decode_path,
                                 decode_mode,
                                 scanner_profile.as_ref(),
-                                target_long_edge,
+                                decode_target_long_edge,
                             )?;
                         let (width, height) = estimate.dimensions();
                         let ratio =
-                            (target_long_edge as f32 / width.max(height) as f32).min(1.0);
+                            (decode_target_long_edge as f32 / width.max(height) as f32).min(1.0);
                         if ratio < 0.999 {
                             estimate = image::imageops::resize(
                                 &estimate,
@@ -11319,16 +11922,17 @@ pub async fn prepare_proxy(
                 // contract: camera matrix/gamut compression is quantized once
                 // to the same linear-sRGB u16 proxy used by legacy analysis.
                 let mut legacy = if is_dng_extension(&decode_path) {
-                    decode_reduced_dng_for_working_space(&decode_path, target_long_edge)
+                    decode_reduced_dng_for_working_space(&decode_path, decode_target_long_edge)
                         .or_else(|_| decode_image_buffer(&decode_path, decode_mode))?
                 } else if is_tiff_extension(&decode_path) || is_scanner_fff_tiff(&decode_path) {
-                    decode_reduced_tiff_for_working_space(&decode_path, target_long_edge)
+                    decode_reduced_tiff_for_working_space(&decode_path, decode_target_long_edge)
                         .or_else(|_| decode_image_buffer(&decode_path, decode_mode))?
                 } else {
                     decode_image_buffer(&decode_path, decode_mode)?
                 };
                 let (width, height) = legacy.dimensions();
-                let ratio = (target_long_edge as f32 / width.max(height) as f32).min(1.0);
+                let ratio =
+                    (decode_target_long_edge as f32 / width.max(height) as f32).min(1.0);
                 if ratio < 0.999 {
                     legacy = image::imageops::resize(
                         &legacy,
@@ -11353,7 +11957,7 @@ pub async fn prepare_proxy(
                     &decode_path,
                     decode_mode,
                     scanner_profile.as_ref(),
-                    target_long_edge,
+                    decode_target_long_edge,
                     true,
                 )?;
                 debug_assert_eq!(
@@ -11377,10 +11981,11 @@ pub async fn prepare_proxy(
                     &decode_path,
                     decode_mode,
                     scanner_profile.as_ref(),
-                    target_long_edge,
+                    decode_target_long_edge,
                 )?;
                 let (width, height) = estimate.dimensions();
-                let ratio = (target_long_edge as f32 / width.max(height) as f32).min(1.0);
+                let ratio =
+                    (decode_target_long_edge as f32 / width.max(height) as f32).min(1.0);
                 if ratio < 0.999 {
                     estimate = image::imageops::resize(
                         &estimate,
@@ -11400,16 +12005,17 @@ pub async fn prepare_proxy(
                 });
             }
             let img_buffer = if is_dng_extension(&decode_path) {
-                decode_reduced_dng_for_working_space(&decode_path, target_long_edge)
+                decode_reduced_dng_for_working_space(&decode_path, decode_target_long_edge)
                     .or_else(|_| decode_image_buffer(&decode_path, decode_mode))?
             } else if is_tiff_extension(&decode_path) || is_scanner_fff_tiff(&decode_path) {
-                decode_reduced_tiff_for_working_space(&decode_path, target_long_edge)
+                decode_reduced_tiff_for_working_space(&decode_path, decode_target_long_edge)
                     .or_else(|_| decode_image_buffer(&decode_path, decode_mode))?
             } else {
                 decode_image_buffer(&decode_path, decode_mode)?
             };
             let (width, height) = img_buffer.dimensions();
-            let ratio = (target_long_edge as f32 / width.max(height) as f32).min(1.0);
+            let ratio =
+                (decode_target_long_edge as f32 / width.max(height) as f32).min(1.0);
             let display = if ratio < 0.999 {
                 image::imageops::resize(
                     &img_buffer,
@@ -11432,6 +12038,18 @@ pub async fn prepare_proxy(
         })
         .await
         .map_err(|e| e.to_string())??;
+    if let Some(region) = source_region_for_decode.as_ref() {
+        prepared.transport = crate::source_region::crop_u16(&prepared.transport, region);
+        if let Some(estimate) = prepared.prophoto_estimate.as_mut() {
+            *estimate = crate::source_region::crop_f32(estimate, region);
+        }
+        if let Some(capture) = prepared.capture_corrected.as_mut() {
+            let (width, height) = capture.image.dimensions();
+            capture.image = crate::source_region::crop_f32(&capture.image, region);
+            capture.quality =
+                crate::source_region::crop_quality(&capture.quality, width, height, region);
+        }
+    }
 
     let final_resolution = if let Some(reason) = prepared.fallback_reason.clone() {
         resolve_image_pipeline(&persisted_state, roll, &profiles, &file_path, Some(reason))
@@ -12042,12 +12660,7 @@ pub async fn analyze_proxy_base_color(
         {
             return Ok(());
         }
-        persist_base_and_pipeline(
-            &item.roll_id,
-            &item.file_path,
-            &base_color,
-            &persisted_pipeline_state,
-        )?;
+        persist_base_and_pipeline(&item.id, &base_color, &persisted_pipeline_state)?;
         let roll_anchored =
             item.effective_pipeline_state().contract == ProcessingContract::RollAnchoredProPhotoV11;
         item.base_color = base_color;
@@ -12173,7 +12786,7 @@ fn install_film_base(
     let mut persisted = item.pipeline_state.clone();
     persisted.processing_report = runtime.processing_report.clone();
     persisted.render_mapping = runtime.render_mapping.clone();
-    persist_base_and_pipeline(&item.roll_id, &item.file_path, &base_color, &persisted)?;
+    persist_base_and_pipeline(&item.id, &base_color, &persisted)?;
     item.base_color = base_color;
     item.pipeline_state = persisted;
     item.runtime_pipeline_state = Some(runtime);
@@ -12450,7 +13063,7 @@ pub async fn analyze_proxy_density_limits(
             persisted.processing_report = pipeline_state.processing_report.clone();
             persisted.content_range = pipeline_state.content_range.clone();
             persisted.render_mapping = pipeline_state.render_mapping.clone();
-            persist_pipeline_state(&item.roll_id, &item.file_path, &persisted)?;
+            persist_pipeline_state(&item.id, &persisted)?;
             item.pipeline_state = persisted;
             item.runtime_pipeline_state = Some(pipeline_state.clone());
             limits.pipeline_state = Some(pipeline_state);
@@ -12671,15 +13284,15 @@ pub async fn auto_invert_roll(
                 params.density.d_max = mapping.density_high;
                 params.inversion_enabled = true;
                 let base_color = base_color_from_density(decision.base_density);
-                persist_tuning_parameters(&item.roll_id, &item.file_path, &params)?;
-                persist_base_and_pipeline(&item.roll_id, &item.file_path, &base_color, &pipeline)?;
+                persist_tuning_parameters(&item.id, &params)?;
+                persist_base_and_pipeline(&item.id, &base_color, &pipeline)?;
                 item.params = params;
                 item.base_color = base_color;
                 item.pipeline_state = pipeline.clone();
                 item.runtime_pipeline_state = Some(pipeline);
                 let thumbnail = generate_processed_thumbnail(&item)
                     .ok_or_else(|| "THUMBNAIL_RENDER_FAILED".to_string())?;
-                persist_rendered_thumbnail(&item.roll_id, &item.file_path, &thumbnail)?;
+                persist_rendered_thumbnail(&item.id, &thumbnail)?;
                 item.rendered_thumbnail_base64 = Some(thumbnail);
                 Ok(())
             })();
@@ -12962,6 +13575,56 @@ pub async fn cancel_auto_invert_roll(
         .unwrap_or(false))
 }
 
+fn persist_reset_image_state(
+    connection: &rusqlite::Connection,
+    item: &FilmItem,
+    params: &TuningParams,
+    base_color: &BaseColor,
+    pipeline_state: &PipelineState,
+) -> Result<(), String> {
+    let params_json = serde_json::to_string(params)
+        .map_err(|error| format!("Failed to serialize reset parameters: {error}"))?;
+    let base_json = serde_json::to_string(base_color)
+        .map_err(|error| format!("Failed to serialize reset base color: {error}"))?;
+    let pipeline_json = serde_json::to_string(pipeline_state)
+        .map_err(|error| format!("Failed to serialize reset pipeline: {error}"))?;
+    let source_region = params
+        .source_region
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| format!("Failed to serialize reset source region: {error}"))?;
+    let changed = connection
+        .execute(
+            "UPDATE image_states
+             SET params = ?1, base_color = ?2, pipeline_state = ?3,
+                 film_polarity = ?4, inversion_enabled = ?5,
+                 source_region = ?6,
+                 rendered_thumb_base64 = NULL, thumbnail_base64 = ?7, updated_at = ?8
+             WHERE frame_id = ?9",
+            rusqlite::params![
+                params_json,
+                base_json,
+                pipeline_json,
+                params.film_polarity.as_str(),
+                i64::from(params.inversion_enabled),
+                source_region,
+                item.embedded_thumbnail_base64,
+                persistence::now_timestamp(),
+                item.id,
+            ],
+        )
+        .map_err(|error| format!("Failed to reset image state: {error}"))?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Persisted image state was not found: {}",
+            item.file_path
+        ))
+    }
+}
+
 #[tauri::command]
 pub async fn reset_image_development(
     id: String,
@@ -12976,6 +13639,7 @@ pub async fn reset_image_development(
     tokio::task::spawn_blocking(move || {
         let mut item = write_lock(&item_arc);
         ensure_current_development_generation(&epoch, generation)?;
+        preserve_virtual_source_region(&item, &mut params);
         let default_base = BaseColor::default();
         let mut reset_pipeline = if item.pipeline_state.contract == ProcessingContract::LegacyV1 {
             PipelineState::default()
@@ -13037,48 +13701,9 @@ pub async fn reset_image_development(
                 _ => ProcessingContract::SmartAutoProPhotoV11,
             };
         }
-        let params_json = serde_json::to_string(&params)
-            .map_err(|error| format!("Failed to serialize reset parameters: {error}"))?;
-        let base_json = serde_json::to_string(&default_base)
-            .map_err(|error| format!("Failed to serialize reset base color: {error}"))?;
-        let pipeline_json = serde_json::to_string(&reset_pipeline)
-            .map_err(|error| format!("Failed to serialize reset pipeline: {error}"))?;
         let connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open image database: {error}"))?;
-        let source_region = params
-            .source_region
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|error| format!("Failed to serialize reset source region: {error}"))?;
-        let changed = connection
-            .execute(
-                "UPDATE image_states
-                 SET params = ?1, base_color = ?2, pipeline_state = ?3,
-                     film_polarity = ?4, inversion_enabled = ?5,
-                     source_region = ?6,
-                     rendered_thumb_base64 = NULL, thumbnail_base64 = ?7, updated_at = ?8
-                 WHERE roll_id = ?9 AND file_path = ?10",
-                rusqlite::params![
-                    params_json,
-                    base_json,
-                    pipeline_json,
-                    params.film_polarity.as_str(),
-                    i64::from(params.inversion_enabled),
-                    source_region,
-                    item.embedded_thumbnail_base64,
-                    persistence::now_timestamp(),
-                    item.roll_id,
-                    item.file_path,
-                ],
-            )
-            .map_err(|error| format!("Failed to reset image state: {error}"))?;
-        if changed != 1 {
-            return Err(format!(
-                "Persisted image state was not found: {}",
-                item.file_path
-            ));
-        }
+        persist_reset_image_state(&connection, &item, &params, &default_base, &reset_pipeline)?;
 
         item.params = params;
         item.base_color = default_base;
@@ -13111,52 +13736,13 @@ pub async fn restore_image_edit_state(
     tokio::task::spawn_blocking(move || {
         let mut item = write_lock(&item_arc);
         ensure_current_development_generation(&epoch, generation)?;
+        preserve_virtual_source_region(&item, &mut params);
         let base_color = base_color
             .or_else(|| base_density.map(base_color_from_density))
             .unwrap_or_else(|| item.base_color.clone());
-        let params_json = serde_json::to_string(&params)
-            .map_err(|error| format!("Failed to serialize restored parameters: {error}"))?;
-        let base_json = serde_json::to_string(&base_color)
-            .map_err(|error| format!("Failed to serialize restored base color: {error}"))?;
-        let pipeline_json = serde_json::to_string(&pipeline_state)
-            .map_err(|error| format!("Failed to serialize restored pipeline: {error}"))?;
-        let source_region = params
-            .source_region
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|error| format!("Failed to serialize restored source region: {error}"))?;
         let connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open image database: {error}"))?;
-        let changed = connection
-            .execute(
-                "UPDATE image_states
-                 SET params = ?1, base_color = ?2, pipeline_state = ?3,
-                     math_version = ?4,
-                     film_polarity = ?5, inversion_enabled = ?6, source_region = ?7,
-                     rendered_thumb_base64 = NULL,
-                     thumbnail_base64 = embedded_thumb_base64, updated_at = ?8
-                 WHERE roll_id = ?9 AND file_path = ?10",
-                rusqlite::params![
-                    params_json,
-                    base_json,
-                    pipeline_json,
-                    persistence::math_version_for_contract(pipeline_state.contract),
-                    params.film_polarity.as_str(),
-                    i64::from(params.inversion_enabled),
-                    source_region,
-                    persistence::now_timestamp(),
-                    item.roll_id,
-                    item.file_path,
-                ],
-            )
-            .map_err(|error| format!("Failed to restore image edit state: {error}"))?;
-        if changed != 1 {
-            return Err(format!(
-                "Persisted image state was not found: {}",
-                item.file_path
-            ));
-        }
+        persist_restored_image_state(&connection, &item, &params, &pipeline_state, &base_color)?;
 
         item.params = params;
         item.base_color = base_color;
@@ -13172,6 +13758,57 @@ pub async fn restore_image_edit_state(
     })
     .await
     .map_err(|error| format!("Restore worker failed: {error}"))?
+}
+
+fn persist_restored_image_state(
+    connection: &rusqlite::Connection,
+    item: &FilmItem,
+    params: &TuningParams,
+    pipeline_state: &PipelineState,
+    base_color: &BaseColor,
+) -> Result<(), String> {
+    let params_json = serde_json::to_string(params)
+        .map_err(|error| format!("Failed to serialize restored parameters: {error}"))?;
+    let base_json = serde_json::to_string(base_color)
+        .map_err(|error| format!("Failed to serialize restored base color: {error}"))?;
+    let pipeline_json = serde_json::to_string(pipeline_state)
+        .map_err(|error| format!("Failed to serialize restored pipeline: {error}"))?;
+    let source_region = params
+        .source_region
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| format!("Failed to serialize restored source region: {error}"))?;
+    let changed = connection
+        .execute(
+            "UPDATE image_states
+             SET params = ?1, base_color = ?2, pipeline_state = ?3,
+                 math_version = ?4,
+                 film_polarity = ?5, inversion_enabled = ?6, source_region = ?7,
+                 rendered_thumb_base64 = NULL,
+                 thumbnail_base64 = embedded_thumb_base64, updated_at = ?8
+             WHERE frame_id = ?9",
+            rusqlite::params![
+                params_json,
+                base_json,
+                pipeline_json,
+                persistence::math_version_for_contract(pipeline_state.contract),
+                params.film_polarity.as_str(),
+                i64::from(params.inversion_enabled),
+                source_region,
+                persistence::now_timestamp(),
+                item.id,
+            ],
+        )
+        .map_err(|error| format!("Failed to restore image edit state: {error}"))?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Persisted image state was not found: {}",
+            item.file_path
+        ))
+    }
 }
 
 #[tauri::command]
@@ -13200,7 +13837,7 @@ pub async fn sync_thumbnail_buffer(
         }
         let mut item = write_lock(&item_arc);
         ensure_current_development_generation(&epoch, generation)?;
-        persist_rendered_thumbnail(&item.roll_id, &item.file_path, &new_thumbnail)?;
+        persist_rendered_thumbnail(&item.id, &new_thumbnail)?;
         item.rendered_thumbnail_base64 = Some(new_thumbnail);
         Ok(())
     })
@@ -13220,7 +13857,7 @@ pub async fn set_thumbnail_data(
     tokio::task::spawn_blocking(move || {
         let mut item = write_lock(&item_arc);
         ensure_current_development_generation(&epoch, generation)?;
-        persist_rendered_thumbnail(&item.roll_id, &item.file_path, &thumbnail)?;
+        persist_rendered_thumbnail(&item.id, &thumbnail)?;
         item.rendered_thumbnail_base64 = Some(thumbnail);
         Ok(())
     })
@@ -13247,13 +13884,8 @@ pub async fn clear_invalid_rendered_thumbnail(
                 "UPDATE image_states
                  SET rendered_thumb_base64 = NULL, thumbnail_base64 = embedded_thumb_base64,
                      updated_at = ?1
-                 WHERE roll_id = ?2 AND file_path = ?3 AND rendered_thumb_base64 = ?4",
-                rusqlite::params![
-                    persistence::now_timestamp(),
-                    item.roll_id,
-                    item.file_path,
-                    expected_thumbnail,
-                ],
+                 WHERE frame_id = ?2 AND rendered_thumb_base64 = ?3",
+                rusqlite::params![persistence::now_timestamp(), item.id, expected_thumbnail,],
             )
             .map_err(|error| format!("Failed to clear invalid thumbnail: {error}"))?;
         if changed == 1 {
@@ -13305,7 +13937,7 @@ pub async fn update_geometry(
         // Geometry and the analysis state that depends on it form one record.
         // A single transaction keeps a failed write from leaving new geometry
         // beside the old completion marks after a restart.
-        persist_geometry_and_pipeline(&item.roll_id, &item.file_path, &geom, &next_pipeline)?;
+        persist_geometry_and_pipeline(&item.id, &geom, &next_pipeline)?;
         item.geom = geom;
         item.pipeline_state = next_pipeline;
         item.runtime_pipeline_state = next_runtime;
@@ -13362,13 +13994,8 @@ fn clear_stored_rendered_thumbnail(item: &mut crate::app_state::FilmItem) -> Res
             "UPDATE image_states
              SET rendered_thumb_base64 = NULL, thumbnail_base64 = embedded_thumb_base64,
                  updated_at = ?1
-             WHERE roll_id = ?2 AND file_path = ?3 AND rendered_thumb_base64 = ?4",
-            rusqlite::params![
-                persistence::now_timestamp(),
-                item.roll_id,
-                item.file_path,
-                expected,
-            ],
+             WHERE frame_id = ?2 AND rendered_thumb_base64 = ?3",
+            rusqlite::params![persistence::now_timestamp(), item.id, expected,],
         )
         .map_err(|error| format!("Failed to clear stale rendered thumbnail: {error}"))?;
     if changed == 1 {
@@ -13580,6 +14207,7 @@ fn read_raw_tiff_orientation(path: &str) -> u16 {
 pub async fn auto_detect_film_border(
     roll_id: String,
     file_path: String,
+    frame_id: Option<String>,
     state: State<'_, EngineState>,
 ) -> Result<crate::film_border::FilmBorderDetection, String> {
     let normalized_path = normalize_path(&file_path);
@@ -13589,39 +14217,72 @@ pub async fn auto_detect_film_border(
             .find(|roll| roll.roll_id == roll_id)
             .map(|roll| roll.format.clone())
     });
-    let in_memory_thumbnail = state.items.iter().find_map(|entry| {
-        let item = read_lock(entry.value());
-        (item.roll_id == roll_id && normalize_path(&item.file_path) == normalized_path).then(|| {
-            (
-                item.embedded_thumbnail_base64.clone(),
-                Some(item.geom.clone()),
+    let in_memory_thumbnail = if let Some(frame_id) = frame_id.as_deref() {
+        state.items.get(frame_id).and_then(|entry| {
+            let item = read_lock(entry.value());
+            (item.roll_id == roll_id).then(|| {
+                (
+                    item.embedded_thumbnail_base64.clone(),
+                    Some(item.geom.clone()),
+                )
+            })
+        })
+    } else {
+        state.items.iter().find_map(|entry| {
+            let item = read_lock(entry.value());
+            (item.roll_id == roll_id && normalize_path(&item.file_path) == normalized_path).then(
+                || {
+                    (
+                        item.embedded_thumbnail_base64.clone(),
+                        Some(item.geom.clone()),
+                    )
+                },
             )
         })
-    });
+    };
 
     let (encoded, geom) = match in_memory_thumbnail {
         Some(value) => value,
         None => {
             let query_roll_id = roll_id.clone();
             let query_file_path = file_path.clone();
+            let query_frame_id = frame_id.clone();
             tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let connection = persistence::open_connection()
                     .map_err(|error| format!("Failed to open state database: {error}"))?;
-                let (encoded, geometry) = connection
-                    .query_row(
-                        "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom
-                         FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
-                        rusqlite::params![query_roll_id, query_file_path],
-                        |row| {
-                            Ok((
-                                row.get::<_, Option<String>>(0)?,
-                                row.get::<_, Option<String>>(1)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(|error| format!("Failed to read cached thumbnail: {error}"))?
-                    .ok_or_else(|| "CACHED_THUMBNAIL_NOT_FOUND".to_string())?;
+                let (encoded, geometry) = if let Some(frame_id) = query_frame_id.as_deref() {
+                    connection
+                        .query_row(
+                            "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom
+                             FROM image_states WHERE frame_id = ?1",
+                            rusqlite::params![frame_id],
+                            |row| {
+                                Ok((
+                                    row.get::<_, Option<String>>(0)?,
+                                    row.get::<_, Option<String>>(1)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .map_err(|error| format!("Failed to read cached thumbnail: {error}"))?
+                        .ok_or_else(|| "CACHED_THUMBNAIL_NOT_FOUND".to_string())?
+                } else {
+                    connection
+                        .query_row(
+                            "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom
+                             FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
+                            rusqlite::params![query_roll_id, query_file_path],
+                            |row| {
+                                Ok((
+                                    row.get::<_, Option<String>>(0)?,
+                                    row.get::<_, Option<String>>(1)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .map_err(|error| format!("Failed to read cached thumbnail: {error}"))?
+                        .ok_or_else(|| "CACHED_THUMBNAIL_NOT_FOUND".to_string())?
+                };
                 let encoded = encoded.ok_or_else(|| "CACHED_THUMBNAIL_NOT_FOUND".to_string())?;
                 let geom = geometry
                     .and_then(|geometry| serde_json::from_str::<GeometryState>(&geometry).ok());
@@ -13632,7 +14293,10 @@ pub async fn auto_detect_film_border(
         }
     };
 
-    let cache_key = film_border_cache_key(&roll_id, &file_path, geom.as_ref());
+    let mut cache_key = film_border_cache_key(&roll_id, &file_path, geom.as_ref());
+    if let Some(frame_id) = frame_id.as_deref() {
+        cache_key.push_str(&format!("::frame:{frame_id}"));
+    }
     if let Some(cached) = state.film_border_cache.get(&cache_key) {
         return Ok(cached.clone());
     }
@@ -14189,10 +14853,11 @@ pub async fn update_tuning_parameters(
     tokio::task::spawn_blocking(move || {
         let mut item = write_lock(&item_arc);
         ensure_current_development_generation(&epoch, generation)?;
+        preserve_virtual_source_region(&item, &mut params);
         if item.roll_id != roll_id {
             return Err("Image does not belong to the requested roll".into());
         }
-        persist_tuning_parameters(&roll_id, &item.file_path, &params)?;
+        persist_tuning_parameters(&item.id, &params)?;
         if item.params.film_mode != params.film_mode {
             item.pristine_proxy = None;
         }
@@ -14225,15 +14890,15 @@ pub async fn set_frames_film_polarity(
                 continue;
             }
             item.params.film_polarity = polarity;
-            persist_tuning_parameters(&item.roll_id, &item.file_path, &item.params)?;
+            persist_tuning_parameters(&item.id, &item.params)?;
             connection
                 .execute(
                     "UPDATE image_states
                      SET rendered_thumb_base64 = NULL,
                          thumbnail_base64 = embedded_thumb_base64,
                          updated_at = ?1
-                     WHERE roll_id = ?2 AND file_path = ?3",
-                    rusqlite::params![persistence::now_timestamp(), item.roll_id, item.file_path],
+                     WHERE frame_id = ?2",
+                    rusqlite::params![persistence::now_timestamp(), item.id],
                 )
                 .map_err(|error| format!("Failed to clear polarity thumbnail: {error}"))?;
             item.rendered_thumbnail_base64 = None;
@@ -14267,7 +14932,7 @@ pub async fn set_frame_inversion(
             return Ok(filmstrip_item(&item));
         }
         item.params.inversion_enabled = inversion_enabled;
-        persist_tuning_parameters(&item.roll_id, &item.file_path, &item.params)?;
+        persist_tuning_parameters(&item.id, &item.params)?;
         if !inversion_enabled {
             let connection = persistence::open_connection()
                 .map_err(|error| format!("Failed to open image database: {error}"))?;
@@ -14277,8 +14942,8 @@ pub async fn set_frame_inversion(
                      SET rendered_thumb_base64 = NULL,
                          thumbnail_base64 = embedded_thumb_base64,
                          updated_at = ?1
-                     WHERE roll_id = ?2 AND file_path = ?3",
-                    rusqlite::params![persistence::now_timestamp(), item.roll_id, item.file_path],
+                     WHERE frame_id = ?2",
+                    rusqlite::params![persistence::now_timestamp(), item.id],
                 )
                 .map_err(|error| format!("Failed to clear inversion thumbnail: {error}"))?;
             item.rendered_thumbnail_base64 = None;
@@ -14317,15 +14982,15 @@ pub async fn set_roll_film_polarity(
         for item_arc in frame_arcs {
             let mut item = write_lock(&item_arc);
             item.params.film_polarity = polarity;
-            persist_tuning_parameters(&item.roll_id, &item.file_path, &item.params)?;
+            persist_tuning_parameters(&item.id, &item.params)?;
             connection
                 .execute(
                     "UPDATE image_states
                      SET rendered_thumb_base64 = NULL,
                          thumbnail_base64 = embedded_thumb_base64,
                          updated_at = ?1
-                     WHERE roll_id = ?2 AND file_path = ?3",
-                    rusqlite::params![persistence::now_timestamp(), item.roll_id, item.file_path],
+                     WHERE frame_id = ?2",
+                    rusqlite::params![persistence::now_timestamp(), item.id],
                 )
                 .map_err(|error| format!("Failed to clear roll polarity thumbnail: {error}"))?;
             item.rendered_thumbnail_base64 = None;
@@ -16092,6 +16757,19 @@ fn render_export_name(
     Ok(sanitize_export_file_stem(&rendered))
 }
 
+fn subframe_export_stem(
+    stem: String,
+    shared_source_count: usize,
+    frame_index: Option<u32>,
+    fallback_index: usize,
+) -> String {
+    if shared_source_count <= 1 {
+        return stem;
+    }
+    let index = frame_index.unwrap_or(fallback_index as u32);
+    format!("{stem}_{index:02}")
+}
+
 #[cfg(test)]
 mod export_name_tests {
     use super::*;
@@ -16135,6 +16813,22 @@ mod export_name_tests {
         assert!(error.contains("unknown token"));
         let name = render_export_name("{Original}", "frame_{}.dng", None, 1).unwrap();
         assert_eq!(name, "frame_{}");
+    }
+
+    #[test]
+    fn shared_source_exports_append_stable_subframe_numbers() {
+        assert_eq!(
+            subframe_export_stem("strip".to_string(), 1, Some(3), 1),
+            "strip"
+        );
+        assert_eq!(
+            subframe_export_stem("strip".to_string(), 4, Some(3), 2),
+            "strip_03"
+        );
+        assert_eq!(
+            subframe_export_stem("strip".to_string(), 4, None, 2),
+            "strip_02"
+        );
     }
 }
 
@@ -17178,6 +17872,9 @@ fn render_contact_sheet_snapshot(
         || is_smart_auto_compatibility(&snapshot.pipeline_state)
     {
         let mut transformed = decode_export_source(&snapshot.file_path)?;
+        if let Some(region) = params.source_region.as_ref() {
+            transformed = crate::source_region::crop_u16(&transformed, region);
+        }
         if geom.angle.abs() > 0.01 {
             let angle_rad = geom.angle.to_radians();
             let (width, height) = transformed.dimensions();
@@ -17259,7 +17956,13 @@ fn render_contact_sheet_snapshot(
                 )
                 .map(|(estimate, matrix)| (estimate, None, matrix))
             }?;
-        let (input, quality_mask, camera_to_display) = decoded_f32;
+        let (mut input, mut quality_mask, camera_to_display) = decoded_f32;
+        if let Some(region) = params.source_region.as_ref() {
+            let (width, height) = input.dimensions();
+            input = crate::source_region::crop_f32(&input, region);
+            quality_mask = quality_mask
+                .map(|quality| crate::source_region::crop_quality(&quality, width, height, region));
+        }
         render_pipeline_state.processing_report.camera_to_display = camera_to_display;
         render_f32_shader_equivalent(
             &input,
@@ -17565,6 +18268,13 @@ pub async fn batch_export_images(
     let mut reserved_paths = HashSet::new();
     let mut skipped_count = 0;
     let mut resolution_warnings = Vec::new();
+    let mut shared_source_counts = HashMap::<String, usize>::new();
+    for snapshot in &export_snapshots {
+        *shared_source_counts
+            .entry(normalize_path(&snapshot.file_path))
+            .or_default() += 1;
+    }
+    let mut shared_source_seen = HashMap::<String, usize>::new();
     for (index, snapshot) in export_snapshots.iter_mut().enumerate() {
         let roll = rolls.iter().find(|roll| roll.roll_id == snapshot.roll_id);
         clear_retired_legacy_domain(&mut snapshot.pipeline_state);
@@ -17618,7 +18328,24 @@ pub async fn batch_export_images(
         if write_exif {
             snapshot.export_metadata = roll.map(ExportMetadata::from);
         }
+        let source_key = normalize_path(&snapshot.file_path);
+        let shared_count = shared_source_counts.get(&source_key).copied().unwrap_or(1);
+        let shared_index = {
+            let seen = shared_source_seen.entry(source_key).or_default();
+            *seen += 1;
+            *seen
+        };
         let stem = render_export_name(&naming_template, &snapshot.file_path, roll, index + 1)?;
+        let stem = subframe_export_stem(
+            stem,
+            shared_count,
+            snapshot
+                .params
+                .source_region
+                .as_ref()
+                .and_then(|region| region.frame_index),
+            shared_index,
+        );
         if let Some(path) = reserve_export_path(
             &output_path,
             &stem,
@@ -17715,6 +18442,13 @@ pub async fn batch_export_images(
             if export_format.is_raw_container() {
                 // The source scan's own mosaic is the output; nothing in the
                 // Develop pipeline participates.
+                if snapshot.params.source_region.is_some() {
+                    lock_mutex(&failures).push(format!(
+                        "Virtual subframe {file_path} cannot be exported as a raw DNG; use 16-bit TIFF or LinearRaw DNG."
+                    ));
+                    finish_export_frame("decode", &snapshot.id);
+                    return;
+                }
                 let outcome = write_raw_dng_export(
                     &file_path,
                     &snapshot.output_path,
@@ -17815,7 +18549,7 @@ pub async fn batch_export_images(
                             )
                             .map(|(estimate, matrix)| (estimate, None, matrix))
                         };
-                        let (input, quality_mask, camera_to_display) = match decoded_f32 {
+                        let (mut input, mut quality_mask, camera_to_display) = match decoded_f32 {
                             Ok(decoded) => decoded,
                             Err(error) => {
                                 lock_mutex(&failures).push(modern_export_failure(
@@ -17827,6 +18561,18 @@ pub async fn batch_export_images(
                                 return;
                             }
                         };
+                        if let Some(region) = params.source_region.as_ref() {
+                            let (width, height) = input.dimensions();
+                            input = crate::source_region::crop_f32(&input, region);
+                            quality_mask = quality_mask.map(|quality| {
+                                crate::source_region::crop_quality(
+                                    &quality,
+                                    width,
+                                    height,
+                                    region,
+                                )
+                            });
+                        }
                         // Export is read-only and renders exactly what Develop
                         // shows: the persisted base and render mapping from the
                         // snapshot. Re-measuring the film on this full-resolution
@@ -17908,6 +18654,9 @@ pub async fn batch_export_images(
                     }
 
                     let mut transformed = original;
+                    if let Some(region) = params.source_region.as_ref() {
+                        transformed = crate::source_region::crop_u16(&transformed, region);
+                    }
 
                     if geom_owned.angle.abs() > 0.01 {
                         let angle_rad = geom_owned.angle.to_radians();
@@ -19181,6 +19930,18 @@ fn remove_failed_roll_paths(
 }
 
 fn sync_roll_frame_ids(state: &EngineState, roll_id: &str) -> Result<(), String> {
+    sync_roll_frame_ids_with_persist(state, roll_id, |rolls| {
+        persist_roll_snapshot(rolls)?;
+        update_rolls_compatibility_mirror(rolls);
+        Ok(())
+    })
+}
+
+fn sync_roll_frame_ids_with_persist(
+    state: &EngineState,
+    roll_id: &str,
+    persist: impl FnOnce(&[Roll]) -> Result<(), String>,
+) -> Result<(), String> {
     let _mutation = state.roll_mutation.blocking_lock();
     let mut rolls = read_lock(&state.rolls).clone();
     let Some(roll) = rolls.iter_mut().find(|roll| roll.roll_id == roll_id) else {
@@ -19200,26 +19961,53 @@ fn sync_roll_frame_ids(state: &EngineState, roll_id: &str) -> Result<(), String>
             })
         })
         .collect::<Vec<_>>();
+    let hidden_parent_ids = state
+        .items
+        .iter()
+        .filter_map(|entry| {
+            let item = read_lock(entry.value());
+            (item.roll_id == roll_id)
+                .then(|| {
+                    item.params
+                        .source_region
+                        .as_ref()
+                        .and_then(|region| region.parent_frame_id.clone())
+                })
+                .flatten()
+        })
+        .collect::<HashSet<_>>();
     let mut ordered = Vec::new();
-    for path in &roll.image_paths {
+    let mut used = HashSet::new();
+    for (index, path) in roll.image_paths.iter().enumerate() {
         let key = normalize_path(path);
-        if let Some((_, frame_id, _)) = items.iter().find(|(item_path, _, _)| *item_path == key) {
+        let existing_id = roll.frame_ids.get(index);
+        if let Some(frame_id) = existing_id {
+            if !hidden_parent_ids.contains(frame_id)
+                && items
+                    .iter()
+                    .any(|(_, candidate_id, _)| candidate_id == frame_id)
+                && used.insert(frame_id.clone())
+            {
+                ordered.push(frame_id.clone());
+                continue;
+            }
+        }
+        if let Some((_, frame_id, _)) = items.iter().find(|(item_path, candidate_id, _)| {
+            *item_path == key
+                && !hidden_parent_ids.contains(candidate_id)
+                && !used.contains(candidate_id)
+        }) {
+            used.insert(frame_id.clone());
             ordered.push(frame_id.clone());
         }
     }
-    for (_, frame_id, path) in &items {
-        if !ordered.iter().any(|existing| existing == frame_id)
-            && !roll
-                .image_paths
-                .iter()
-                .any(|candidate| normalize_path(candidate) == normalize_path(path))
-        {
+    for (_, frame_id, _) in &items {
+        if !hidden_parent_ids.contains(frame_id) && used.insert(frame_id.clone()) {
             ordered.push(frame_id.clone());
         }
     }
     roll.frame_ids = ordered;
-    persist_roll_snapshot(&rolls)?;
-    update_rolls_compatibility_mirror(&rolls);
+    persist(&rolls)?;
     *write_lock(&state.rolls) = rolls;
     Ok(())
 }
@@ -20351,6 +21139,7 @@ pub async fn delete_rolls(
 
 fn prune_deleted_images_from_rolls(
     rolls: &mut Vec<Roll>,
+    deleted_frame_ids: &HashSet<String>,
     deleted_keys: &HashSet<(String, String)>,
 ) -> (usize, usize, HashMap<String, String>) {
     let mut removed_from_rolls = 0;
@@ -20360,7 +21149,10 @@ fn prune_deleted_images_from_rolls(
         let mut kept_paths = Vec::with_capacity(roll.image_paths.len());
         let mut kept_frame_ids = Vec::with_capacity(roll.frame_ids.len());
         for (index, path) in roll.image_paths.iter().enumerate() {
-            let should_remove = deleted_keys.contains(&(roll_id.clone(), normalize_path(path)));
+            let frame_id = roll.frame_ids.get(index);
+            let should_remove = frame_id.is_some_and(|id| deleted_frame_ids.contains(id))
+                || (deleted_frame_ids.is_empty()
+                    && deleted_keys.contains(&(roll_id.clone(), normalize_path(path))));
             if should_remove {
                 removed_from_rolls += 1;
                 source_paths
@@ -20368,7 +21160,7 @@ fn prune_deleted_images_from_rolls(
                     .or_insert_with(|| path.clone());
             } else {
                 kept_paths.push(path.clone());
-                if let Some(frame_id) = roll.frame_ids.get(index) {
+                if let Some(frame_id) = frame_id {
                     kept_frame_ids.push(frame_id.clone());
                 }
             }
@@ -20423,7 +21215,7 @@ mod image_deletion_tests {
             .map(|roll_id| (roll_id.to_string(), normalize_path("c:/frames/a.dng")))
             .collect::<HashSet<_>>();
         let (removed_images, removed_rolls, source_paths) =
-            prune_deleted_images_from_rolls(&mut rolls, &deleted);
+            prune_deleted_images_from_rolls(&mut rolls, &HashSet::new(), &deleted);
 
         assert_eq!(removed_images, 3);
         assert_eq!(removed_rolls, 1);
@@ -20437,6 +21229,56 @@ mod image_deletion_tests {
         assert!(rolls.iter().any(|roll| roll.roll_id == "loose"));
         assert!(source_paths.contains_key(&normalize_path("C:\\Frames\\A.dng")));
     }
+
+    #[test]
+    fn virtual_frames_are_deleted_by_frame_id_without_removing_their_sibling() {
+        let mut roll = test_roll("strip", "135", &["C:\\Frames\\strip.tif"]);
+        roll.image_paths.push("C:\\Frames\\strip.tif".to_string());
+        roll.frame_ids = vec!["frame-1".to_string(), "frame-2".to_string()];
+        let deleted = HashSet::from(["frame-1".to_string()]);
+        let deleted_keys = HashSet::new();
+
+        let (removed, removed_rolls, source_paths) =
+            prune_deleted_images_from_rolls(&mut vec![roll.clone()], &deleted, &deleted_keys);
+        assert_eq!(removed, 1);
+        assert_eq!(removed_rolls, 0);
+        assert!(source_paths.contains_key(&normalize_path("C:\\Frames\\strip.tif")));
+
+        let mut rolls = vec![roll];
+        let _ = prune_deleted_images_from_rolls(&mut rolls, &deleted, &deleted_keys);
+        assert_eq!(rolls[0].frame_ids, vec!["frame-2"]);
+        assert_eq!(
+            rolls[0].image_paths,
+            vec!["C:\\Frames\\strip.tif".to_string()]
+        );
+    }
+
+    #[test]
+    fn strip_group_replacement_keeps_surrounding_roll_order() {
+        let mut roll = test_roll("strip", "135", &["a.dng", "strip.tif", "b.dng"]);
+        roll.frame_ids = vec![
+            "frame-a".to_string(),
+            "frame-parent".to_string(),
+            "frame-b".to_string(),
+        ];
+        replace_roll_strip_group(
+            &mut roll,
+            "frame-parent",
+            &[],
+            &[
+                ("frame-1".to_string(), "strip.tif".to_string()),
+                ("frame-2".to_string(), "strip.tif".to_string()),
+            ],
+        );
+        assert_eq!(
+            roll.frame_ids,
+            vec!["frame-a", "frame-1", "frame-2", "frame-b"]
+        );
+        assert_eq!(
+            roll.image_paths,
+            vec!["a.dng", "strip.tif", "strip.tif", "b.dng"]
+        );
+    }
 }
 
 #[tauri::command]
@@ -20449,7 +21291,12 @@ pub async fn delete_images(
     let images = images
         .into_iter()
         .filter(|image| !image.roll_id.is_empty() && !image.file_path.is_empty())
-        .filter(|image| seen.insert((image.roll_id.clone(), normalize_path(&image.file_path))))
+        .filter(|image| {
+            let identity = image.frame_id.clone().unwrap_or_else(|| {
+                format!("{}::{}", image.roll_id, normalize_path(&image.file_path))
+            });
+            seen.insert(identity)
+        })
         .collect::<Vec<_>>();
     if images.is_empty() {
         return Ok(DeleteRollsResult::default());
@@ -20459,6 +21306,10 @@ pub async fn delete_images(
         .iter()
         .map(|image| (image.roll_id.clone(), normalize_path(&image.file_path)))
         .collect::<HashSet<_>>();
+    let deleted_frame_ids = images
+        .iter()
+        .filter_map(|image| image.frame_id.clone())
+        .collect::<HashSet<_>>();
     // Only paths proven to exist in NexFilm state are eligible for physical deletion.
     let mut source_paths = HashMap::new();
 
@@ -20466,23 +21317,34 @@ pub async fn delete_images(
         let _mutation = state.roll_mutation.lock().await;
         let mut updated = read_lock(&state.rolls).clone();
         let (removed_from_rolls, removed_rolls, roll_source_paths) =
-            prune_deleted_images_from_rolls(&mut updated, &deleted_keys);
+            prune_deleted_images_from_rolls(&mut updated, &deleted_frame_ids, &deleted_keys);
         source_paths.extend(roll_source_paths);
 
-        let image_keys = images
-            .iter()
-            .map(|image| (image.roll_id.clone(), image.file_path.clone()))
-            .collect::<Vec<_>>();
+        let image_keys = images.clone();
+        let frame_ids = deleted_frame_ids.iter().cloned().collect::<Vec<_>>();
         let persisted_rolls = updated.clone();
         let removed_state_count = tokio::task::spawn_blocking(move || {
             let mut connection = persistence::open_connection()
                 .map_err(|error| format!("Failed to open image database: {error}"))?;
-            let removed = persistence::delete_images_and_update_rolls(
-                &mut connection,
-                &image_keys,
-                &persisted_rolls,
-            )
-            .map_err(|error| format!("Failed to delete images: {error}"))?;
+            let removed = if !frame_ids.is_empty() {
+                persistence::delete_frame_ids_and_update_rolls(
+                    &mut connection,
+                    &frame_ids,
+                    &persisted_rolls,
+                )
+                .map_err(|error| format!("Failed to delete virtual frames: {error}"))?
+            } else {
+                let legacy_keys = image_keys
+                    .iter()
+                    .map(|image| (image.roll_id.clone(), image.file_path.clone()))
+                    .collect::<Vec<_>>();
+                persistence::delete_images_and_update_rolls(
+                    &mut connection,
+                    &legacy_keys,
+                    &persisted_rolls,
+                )
+                .map_err(|error| format!("Failed to delete images: {error}"))?
+            };
             update_rolls_compatibility_mirror(&persisted_rolls);
             Ok::<_, String>(removed)
         })
@@ -20502,7 +21364,11 @@ pub async fn delete_images(
         .iter()
         .filter_map(|entry| {
             let item = entry.value().read().ok()?;
-            if deleted_keys.contains(&(item.roll_id.clone(), normalize_path(&item.file_path))) {
+            if deleted_frame_ids.contains(&item.id)
+                || (deleted_frame_ids.is_empty()
+                    && deleted_keys
+                        .contains(&(item.roll_id.clone(), normalize_path(&item.file_path))))
+            {
                 source_paths
                     .entry(normalize_path(&item.file_path))
                     .or_insert_with(|| item.file_path.clone());
@@ -20512,6 +21378,18 @@ pub async fn delete_images(
             }
         })
         .collect::<Vec<_>>();
+    let parent_candidates = ids_to_remove
+        .iter()
+        .filter_map(|id| {
+            state.items.get(id).and_then(|entry| {
+                let item = read_lock(entry.value());
+                item.params
+                    .source_region
+                    .as_ref()
+                    .and_then(|region| region.parent_frame_id.clone())
+            })
+        })
+        .collect::<HashSet<_>>();
     let removed_ids = ids_to_remove.iter().cloned().collect::<HashSet<_>>();
     for id in &ids_to_remove {
         state.items.remove(id);
@@ -20535,13 +21413,63 @@ pub async fn delete_images(
             *active_id = None;
         }
     }
+    let orphan_parent_ids = parent_candidates
+        .into_iter()
+        .filter(|parent_id| {
+            state.items.get(parent_id).is_some()
+                && !state.items.iter().any(|entry| {
+                    read_lock(entry.value())
+                        .params
+                        .source_region
+                        .as_ref()
+                        .and_then(|region| region.parent_frame_id.as_deref())
+                        == Some(parent_id.as_str())
+                })
+        })
+        .collect::<Vec<_>>();
+    for parent_id in &orphan_parent_ids {
+        if let Some((_, entry)) = state.items.remove(parent_id) {
+            let item = read_lock(&entry);
+            source_paths
+                .entry(normalize_path(&item.file_path))
+                .or_insert_with(|| item.file_path.clone());
+        }
+    }
+    let orphan_parent_count = orphan_parent_ids.len();
+    if !orphan_parent_ids.is_empty() {
+        state
+            .item_order
+            .write()
+            .map_err(|error| error.to_string())?
+            .retain(|id| !orphan_parent_ids.contains(id));
+        state
+            .proxy_loaded_order
+            .write()
+            .map_err(|error| error.to_string())?
+            .retain(|id| !orphan_parent_ids.contains(id));
+        let updated_rolls_for_cleanup = updated_rolls.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = persistence::open_connection()
+                .map_err(|error| format!("Failed to open image database: {error}"))?;
+            persistence::delete_frame_ids_and_update_rolls(
+                &mut connection,
+                &orphan_parent_ids,
+                &updated_rolls_for_cleanup,
+            )
+            .map_err(|error| format!("Failed to remove an empty strip parent: {error}"))?;
+            update_rolls_compatibility_mirror(&updated_rolls_for_cleanup);
+            Ok::<_, String>(())
+        })
+        .await
+        .map_err(|error| format!("Strip parent cleanup worker failed: {error}"))??;
+    }
 
     let mut result = DeleteRollsResult {
         removed_rolls,
         removed_images: removed_from_rolls
             .max(removed_state_count)
-            .max(ids_to_remove.len()),
-        removed_records: ids_to_remove.len(),
+            .max(ids_to_remove.len() + orphan_parent_count),
+        removed_records: ids_to_remove.len() + orphan_parent_count,
         deleted_source_files: 0,
         missing_source_files: 0,
         protected_source_files: 0,
@@ -21285,6 +22213,15 @@ fn prepare_relocation_roll(
             ));
         }
     }
+    let mapped_sources = mapping_by_old.keys().cloned().collect::<HashSet<_>>();
+    for path in &roll.image_paths {
+        let normalized = normalize_path(path);
+        if !mapped_sources.contains(&normalized) && unique_targets.contains(&normalized) {
+            return Err(format!(
+                "Relocation would merge a different frame into an existing source: {path}"
+            ));
+        }
+    }
 
     let mut next_paths = Vec::with_capacity(roll.image_paths.len());
     for path in &roll.image_paths {
@@ -21294,14 +22231,6 @@ fn prepare_relocation_roll(
                 .cloned()
                 .unwrap_or_else(|| path.clone()),
         );
-    }
-    let mut final_paths = HashSet::new();
-    for path in &next_paths {
-        if !final_paths.insert(normalize_path(path)) {
-            return Err(format!(
-                "Relocation would duplicate a frame path in this roll: {path}"
-            ));
-        }
     }
     roll.image_paths = next_paths;
     remap_density_anchor_paths(&mut roll.density_anchors, &mapping_by_old);
@@ -21629,15 +22558,29 @@ pub fn save_image_state_to_db(item: &crate::app_state::FilmItem) -> Result<(), S
     let base_color_str = serde_json::to_string(&item.base_color).map_err(|e| e.to_string())?;
     let pipeline_state_str =
         serde_json::to_string(&item.pipeline_state).map_err(|e| e.to_string())?;
+    let source_region = item
+        .params
+        .source_region
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| format!("Failed to serialize source region: {error}"))?;
 
     conn.execute(
         "INSERT INTO image_states (
-             roll_id, file_path, thumbnail_base64, embedded_thumb_base64,
+             frame_id, roll_id, file_path, source_path, film_polarity,
+             inversion_enabled, source_region, thumbnail_base64, embedded_thumb_base64,
              rendered_thumb_base64, params, geom, base_color,
              pipeline_state, math_version, raw_decode_version, updated_at
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-         ON CONFLICT(roll_id, file_path) DO UPDATE SET 
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ON CONFLICT(frame_id) DO UPDATE SET
+         roll_id=excluded.roll_id,
+         file_path=excluded.file_path,
+         source_path=excluded.source_path,
+         film_polarity=excluded.film_polarity,
+         inversion_enabled=excluded.inversion_enabled,
+         source_region=excluded.source_region,
          thumbnail_base64=excluded.thumbnail_base64,
          embedded_thumb_base64=excluded.embedded_thumb_base64,
          rendered_thumb_base64=excluded.rendered_thumb_base64,
@@ -21649,8 +22592,13 @@ pub fn save_image_state_to_db(item: &crate::app_state::FilmItem) -> Result<(), S
          raw_decode_version=excluded.raw_decode_version,
          updated_at=excluded.updated_at",
         rusqlite::params![
+            item.id,
             item.roll_id,
             item.file_path,
+            item.file_path,
+            item.params.film_polarity.as_str(),
+            i64::from(item.params.inversion_enabled),
+            source_region,
             item.preferred_thumbnail(),
             item.embedded_thumbnail_base64,
             item.rendered_thumbnail_base64,
@@ -21668,8 +22616,7 @@ pub fn save_image_state_to_db(item: &crate::app_state::FilmItem) -> Result<(), S
 }
 
 fn persist_single_image_update(
-    roll_id: &str,
-    file_path: &str,
+    frame_id: &str,
     sql: &str,
     value: impl rusqlite::ToSql,
 ) -> Result<(), String> {
@@ -21678,19 +22625,25 @@ fn persist_single_image_update(
     let changed = connection
         .execute(
             sql,
-            rusqlite::params![value, persistence::now_timestamp(), roll_id, file_path],
+            rusqlite::params![value, persistence::now_timestamp(), frame_id],
         )
         .map_err(|error| format!("Failed to update image state: {error}"))?;
     if changed == 1 {
         Ok(())
     } else {
-        Err(format!("Persisted image state was not found: {file_path}"))
+        Err(format!("Persisted image state was not found: {frame_id}"))
     }
 }
 
-fn persist_tuning_parameters(
-    roll_id: &str,
-    file_path: &str,
+fn persist_tuning_parameters(frame_id: &str, params: &TuningParams) -> Result<(), String> {
+    let connection = persistence::open_connection()
+        .map_err(|error| format!("Failed to open image database: {error}"))?;
+    persist_tuning_parameters_on_connection(&connection, frame_id, params)
+}
+
+fn persist_tuning_parameters_on_connection(
+    connection: &rusqlite::Connection,
+    frame_id: &str,
     params: &TuningParams,
 ) -> Result<(), String> {
     let serialized = serde_json::to_string(params)
@@ -21701,8 +22654,6 @@ fn persist_tuning_parameters(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|error| format!("Failed to serialize source region: {error}"))?;
-    let connection = persistence::open_connection()
-        .map_err(|error| format!("Failed to open image database: {error}"))?;
     let changed = connection
         .execute(
             "UPDATE image_states
@@ -21711,46 +22662,37 @@ fn persist_tuning_parameters(
                  inversion_enabled = ?3,
                  source_region = ?4,
                  updated_at = ?5
-             WHERE roll_id = ?6 AND file_path = ?7",
+             WHERE frame_id = ?6",
             rusqlite::params![
                 serialized,
                 params.film_polarity.as_str(),
                 i64::from(params.inversion_enabled),
                 source_region,
                 persistence::now_timestamp(),
-                roll_id,
-                file_path,
+                frame_id,
             ],
         )
         .map_err(|error| format!("Failed to persist tuning parameters: {error}"))?;
     if changed == 1 {
         Ok(())
     } else {
-        Err(format!("Persisted image state was not found: {file_path}"))
+        Err(format!("Persisted image state was not found: {frame_id}"))
     }
 }
 
 fn persist_geometry_and_pipeline(
-    roll_id: &str,
-    file_path: &str,
+    frame_id: &str,
     geom: &GeometryState,
     pipeline_state: &PipelineState,
 ) -> Result<(), String> {
     let mut connection = persistence::open_connection()
         .map_err(|error| format!("Failed to open image database: {error}"))?;
-    persist_geometry_and_pipeline_on_connection(
-        &mut connection,
-        roll_id,
-        file_path,
-        geom,
-        pipeline_state,
-    )
+    persist_geometry_and_pipeline_on_connection(&mut connection, frame_id, geom, pipeline_state)
 }
 
 fn persist_geometry_and_pipeline_on_connection(
     connection: &mut rusqlite::Connection,
-    roll_id: &str,
-    file_path: &str,
+    frame_id: &str,
     geom: &GeometryState,
     pipeline_state: &PipelineState,
 ) -> Result<(), String> {
@@ -21765,19 +22707,18 @@ fn persist_geometry_and_pipeline_on_connection(
         .execute(
             "UPDATE image_states
              SET geom = ?1, pipeline_state = ?2, math_version = ?3, updated_at = ?4
-             WHERE roll_id = ?5 AND file_path = ?6",
+             WHERE frame_id = ?5",
             rusqlite::params![
                 geometry,
                 pipeline,
                 persistence::math_version_for_contract(pipeline_state.contract),
                 persistence::now_timestamp(),
-                roll_id,
-                file_path,
+                frame_id,
             ],
         )
         .map_err(|error| format!("Failed to persist geometry and analysis state: {error}"))?;
     if changed != 1 {
-        return Err(format!("Persisted image state was not found: {file_path}"));
+        return Err(format!("Persisted image state was not found: {frame_id}"));
     }
     transaction
         .commit()
@@ -21785,8 +22726,7 @@ fn persist_geometry_and_pipeline_on_connection(
 }
 
 fn persist_base_and_pipeline(
-    roll_id: &str,
-    file_path: &str,
+    frame_id: &str,
     base_color: &BaseColor,
     pipeline_state: &PipelineState,
 ) -> Result<(), String> {
@@ -21800,48 +22740,37 @@ fn persist_base_and_pipeline(
         .execute(
             "UPDATE image_states
              SET base_color = ?1, pipeline_state = ?2, math_version = ?3, updated_at = ?4
-             WHERE roll_id = ?5 AND file_path = ?6",
+             WHERE frame_id = ?5",
             rusqlite::params![
                 base,
                 pipeline,
                 persistence::math_version_for_contract(pipeline_state.contract),
                 persistence::now_timestamp(),
-                roll_id,
-                file_path,
+                frame_id,
             ],
         )
         .map_err(|error| format!("Failed to persist pipeline analysis: {error}"))?;
     if changed == 1 {
         Ok(())
     } else {
-        Err(format!("Persisted image state was not found: {file_path}"))
+        Err(format!("Persisted image state was not found: {frame_id}"))
     }
 }
 
-fn persist_pipeline_state(
-    roll_id: &str,
-    file_path: &str,
-    pipeline_state: &PipelineState,
-) -> Result<(), String> {
+fn persist_pipeline_state(frame_id: &str, pipeline_state: &PipelineState) -> Result<(), String> {
     let serialized = serde_json::to_string(pipeline_state)
         .map_err(|error| format!("Failed to serialize pipeline state: {error}"))?;
     persist_single_image_update(
-        roll_id,
-        file_path,
-        "UPDATE image_states SET pipeline_state = ?1, updated_at = ?2 WHERE roll_id = ?3 AND file_path = ?4",
+        frame_id,
+        "UPDATE image_states SET pipeline_state = ?1, updated_at = ?2 WHERE frame_id = ?3",
         serialized,
     )
 }
 
-fn persist_rendered_thumbnail(
-    roll_id: &str,
-    file_path: &str,
-    thumbnail: &str,
-) -> Result<(), String> {
+fn persist_rendered_thumbnail(frame_id: &str, thumbnail: &str) -> Result<(), String> {
     persist_single_image_update(
-        roll_id,
-        file_path,
-        "UPDATE image_states SET rendered_thumb_base64 = ?1, thumbnail_base64 = ?1, updated_at = ?2 WHERE roll_id = ?3 AND file_path = ?4",
+        frame_id,
+        "UPDATE image_states SET rendered_thumb_base64 = ?1, thumbnail_base64 = ?1, updated_at = ?2 WHERE frame_id = ?3",
         thumbnail,
     )
 }
@@ -35273,9 +36202,10 @@ mod import_contract_tests {
         connection
             .execute(
                 "INSERT INTO image_states
-                    (roll_id, file_path, params, geom, base_color, pipeline_state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    (frame_id, roll_id, file_path, params, geom, base_color, pipeline_state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 rusqlite::params![
+                    "frame-atomic",
                     "roll-atomic",
                     "frame.dng",
                     serde_json::to_string(&TuningParams::default()).unwrap(),
@@ -35293,8 +36223,7 @@ mod import_contract_tests {
         next_pipeline.processing_report.analysis_geometry_rule = 0;
         super::persist_geometry_and_pipeline_on_connection(
             &mut connection,
-            "roll-atomic",
-            "frame.dng",
+            "frame-atomic",
             &next_geom,
             &next_pipeline,
         )
@@ -35334,8 +36263,7 @@ mod import_contract_tests {
         failed_pipeline.processing_report.base_source = "content_fallback".to_string();
         assert!(super::persist_geometry_and_pipeline_on_connection(
             &mut connection,
-            "roll-atomic",
-            "frame.dng",
+            "frame-atomic",
             &failed_geom,
             &failed_pipeline,
         )
@@ -36211,7 +37139,7 @@ mod import_contract_tests {
         first.params.inversion_enabled = false;
         persist_import_batch(&mut connection, &[first]).unwrap();
 
-        let mut update = test_film_item("replacement-frame-id", "roll-a", "same-file.dng");
+        let mut update = test_film_item("stable-frame-id", "roll-a", "same-file.dng");
         update.params.film_polarity = crate::app_state::FilmPolarity::Positive;
         update.params.inversion_enabled = false;
         persist_import_batch(&mut connection, &[update]).unwrap();
@@ -37149,12 +38077,16 @@ mod import_contract_tests {
 mod library_management_contract_tests {
     use super::{
         activate_library_roll, clear_library_membership, load_all_image_states_from_connection,
-        migrate_legacy_loose_roll, normalize_path, persist_import_batch, process_source_paths,
-        DeleteRollsResult,
+        migrate_legacy_loose_roll, normalize_path, persist_import_batch, persist_reset_image_state,
+        persist_restored_image_state, persist_tuning_parameters_on_connection,
+        preserve_virtual_source_region, process_source_paths, read_lock, strip_candidate_id,
+        sync_roll_frame_ids_with_persist, write_lock, DeleteRollsResult,
     };
     use crate::app_state::{
-        BaseColor, EngineState, FilmItem, GeometryState, PipelineState, Roll, TuningParams,
+        BaseColor, EngineState, FilmItem, GeometryState, PipelineState, Roll, SourceRegion,
+        TuningParams,
     };
+    use base64::{engine::general_purpose, Engine as _};
     use std::sync::{Arc, RwLock};
 
     fn item(id: &str, roll_id: &str, path: &str, in_library: bool) -> FilmItem {
@@ -37319,6 +38251,173 @@ mod library_management_contract_tests {
         let item = entry.read().unwrap();
         assert!(item.in_library);
         assert!(item.is_loose);
+    }
+
+    #[test]
+    fn development_updates_reset_and_restore_preserve_virtual_source_region() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        crate::persistence::init_schema(&connection).unwrap();
+        let region = SourceRegion {
+            x: 0.1,
+            y: 0.2,
+            width: 0.3,
+            height: 0.25,
+            angle_degrees: 2.5,
+            parent_frame_id: Some("parent".to_string()),
+            frame_index: Some(2),
+        };
+        let mut stored = item("virtual", "roll", "strip.tif", true);
+        stored.params.source_region = Some(region.clone());
+        persist_import_batch(&mut connection, std::slice::from_ref(&stored)).unwrap();
+
+        let assert_source_region = |item: &FilmItem| {
+            let (params_json, source_region_json): (String, Option<String>) = connection
+                .query_row(
+                    "SELECT params, source_region FROM image_states WHERE frame_id = ?1",
+                    [&item.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let params: TuningParams = serde_json::from_str(&params_json).unwrap();
+            let persisted_region: Option<SourceRegion> =
+                source_region_json.map(|value| serde_json::from_str(&value).unwrap());
+            assert_eq!(item.params.source_region.as_ref(), Some(&region));
+            assert_eq!(params.source_region.as_ref(), Some(&region));
+            assert_eq!(persisted_region.as_ref(), Some(&region));
+        };
+
+        let mut update = TuningParams::default();
+        update.exposure.exposure = 1.5;
+        preserve_virtual_source_region(&stored, &mut update);
+        persist_tuning_parameters_on_connection(&connection, &stored.id, &update).unwrap();
+        stored.params = update;
+        assert_source_region(&stored);
+
+        let mut reset = TuningParams::default();
+        reset.source_region = None;
+        preserve_virtual_source_region(&stored, &mut reset);
+        let reset_base = BaseColor::default();
+        let reset_pipeline = PipelineState::default();
+        persist_reset_image_state(&connection, &stored, &reset, &reset_base, &reset_pipeline)
+            .unwrap();
+        stored.params = reset;
+        stored.base_color = reset_base;
+        stored.pipeline_state = reset_pipeline;
+        assert_source_region(&stored);
+
+        let mut restored = TuningParams::default();
+        restored.source_region = None;
+        preserve_virtual_source_region(&stored, &mut restored);
+        let restored_pipeline = PipelineState::default();
+        persist_restored_image_state(
+            &connection,
+            &stored,
+            &restored,
+            &restored_pipeline,
+            &stored.base_color,
+        )
+        .unwrap();
+        stored.params = restored;
+        assert_source_region(&stored);
+    }
+
+    #[test]
+    fn hidden_strip_parent_stays_out_of_the_roll_and_working_library() {
+        let state = EngineState::new();
+        let parent = item("parent", "strip-roll", "strip.tif", false);
+        let mut first = item("first", "strip-roll", "strip.tif", true);
+        let mut second = item("second", "strip-roll", "strip.tif", true);
+        first.params.source_region = Some(SourceRegion {
+            x: 0.0,
+            y: 0.0,
+            width: 0.5,
+            height: 1.0,
+            parent_frame_id: Some("parent".to_string()),
+            frame_index: Some(1),
+            ..Default::default()
+        });
+        second.params.source_region = Some(SourceRegion {
+            x: 0.5,
+            y: 0.0,
+            width: 0.5,
+            height: 1.0,
+            parent_frame_id: Some("parent".to_string()),
+            frame_index: Some(2),
+            ..Default::default()
+        });
+        for item in [parent, first, second] {
+            state
+                .items
+                .insert(item.id.clone(), Arc::new(RwLock::new(item)));
+        }
+        let roll = Roll {
+            roll_id: "strip-roll".to_string(),
+            date: String::new(),
+            format: "135".to_string(),
+            film_stock: "Test".to_string(),
+            camera: String::new(),
+            notes: String::new(),
+            image_paths: vec!["strip.tif".to_string(), "strip.tif".to_string()],
+            frame_ids: vec!["first".to_string(), "second".to_string()],
+            film_polarity: crate::app_state::FilmPolarity::Negative,
+            density_anchors: Default::default(),
+            calibration_profile_id: None,
+            scanner_profile_id: None,
+        };
+        *write_lock(&state.rolls) = vec![roll.clone()];
+
+        let mut activated = activate_library_roll(&state, &roll).unwrap();
+        activated.sort();
+        assert_eq!(activated, vec!["first".to_string(), "second".to_string()]);
+        assert!(
+            !state
+                .items
+                .get("parent")
+                .unwrap()
+                .read()
+                .unwrap()
+                .in_library
+        );
+
+        sync_roll_frame_ids_with_persist(&state, "strip-roll", |_| Ok(())).unwrap();
+        let stored_roll = read_lock(&state.rolls)[0].clone();
+        assert_eq!(stored_roll.frame_ids, vec!["first", "second"]);
+        assert!(
+            !state
+                .items
+                .get("parent")
+                .unwrap()
+                .read()
+                .unwrap()
+                .in_library
+        );
+    }
+
+    #[test]
+    fn strip_candidates_use_embedded_thumbnail_dimensions_for_raw_paths() {
+        let thumbnail = |width, height| {
+            let image = image::RgbImage::from_pixel(width, height, image::Rgb([80, 120, 160]));
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image)
+                .write_to(&mut cursor, image::ImageOutputFormat::Png)
+                .unwrap();
+            general_purpose::STANDARD.encode(cursor.into_inner())
+        };
+        let mut horizontal_raw = item("fff", "roll", "scans\\long-strip.fff", true);
+        horizontal_raw.embedded_thumbnail_base64 = thumbnail(600, 200);
+        let mut vertical_raw = item("dng", "roll", "scans\\long-strip.dng", true);
+        vertical_raw.embedded_thumbnail_base64 = thumbnail(100, 400);
+        let normal = item("normal", "roll", "scans\\frame.dng", true);
+
+        assert_eq!(
+            strip_candidate_id(&horizontal_raw, "roll").as_deref(),
+            Some("fff")
+        );
+        assert_eq!(
+            strip_candidate_id(&vertical_raw, "roll").as_deref(),
+            Some("dng")
+        );
+        assert_eq!(strip_candidate_id(&normal, "roll"), None);
     }
 
     #[test]

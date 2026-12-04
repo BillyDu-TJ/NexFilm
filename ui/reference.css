@@ -2856,8 +2856,7 @@ body[data-theme="dark"] .import-choice-art {
 .library-toolbar-actions > :is(
     #btn-select-all,
     #btn-deselect-all,
-    #btn-delete-library-images,
-    #btn-calibrate-density
+    #btn-delete-library-images
 ) {
     height: 32px !important;
     min-height: 32px !important;

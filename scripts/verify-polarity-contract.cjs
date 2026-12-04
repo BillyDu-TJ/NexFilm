@@ -90,7 +90,8 @@ assert.doesNotMatch(commands, /frame_id=excluded\.frame_id/);
 assert.match(persistence, /frame_id TEXT NOT NULL PRIMARY KEY/);
 assert.match(persistence, /frame_ids TEXT NOT NULL DEFAULT '\[\]'/);
 assert.match(persistence, /params\.inversion_enabled = frame_has_display_endpoints\(&params\)/);
-assert.match(persistence, /UNIQUE \(roll_id, file_path\)/);
+assert.match(persistence, /migrate_virtual_frame_uniqueness/);
+assert.match(persistence, /image_states_has_legacy_path_unique_index/);
 assert.match(persistence, /let transaction = connection\.unchecked_transaction\(\)\?;/);
 assert.match(
     persistence,

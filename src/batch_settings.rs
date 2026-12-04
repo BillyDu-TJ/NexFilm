@@ -10,6 +10,8 @@ pub const FILM_BASE_MODULE: &str = "base_color";
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct ImageKey {
+    #[serde(default)]
+    pub frame_id: Option<String>,
     pub roll_id: String,
     pub file_path: String,
 }
@@ -47,6 +49,7 @@ pub fn copy_settings_transaction(
 
     let normalized_key = |key: &ImageKey| {
         (
+            key.frame_id.clone(),
             key.roll_id.clone(),
             crate::app_state::normalize_frame_path(&key.file_path),
         )
@@ -99,15 +102,27 @@ pub fn copy_settings_transaction(
 
     let source_film_base: Option<String> =
         if modules.iter().any(|module| module == FILM_BASE_MODULE) {
-            transaction
-                .query_row(
-                    "SELECT base_color FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
-                    params![source.roll_id, source.file_path],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|error| format!("Failed to read source base state: {error}"))?
-                .flatten()
+            if let Some(frame_id) = source.frame_id.as_deref() {
+                transaction
+                    .query_row(
+                        "SELECT base_color FROM image_states WHERE frame_id = ?1",
+                        params![frame_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|error| format!("Failed to read source base state: {error}"))?
+                    .flatten()
+            } else {
+                transaction
+                    .query_row(
+                        "SELECT base_color FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
+                        params![source.roll_id, source.file_path],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|error| format!("Failed to read source base state: {error}"))?
+                    .flatten()
+            }
         } else {
             None
         };
@@ -128,14 +143,20 @@ pub fn copy_settings_transaction(
                 != next_geometry.calibration_points
                 || previous_geometry.calibration_confirmed != next_geometry.calibration_confirmed
             {
-                let pipeline: String = transaction
-                    .query_row(
-                        "SELECT pipeline_state FROM image_states
-                         WHERE roll_id = ?1 AND file_path = ?2",
+                let pipeline: String = if let Some(frame_id) = target.frame_id.as_deref() {
+                    transaction.query_row(
+                        "SELECT pipeline_state FROM image_states WHERE frame_id = ?1",
+                        params![frame_id],
+                        |row| row.get(0),
+                    )
+                } else {
+                    transaction.query_row(
+                        "SELECT pipeline_state FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
                         params![target.roll_id, target.file_path],
                         |row| row.get(0),
                     )
-                    .map_err(|error| format!("Failed to read target pipeline state: {error}"))?;
+                }
+                .map_err(|error| format!("Failed to read target pipeline state: {error}"))?;
                 let mut pipeline: PipelineState = serde_json::from_str(&pipeline)
                     .map_err(|error| format!("Invalid target pipeline state: {error}"))?;
                 crate::commands::invalidate_analysis_if_geometry_changed(
@@ -149,8 +170,17 @@ pub fn copy_settings_transaction(
             } else {
                 None
             };
-            let updated = transaction
-                .execute(
+            let updated = if let Some(frame_id) = target.frame_id.as_deref() {
+                transaction.execute(
+                    "UPDATE image_states
+                     SET geom = ?1, pipeline_state = COALESCE(?2, pipeline_state),
+                         thumbnail_base64 = embedded_thumb_base64,
+                         rendered_thumb_base64 = NULL, updated_at = ?3
+                     WHERE frame_id = ?4",
+                    params![serialized, next_pipeline, updated_at, frame_id],
+                )
+            } else {
+                transaction.execute(
                     "UPDATE image_states
                      SET geom = ?1, pipeline_state = COALESCE(?2, pipeline_state),
                          thumbnail_base64 = embedded_thumb_base64,
@@ -164,12 +194,13 @@ pub fn copy_settings_transaction(
                         target.file_path
                     ],
                 )
-                .map_err(|error| {
-                    format!(
-                        "Failed to update settings for {}/{}: {error}",
-                        target.roll_id, target.file_path
-                    )
-                })?;
+            }
+            .map_err(|error| {
+                format!(
+                    "Failed to update settings for {}/{}: {error}",
+                    target.roll_id, target.file_path
+                )
+            })?;
             if updated != 1 {
                 return Err(format!(
                     "Target image state disappeared during batch update: {}/{}",
@@ -183,17 +214,24 @@ pub fn copy_settings_transaction(
             polarity_protected_targets += 1;
         }
         if let Some(base_color) = source_base_color.as_deref().filter(|_| polarity_compatible) {
+            let target_state = if let Some(frame_id) = target.frame_id.as_deref() {
+                transaction.query_row(
+                    "SELECT base_color, pipeline_state FROM image_states WHERE frame_id = ?1",
+                    params![frame_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            } else {
+                transaction.query_row(
+                    "SELECT base_color, pipeline_state FROM image_states
+                     WHERE roll_id = ?1 AND file_path = ?2",
+                    params![target.roll_id, target.file_path],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            }
+            .optional()
+            .map_err(|error| format!("Failed to read target base state: {error}"))?;
             let (target_base_color, target_pipeline_state): (Option<String>, Option<String>) =
-                transaction
-                    .query_row(
-                        "SELECT base_color, pipeline_state FROM image_states
-                         WHERE roll_id = ?1 AND file_path = ?2",
-                        params![target.roll_id, target.file_path],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|error| format!("Failed to read target base state: {error}"))?
-                    .unwrap_or((None, None));
+                target_state.unwrap_or((None, None));
             // A frame that already measured its own film keeps that
             // measurement: the recipe travels, the physical reading does not.
             if !target_keeps_its_own_base(
@@ -210,25 +248,41 @@ pub fn copy_settings_transaction(
                 // contract, anchors and mapping, and the base itself is
                 // re-measured on its pixels the next time it is decoded.
                 let marked = mark_inherited_film_base(&pipeline_state)?;
-                transaction
-                    .execute(
-                        "UPDATE image_states
-                         SET base_color = ?1, pipeline_state = ?2, updated_at = ?3
-                         WHERE roll_id = ?4 AND file_path = ?5",
-                        params![
-                            base_color,
-                            marked,
-                            updated_at,
-                            target.roll_id,
-                            target.file_path
-                        ],
-                    )
-                    .map_err(|error| {
-                        format!(
-                            "Failed to update film base for {}/{}: {error}",
-                            target.roll_id, target.file_path
+                if let Some(frame_id) = target.frame_id.as_deref() {
+                    transaction
+                        .execute(
+                            "UPDATE image_states
+                             SET base_color = ?1, pipeline_state = ?2, updated_at = ?3
+                             WHERE frame_id = ?4",
+                            params![base_color, marked, updated_at, frame_id],
                         )
-                    })?;
+                        .map_err(|error| {
+                            format!(
+                                "Failed to update film base for {}/{}: {error}",
+                                target.roll_id, target.file_path
+                            )
+                        })?;
+                } else {
+                    transaction
+                        .execute(
+                            "UPDATE image_states
+                             SET base_color = ?1, pipeline_state = ?2, updated_at = ?3
+                             WHERE roll_id = ?4 AND file_path = ?5",
+                            params![
+                                base_color,
+                                marked,
+                                updated_at,
+                                target.roll_id,
+                                target.file_path
+                            ],
+                        )
+                        .map_err(|error| {
+                            format!(
+                                "Failed to update film base for {}/{}: {error}",
+                                target.roll_id, target.file_path
+                            )
+                        })?;
+                }
                 inherited_targets.push(target.clone());
             }
         }
@@ -311,21 +365,28 @@ fn read_json_column(
     role: &str,
 ) -> Result<Value, String> {
     debug_assert_eq!(column, "geom");
-    let payload = connection
-        .query_row(
+    let payload = if let Some(frame_id) = key.frame_id.as_deref() {
+        connection.query_row(
+            "SELECT geom FROM image_states WHERE frame_id = ?1",
+            params![frame_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+    } else {
+        connection.query_row(
             "SELECT geom FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
             params![key.roll_id, key.file_path],
             |row| row.get::<_, Option<String>>(0),
         )
-        .optional()
-        .map_err(|error| format!("Failed to read {role} image state: {error}"))?
-        .flatten()
-        .ok_or_else(|| {
-            format!(
-                "The {role} image state does not exist: {}/{}",
-                key.roll_id, key.file_path
-            )
-        })?;
+    }
+    .optional()
+    .map_err(|error| format!("Failed to read {role} image state: {error}"))?
+    .flatten()
+    .ok_or_else(|| {
+        format!(
+            "The {role} image state does not exist: {}/{}",
+            key.roll_id, key.file_path
+        )
+    })?;
     serde_json::from_str(&payload).map_err(|error| {
         format!(
             "The {role} geometry JSON is invalid for {}/{}: {error}",
@@ -335,15 +396,22 @@ fn read_json_column(
 }
 
 fn read_frame_polarity(connection: &Connection, key: &ImageKey) -> Result<String, String> {
-    let params: Option<String> = connection
-        .query_row(
+    let params: Option<String> = if let Some(frame_id) = key.frame_id.as_deref() {
+        connection.query_row(
+            "SELECT params FROM image_states WHERE frame_id = ?1",
+            params![frame_id],
+            |row| row.get(0),
+        )
+    } else {
+        connection.query_row(
             "SELECT params FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
             params![key.roll_id, key.file_path],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(|error| format!("Failed to read frame polarity: {error}"))?
-        .flatten();
+    }
+    .optional()
+    .map_err(|error| format!("Failed to read frame polarity: {error}"))?
+    .flatten();
     Ok(params
         .as_deref()
         .and_then(|value| serde_json::from_str::<Value>(value).ok())
@@ -425,10 +493,12 @@ mod tests {
     fn merges_geometry_and_invalidates_the_rendered_thumbnail() {
         let mut connection = connection();
         let source = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "source.nef".into(),
         };
         let target = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "target.nef".into(),
         };
@@ -477,14 +547,17 @@ mod tests {
     fn missing_target_rolls_back_every_target() {
         let mut connection = connection();
         let source = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "source.nef".into(),
         };
         let first = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "first.nef".into(),
         };
         let missing = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "missing.nef".into(),
         };
@@ -518,10 +591,12 @@ mod tests {
     fn film_area_copy_preserves_each_targets_crop_and_orientation() {
         let mut connection = connection();
         let source = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "source.nef".into(),
         };
         let target = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "target.nef".into(),
         };
@@ -577,10 +652,12 @@ mod tests {
     fn film_area_copy_accepts_an_unconfirmed_source_draft() {
         let mut connection = connection();
         let source = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "source.nef".into(),
         };
         let target = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "target.nef".into(),
         };
@@ -623,10 +700,12 @@ mod tests {
     fn film_area_copy_invalidates_target_analysis_and_clears_its_thumbnail() {
         let mut connection = connection();
         let source = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "source.nef".into(),
         };
         let target = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "target.nef".into(),
         };
@@ -719,10 +798,12 @@ mod tests {
     fn film_base_pair() -> (Connection, ImageKey, ImageKey) {
         let connection = connection();
         let source = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "source.nef".into(),
         };
         let target = ImageKey {
+            frame_id: None,
             roll_id: "r1".into(),
             file_path: "target.nef".into(),
         };

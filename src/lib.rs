@@ -15,6 +15,8 @@ pub mod pipeline;
 pub(crate) mod raw_backend;
 pub(crate) mod rawler_backend;
 pub mod scanner_profile;
+pub mod source_region;
+pub mod strip_split;
 pub mod updater;
 
 #[cfg(test)]
