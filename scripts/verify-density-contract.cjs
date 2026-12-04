@@ -19,6 +19,7 @@ assertClose(corrected[2], 0.0131 * 0.42 - 0.0011 * 0.58 + 0.9712 * 0.71);
 
 const mainSource = fs.readFileSync(path.join(__dirname, '..', 'ui', 'main.js'), 'utf8');
 const commandSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'commands.rs'), 'utf8');
+const appStateSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'app_state.rs'), 'utf8');
 const shaderMatrixMatch = mainSource.match(/const mat3 STATUS_M = mat3\(([\s\S]*?)\);/);
 assert.ok(shaderMatrixMatch, 'WebGL STATUS_M matrix was not found');
 // A colour negative gains density where the scene is bright, so every route
@@ -142,16 +143,16 @@ assert.doesNotMatch(
 );
 assert.match(
     mainSource,
-    /autoInvertAppliedActiveImage = showsRenderedPreview;/,
-    'Only a rendered preview may mark a frame as developed when it is opened',
+    /autoInvertAppliedActiveImage = developedFrame[\s\S]{0,180}?currentFilmPolarity === 'positive' \|\| currentInversionEnabled/,
+    'Opening a frame must derive development from the explicit inversion/polarity state',
 );
 // A frame that was never inverted has no endpoints to render with. Nothing may
 // turn it into a positive — the canvas or a stored render — before the user
 // runs Auto Invert, which is what Batch Apply used to trigger by accident.
-assert.match(commandSource, /fn frame_has_display_endpoints\(/);
+assert.match(appStateSource, /pub fn frame_has_display_endpoints\(/);
 assert.match(
     commandSource,
-    /pub async fn sync_thumbnail_buffer[\s\S]{0,700}?if !frame_has_display_endpoints\(&read_lock\(&item_arc\)\.params\)/,
+    /pub async fn sync_thumbnail_buffer[\s\S]{0,700}?if !frame_is_developed\(&read_lock\(&item_arc\)\.params\)/,
     'A stored render must not be produced for a frame that was never inverted',
 );
 assert.match(

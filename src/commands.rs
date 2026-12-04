@@ -1,17 +1,17 @@
 use crate::app_state::{
-    BaseColor, CalibrationCapability, CalibrationConfigProfile, CalibrationLevel,
-    CalibrationPayloadIssuer, CalibrationProfileAvailability, CalibrationProfilePayload,
-    CalibrationProfileView, CalibrationQualityMaskArtifact, CalibrationQualityMaskSummary,
-    CalibrationReference, CalibrationReferenceKind, CalibrationReferenceSummary,
-    CalibrationValidRange, CalibrationValidationReport, CalibrationValidationStatus,
-    CaptureCalibrationParameters, ContentRange, ContentRangeScope, DensityAnchor,
-    DensityAnchorConfidence, DensityAnchorScope, DensityAnchorSource, DensityAnchors, EngineState,
-    FilmItem, FilmMode, FilmstripItem, GeometryState, InputDomainConfidence, InputDomainRecord,
-    InputDomainSource, InputPrimaries, InputReference, InputTransferCurve,
-    PipelineProcessingReport, PipelineState, ProcessingContract, RenderMapping, RenderMode, Roll,
-    RollBaseStatus, RollCalibrationFormat, RollCalibrationMode, RollCalibrationStatus,
-    RollDmaxStatus, RollFrameStatus, RollToneStatus, TuningParams, WorkingBasis,
-    CALIBRATION_PROFILE_PAYLOAD_VERSION, CALIBRATION_PROFILE_SCHEMA_VERSION,
+    frame_is_developed, BaseColor, CalibrationCapability, CalibrationConfigProfile,
+    CalibrationLevel, CalibrationPayloadIssuer, CalibrationProfileAvailability,
+    CalibrationProfilePayload, CalibrationProfileView, CalibrationQualityMaskArtifact,
+    CalibrationQualityMaskSummary, CalibrationReference, CalibrationReferenceKind,
+    CalibrationReferenceSummary, CalibrationValidRange, CalibrationValidationReport,
+    CalibrationValidationStatus, CaptureCalibrationParameters, ContentRange, ContentRangeScope,
+    DensityAnchor, DensityAnchorConfidence, DensityAnchorScope, DensityAnchorSource,
+    DensityAnchors, EngineState, FilmItem, FilmMode, FilmPolarity, FilmstripItem, GeometryState,
+    InputDomainConfidence, InputDomainRecord, InputDomainSource, InputPrimaries, InputReference,
+    InputTransferCurve, PipelineProcessingReport, PipelineState, ProcessingContract, RenderMapping,
+    RenderMode, Roll, RollBaseStatus, RollCalibrationFormat, RollCalibrationMode,
+    RollCalibrationStatus, RollDmaxStatus, RollFrameStatus, RollToneStatus, TuningParams,
+    WorkingBasis, CALIBRATION_PROFILE_PAYLOAD_VERSION, CALIBRATION_PROFILE_SCHEMA_VERSION,
 };
 use crate::batch_settings::{BatchCopyResult, ImageKey};
 use crate::calibration_fit::{
@@ -63,6 +63,7 @@ use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 use tauri::State;
 use tauri::{Emitter, Manager};
 
+#[cfg(test)]
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 static NEXT_CALIBRATION_ID: AtomicUsize = AtomicUsize::new(1);
 static EXPORT_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
@@ -4580,30 +4581,6 @@ fn pipeline_base_analysis_complete(
         && analysis_geometry_rule_is_current(state)
 }
 
-/// True when a frame carries the display endpoints a positive is rendered with.
-///
-/// A film base alone is not a developed frame: Batch Apply installs one so the
-/// next decode can measure it, but the endpoints stay untouched until the user
-/// runs Auto Invert (or pastes inversion settings). The untouched default window
-/// is therefore the marker that separates "has a base" from "was inverted", and
-/// nothing may render a positive — preview or thumbnail — without it.
-fn frame_has_display_endpoints(params: &TuningParams) -> bool {
-    const PLACEHOLDER_D_MIN: f32 = 0.1;
-    const PLACEHOLDER_D_MAX: f32 = 2.0;
-    const TOLERANCE: f32 = 1.0e-4;
-    let placeholder_min = params
-        .density
-        .d_min
-        .iter()
-        .all(|value| (value - PLACEHOLDER_D_MIN).abs() < TOLERANCE);
-    let placeholder_max = params
-        .density
-        .d_max
-        .iter()
-        .all(|value| (value - PLACEHOLDER_D_MAX).abs() < TOLERANCE);
-    !(placeholder_min && placeholder_max)
-}
-
 /// A higher-resolution proxy is still the same photograph. Once its analysis
 /// has completed, re-decoding it must not let a different sampling of pixels
 /// replace the frame base or drop the base-analysed flag the live preview uses.
@@ -8395,15 +8372,27 @@ fn persist_import_batch(
             .map_err(|error| format!("Failed to serialize base color: {error}"))?;
         let pipeline_state_str = serde_json::to_string(&item.pipeline_state)
             .map_err(|error| format!("Failed to serialize pipeline state: {error}"))?;
+        let source_region = item
+            .params
+            .source_region
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| format!("Failed to serialize source region: {error}"))?;
         transaction
             .execute(
                 "INSERT INTO image_states (
-                     roll_id, file_path, thumbnail_base64, embedded_thumb_base64,
+                     frame_id, roll_id, file_path, source_path, film_polarity,
+                     inversion_enabled, source_region, thumbnail_base64, embedded_thumb_base64,
                      rendered_thumb_base64, params, geom, base_color, pipeline_state,
                      math_version, raw_decode_version, updated_at
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(roll_id, file_path) DO UPDATE SET
+                 source_path=excluded.source_path,
+                 film_polarity=excluded.film_polarity,
+                 inversion_enabled=excluded.inversion_enabled,
+                 source_region=excluded.source_region,
                  thumbnail_base64=excluded.thumbnail_base64,
                  embedded_thumb_base64=excluded.embedded_thumb_base64,
                  rendered_thumb_base64=COALESCE(excluded.rendered_thumb_base64, image_states.rendered_thumb_base64),
@@ -8415,8 +8404,13 @@ fn persist_import_batch(
                  raw_decode_version=excluded.raw_decode_version,
                  updated_at=excluded.updated_at",
                 rusqlite::params![
+                    item.id,
                     item.roll_id,
                     item.file_path,
+                    item.file_path,
+                    item.params.film_polarity.as_str(),
+                    i64::from(item.params.inversion_enabled),
+                    source_region,
                     item.preferred_thumbnail(),
                     item.embedded_thumbnail_base64,
                     item.rendered_thumbnail_base64,
@@ -8993,6 +8987,8 @@ async fn import_images_with_guard(
                     "rendered_thumbnail_base64": item.rendered_thumbnail_base64.clone(),
                     "thumbnail_kind": item.thumbnail_kind(),
                     "file_path": item_path.clone(),
+                    "film_polarity": item.params.film_polarity,
+                    "inversion_enabled": item.params.inversion_enabled,
                     "session_id": session_id,
                     "processed": *processed + 1,
                     "total": total_for_progress.load(Ordering::SeqCst),
@@ -9096,6 +9092,20 @@ async fn import_images_with_guard(
                     }
                 }
             }
+            if let Err(error) = sync_roll_frame_ids(&state, roll_id) {
+                eprintln!("[Import Consumer] Failed to sync Roll frame ids: {error}");
+                let _ = app_handle_consumer.emit(
+                    "import_error",
+                    serde_json::json!({
+                        "message": format!("Failed to sync Roll frame ids: {error}"),
+                        "file_paths": [],
+                        "roll_id": roll_id,
+                        "session_id": session_id,
+                        "processed": total_processed,
+                        "total": total_for_progress.load(Ordering::SeqCst),
+                    }),
+                );
+            }
         }
 
         // ── Emit completion event ──
@@ -9126,6 +9136,11 @@ async fn import_images_with_guard(
         let _import_activity = producer_activity;
         // ── Phase 1: Fast dedup — in-memory HashSet against DashMap (lock-free reads) ──
         let state = app_handle_producer.state::<EngineState>();
+        let target_polarity = read_lock(&state.rolls)
+            .iter()
+            .find(|roll| roll.roll_id == target_roll_producer)
+            .map(|roll| roll.film_polarity)
+            .unwrap_or(FilmPolarity::Negative);
         let existing_items_by_path: std::collections::HashMap<String, String> = {
             let guard = state.items.clone();
             guard
@@ -9178,6 +9193,7 @@ async fn import_images_with_guard(
             String,
             (
                 String,
+                String,
                 Option<String>,
                 TuningParams,
                 crate::app_state::GeometryState,
@@ -9189,7 +9205,7 @@ async fn import_images_with_guard(
             if let Ok(conn) = persistence::open_connection() {
                 conn.busy_timeout(std::time::Duration::from_secs(5)).ok();
                 if let Ok(mut stmt) = conn.prepare(
-                    "SELECT file_path,
+                    "SELECT frame_id, file_path,
                             COALESCE(embedded_thumb_base64, thumbnail_base64),
                             rendered_thumb_base64,
                             params, geom, base_color, pipeline_state
@@ -9200,16 +9216,18 @@ async fn import_images_with_guard(
                             Ok((
                                 row.get::<_, String>(0)?,
                                 row.get::<_, String>(1)?,
-                                row.get::<_, Option<String>>(2)?,
-                                row.get::<_, String>(3)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, Option<String>>(3)?,
                                 row.get::<_, String>(4)?,
                                 row.get::<_, String>(5)?,
                                 row.get::<_, String>(6)?,
+                                row.get::<_, String>(7)?,
                             ))
                         })
                     {
                         for row in rows.flatten() {
                             let (
+                                frame_id,
                                 fp,
                                 embedded_thumb,
                                 rendered_thumb,
@@ -9227,6 +9245,7 @@ async fn import_images_with_guard(
                                 cache.insert(
                                     fp.replace("\\", "/").to_lowercase(),
                                     (
+                                        frame_id,
                                         embedded_thumb,
                                         rendered_thumb,
                                         params,
@@ -9250,6 +9269,7 @@ async fn import_images_with_guard(
             Arc::new(move |path: &String| -> Result<FilmItem, String> {
                 // ── Fast path: hit the DB cache (no libraw decoding needed) ──
                 if let Some((
+                    frame_id,
                     embedded_thumb,
                     rendered_thumb,
                     params,
@@ -9258,7 +9278,7 @@ async fn import_images_with_guard(
                     pipeline_state,
                 )) = db_cache.get(&path.replace("\\", "/").to_lowercase())
                 {
-                    let id = format!("img_{}", NEXT_ID.fetch_add(1, Ordering::SeqCst));
+                    let id = frame_id.clone();
                     std::fs::File::open(path)
                         .map_err(|error| format!("Cannot read {path}: {error}"))?;
                     return Ok(FilmItem {
@@ -9294,8 +9314,10 @@ async fn import_images_with_guard(
 
                 let embedded_thumbnail_base64 =
                     decode_import_preview_result(path, IMPORT_PREVIEW_LONG_EDGE)?;
-                let id = format!("img_{}", NEXT_ID.fetch_add(1, Ordering::SeqCst));
-                let params = TuningParams::default();
+                let id = uuid::Uuid::new_v4().to_string();
+                let mut params = TuningParams::default();
+                params.film_polarity = target_polarity;
+                params.inversion_enabled = false;
                 let geom = crate::app_state::GeometryState::default();
 
                 Ok(FilmItem {
@@ -9350,6 +9372,8 @@ fn filmstrip_item(item: &FilmItem) -> FilmstripItem {
         id: item.id.clone(),
         roll_id: item.roll_id.clone(),
         file_path: item.file_path.clone(),
+        film_polarity: item.params.film_polarity,
+        inversion_enabled: item.params.inversion_enabled,
         thumbnail_base64: item.preferred_thumbnail().to_string(),
         embedded_thumbnail_base64: item.embedded_thumbnail_base64.clone(),
         rendered_thumbnail_base64: item.rendered_thumbnail_base64.clone(),
@@ -9383,11 +9407,15 @@ fn activate_library_roll(state: &EngineState, roll: &Roll) -> Result<Vec<String>
         .iter()
         .map(|path| normalize_path(path))
         .collect();
+    let roll_frame_ids: HashSet<&str> = roll.frame_ids.iter().map(String::as_str).collect();
     let is_loose_roll = roll.format == "Loose" || roll.roll_id == "LOOSE_DEFAULT";
     let mut activated_ids = Vec::new();
     for entry in state.items.iter() {
         let mut item = write_lock(entry.value());
-        if item.roll_id == roll.roll_id && roll_paths.contains(&normalize_path(&item.file_path)) {
+        if item.roll_id == roll.roll_id
+            && (roll_frame_ids.contains(item.id.as_str())
+                || roll_paths.contains(&normalize_path(&item.file_path)))
+        {
             item.in_library = true;
             item.is_loose = is_loose_roll;
             activated_ids.push(item.id.clone());
@@ -9426,8 +9454,20 @@ pub async fn get_roll_filmstrip(
         .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
     let mut strip = Vec::with_capacity(roll.image_paths.len());
     let guard = state.items.clone();
-    for path in &roll.image_paths {
+    for (index, path) in roll.image_paths.iter().enumerate() {
         let mut found = false;
+        if let Some(frame_id) = roll.frame_ids.get(index) {
+            if let Some(entry) = state.items.get(frame_id) {
+                let item = read_lock(entry.value());
+                if item.roll_id == roll_id {
+                    strip.push(filmstrip_item(&item));
+                    found = true;
+                }
+            }
+        }
+        if found {
+            continue;
+        }
         for kv in guard.iter() {
             let item = read_lock(kv.value());
             let db_path = item.file_path.clone();
@@ -9446,6 +9486,8 @@ pub async fn get_roll_filmstrip(
                 id: format!("archive_missing_{}_{}", roll_id, strip.len()),
                 roll_id: roll_id.clone(),
                 file_path: path.clone(),
+                film_polarity: roll.film_polarity,
+                inversion_enabled: false,
                 thumbnail_base64: if std::fs::File::open(path).is_ok() {
                     FALLBACK_THUMB.to_string()
                 } else {
@@ -10167,6 +10209,8 @@ mod history_contract_tests {
             camera: String::new(),
             notes: String::new(),
             image_paths: vec!["first.dng".into(), "second.dng".into(), "third.dng".into()],
+            frame_ids: Vec::new(),
+            film_polarity: crate::app_state::FilmPolarity::Negative,
             density_anchors: Default::default(),
             calibration_profile_id: None,
             scanner_profile_id: None,
@@ -10211,6 +10255,8 @@ mod history_contract_tests {
                 camera: String::new(),
                 notes: String::new(),
                 image_paths: vec!["A\\First.DNG".into(), "A\\Second.DNG".into()],
+                frame_ids: Vec::new(),
+                film_polarity: FilmPolarity::Negative,
                 density_anchors: Default::default(),
                 calibration_profile_id: None,
                 scanner_profile_id: None,
@@ -10223,6 +10269,8 @@ mod history_contract_tests {
                 camera: String::new(),
                 notes: String::new(),
                 image_paths: vec!["A\\First.DNG".into()],
+                frame_ids: Vec::new(),
+                film_polarity: FilmPolarity::Negative,
                 density_anchors: Default::default(),
                 calibration_profile_id: None,
                 scanner_profile_id: None,
@@ -10340,6 +10388,8 @@ mod history_contract_tests {
             camera: String::new(),
             notes: String::new(),
             image_paths,
+            frame_ids: Vec::new(),
+            film_polarity: crate::app_state::FilmPolarity::Negative,
             density_anchors: Default::default(),
             calibration_profile_id: None,
             scanner_profile_id: None,
@@ -10852,6 +10902,8 @@ pub struct ActiveImageState {
     /// True once the frame has display endpoints, i.e. once the user has
     /// committed an inversion (Auto Invert, Paste Settings or the Roll batch).
     pub developed: bool,
+    pub film_polarity: FilmPolarity,
+    pub inversion_enabled: bool,
     pub pipeline_state: PipelineState,
 }
 
@@ -10927,17 +10979,24 @@ pub async fn switch_active_image(
         item.file_path.clone()
     };
 
+    let persisted_frame_id = id.clone();
     let persisted_roll_id = roll_id.clone();
     let persisted_file_path = file_path.clone();
     let (persisted, profiles) = tokio::task::spawn_blocking(move || {
         let connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open state database: {error}"))?;
-        let persisted = load_image_state_from_connection(
-            &connection,
-            &persisted_roll_id,
-            &persisted_file_path,
-        )?
-        .ok_or_else(|| "Persisted image state is missing".to_string())?;
+        let persisted =
+            load_image_state_from_connection_by_frame_id(&connection, &persisted_frame_id)?
+                .or_else(|| {
+                    load_image_state_from_connection(
+                        &connection,
+                        &persisted_roll_id,
+                        &persisted_file_path,
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .ok_or_else(|| "Persisted image state is missing".to_string())?;
         let profiles =
             load_calibration_profile_views_from_connection(&connection).unwrap_or_default();
         Ok::<_, String>((persisted, profiles))
@@ -11011,7 +11070,9 @@ pub async fn switch_active_image(
             &item.base_color,
             &item.geom,
         ),
-        developed: frame_has_display_endpoints(&item.params),
+        developed: frame_is_developed(&item.params),
+        film_polarity: item.params.film_polarity,
+        inversion_enabled: item.params.inversion_enabled,
         pipeline_state: resolved_state,
     })
 }
@@ -12444,7 +12505,7 @@ pub async fn auto_invert_roll(
                 || normalized_roll_paths
                     .iter()
                     .any(|path| path == &normalized_path);
-            (item.roll_id == roll_id && listed_in_roll)
+            (item.roll_id == roll_id && listed_in_roll && !item.params.film_polarity.is_positive())
                 .then(|| (entry.key().clone(), entry.value().clone()))
         })
         .filter(|(id, _)| {
@@ -12608,6 +12669,7 @@ pub async fn auto_invert_roll(
                 let mut params = item.params.clone();
                 params.density.d_min = mapping.density_low;
                 params.density.d_max = mapping.density_high;
+                params.inversion_enabled = true;
                 let base_color = base_color_from_density(decision.base_density);
                 persist_tuning_parameters(&item.roll_id, &item.file_path, &params)?;
                 persist_base_and_pipeline(&item.roll_id, &item.file_path, &base_color, &pipeline)?;
@@ -12744,7 +12806,8 @@ async fn measure_roll_highlight_fraction(
                 || normalized_roll_paths
                     .iter()
                     .any(|path| path == &normalized_path);
-            (item.roll_id == roll_id && listed_in_roll).then(|| entry.value().clone())
+            (item.roll_id == roll_id && listed_in_roll && !item.params.film_polarity.is_positive())
+                .then(|| entry.value().clone())
         })
         .collect::<Vec<_>>();
     item_arcs.sort_by_key(|item_arc| {
@@ -12982,16 +13045,27 @@ pub async fn reset_image_development(
             .map_err(|error| format!("Failed to serialize reset pipeline: {error}"))?;
         let connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open image database: {error}"))?;
+        let source_region = params
+            .source_region
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| format!("Failed to serialize reset source region: {error}"))?;
         let changed = connection
             .execute(
                 "UPDATE image_states
                  SET params = ?1, base_color = ?2, pipeline_state = ?3,
-                     rendered_thumb_base64 = NULL, thumbnail_base64 = ?4, updated_at = ?5
-                 WHERE roll_id = ?6 AND file_path = ?7",
+                     film_polarity = ?4, inversion_enabled = ?5,
+                     source_region = ?6,
+                     rendered_thumb_base64 = NULL, thumbnail_base64 = ?7, updated_at = ?8
+                 WHERE roll_id = ?9 AND file_path = ?10",
                 rusqlite::params![
                     params_json,
                     base_json,
                     pipeline_json,
+                    params.film_polarity.as_str(),
+                    i64::from(params.inversion_enabled),
+                    source_region,
                     item.embedded_thumbnail_base64,
                     persistence::now_timestamp(),
                     item.roll_id,
@@ -13046,20 +13120,31 @@ pub async fn restore_image_edit_state(
             .map_err(|error| format!("Failed to serialize restored base color: {error}"))?;
         let pipeline_json = serde_json::to_string(&pipeline_state)
             .map_err(|error| format!("Failed to serialize restored pipeline: {error}"))?;
+        let source_region = params
+            .source_region
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| format!("Failed to serialize restored source region: {error}"))?;
         let connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open image database: {error}"))?;
         let changed = connection
             .execute(
                 "UPDATE image_states
                  SET params = ?1, base_color = ?2, pipeline_state = ?3,
-                     math_version = ?4, rendered_thumb_base64 = NULL,
-                     thumbnail_base64 = embedded_thumb_base64, updated_at = ?5
-                 WHERE roll_id = ?6 AND file_path = ?7",
+                     math_version = ?4,
+                     film_polarity = ?5, inversion_enabled = ?6, source_region = ?7,
+                     rendered_thumb_base64 = NULL,
+                     thumbnail_base64 = embedded_thumb_base64, updated_at = ?8
+                 WHERE roll_id = ?9 AND file_path = ?10",
                 rusqlite::params![
                     params_json,
                     base_json,
                     pipeline_json,
                     persistence::math_version_for_contract(pipeline_state.contract),
+                    params.film_polarity.as_str(),
+                    i64::from(params.inversion_enabled),
+                    source_region,
                     persistence::now_timestamp(),
                     item.roll_id,
                     item.file_path,
@@ -13102,7 +13187,7 @@ pub async fn sync_thumbnail_buffer(
         // A frame that was never inverted has no endpoints to render with: keep
         // the import preview instead of inventing a developed thumbnail. This is
         // what used to make Batch Apply look like it inverted every frame.
-        if !frame_has_display_endpoints(&read_lock(&item_arc).params) {
+        if !frame_is_developed(&read_lock(&item_arc).params) {
             return Ok(());
         }
         let new_thumbnail = {
@@ -14118,6 +14203,145 @@ pub async fn update_tuning_parameters(
     .map_err(|error| format!("Tuning persistence worker failed: {error}"))?
 }
 
+#[tauri::command]
+pub async fn set_frames_film_polarity(
+    frame_ids: Vec<String>,
+    polarity: FilmPolarity,
+    state: State<'_, EngineState>,
+) -> Result<Vec<FilmstripItem>, String> {
+    let mut requested = Vec::new();
+    for frame_id in frame_ids {
+        if let Some(entry) = state.items.get(&frame_id) {
+            requested.push(entry.value().clone());
+        }
+    }
+    let worker_items = requested.clone();
+    tokio::task::spawn_blocking(move || {
+        let connection = persistence::open_connection()
+            .map_err(|error| format!("Failed to open image database: {error}"))?;
+        for item_arc in &worker_items {
+            let mut item = write_lock(item_arc);
+            if item.params.film_polarity == polarity {
+                continue;
+            }
+            item.params.film_polarity = polarity;
+            persist_tuning_parameters(&item.roll_id, &item.file_path, &item.params)?;
+            connection
+                .execute(
+                    "UPDATE image_states
+                     SET rendered_thumb_base64 = NULL,
+                         thumbnail_base64 = embedded_thumb_base64,
+                         updated_at = ?1
+                     WHERE roll_id = ?2 AND file_path = ?3",
+                    rusqlite::params![persistence::now_timestamp(), item.roll_id, item.file_path],
+                )
+                .map_err(|error| format!("Failed to clear polarity thumbnail: {error}"))?;
+            item.rendered_thumbnail_base64 = None;
+            item.runtime_pipeline_state = None;
+            item.runtime_density_provenance = None;
+            item.runtime_pipeline_key = None;
+        }
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|error| format!("Polarity worker failed: {error}"))??;
+    Ok(requested
+        .iter()
+        .map(|item| filmstrip_item(&read_lock(item)))
+        .collect())
+}
+
+#[tauri::command]
+pub async fn set_frame_inversion(
+    id: String,
+    inversion_enabled: bool,
+    state: State<'_, EngineState>,
+) -> Result<FilmstripItem, String> {
+    let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut item = write_lock(&item_arc);
+        if item.params.film_polarity.is_positive() && inversion_enabled {
+            return Err("Positive frames are displayed directly.".to_string());
+        }
+        if item.params.inversion_enabled == inversion_enabled {
+            return Ok(filmstrip_item(&item));
+        }
+        item.params.inversion_enabled = inversion_enabled;
+        persist_tuning_parameters(&item.roll_id, &item.file_path, &item.params)?;
+        if !inversion_enabled {
+            let connection = persistence::open_connection()
+                .map_err(|error| format!("Failed to open image database: {error}"))?;
+            connection
+                .execute(
+                    "UPDATE image_states
+                     SET rendered_thumb_base64 = NULL,
+                         thumbnail_base64 = embedded_thumb_base64,
+                         updated_at = ?1
+                     WHERE roll_id = ?2 AND file_path = ?3",
+                    rusqlite::params![persistence::now_timestamp(), item.roll_id, item.file_path],
+                )
+                .map_err(|error| format!("Failed to clear inversion thumbnail: {error}"))?;
+            item.rendered_thumbnail_base64 = None;
+        }
+        Ok(filmstrip_item(&item))
+    })
+    .await
+    .map_err(|error| format!("Inversion worker failed: {error}"))?
+}
+
+#[tauri::command]
+pub async fn set_roll_film_polarity(
+    roll_id: String,
+    polarity: FilmPolarity,
+    state: State<'_, EngineState>,
+) -> Result<Roll, String> {
+    let _mutation = state.roll_mutation.lock().await;
+    let mut rolls = read_lock(&state.rolls).clone();
+    let roll = rolls
+        .iter_mut()
+        .find(|roll| roll.roll_id == roll_id)
+        .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
+    roll.film_polarity = polarity;
+    let updated_roll = roll.clone();
+    let frame_arcs = state
+        .items
+        .iter()
+        .filter_map(|entry| {
+            let item = read_lock(entry.value());
+            (item.roll_id == roll_id).then(|| entry.value().clone())
+        })
+        .collect::<Vec<_>>();
+    tokio::task::spawn_blocking(move || {
+        let connection = persistence::open_connection()
+            .map_err(|error| format!("Failed to open image database: {error}"))?;
+        for item_arc in frame_arcs {
+            let mut item = write_lock(&item_arc);
+            item.params.film_polarity = polarity;
+            persist_tuning_parameters(&item.roll_id, &item.file_path, &item.params)?;
+            connection
+                .execute(
+                    "UPDATE image_states
+                     SET rendered_thumb_base64 = NULL,
+                         thumbnail_base64 = embedded_thumb_base64,
+                         updated_at = ?1
+                     WHERE roll_id = ?2 AND file_path = ?3",
+                    rusqlite::params![persistence::now_timestamp(), item.roll_id, item.file_path],
+                )
+                .map_err(|error| format!("Failed to clear roll polarity thumbnail: {error}"))?;
+            item.rendered_thumbnail_base64 = None;
+            item.runtime_pipeline_state = None;
+            item.runtime_density_provenance = None;
+            item.runtime_pipeline_key = None;
+        }
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|error| format!("Roll polarity worker failed: {error}"))??;
+    let updated = persist_roll_snapshot_async(rolls).await?;
+    *write_lock(&state.rolls) = updated;
+    Ok(updated_roll)
+}
+
 fn gaussian_blur_rgb16_parallel(
     source: &ImageBuffer<Rgb<u16>, Vec<u16>>,
     sigma: f32,
@@ -14999,6 +15223,46 @@ fn positive_to_display_matrix(pipeline_state: &PipelineState) -> [f32; 9] {
 const CAMERA_DISPLAY_ROLLOFF_KNEE: f32 = 0.85;
 const CAMERA_DISPLAY_ROLLOFF_CEIL: f32 = 0.990;
 const CAMERA_DISPLAY_GAMMA_TOE: f32 = 0.018;
+// Reversal film can carry roughly three density units below its clear
+// highlight. Subtracting the black-end transmission after the inverse log is
+// what makes highlight = 0 land on real black instead of the old 10^-2 floor.
+const POSITIVE_TRANSMISSION_DENSITY_RANGE: f32 = 3.0;
+
+/// Physical positive prototype: map transmission density to linear light.
+///
+/// D-min is the clear, bright highlight; D-max is the dense shadow. Printer
+/// lights offset the output density before the inverse log restores linear
+/// transmittance. The black-end transmission is then subtracted so the full
+/// normalized range reaches [0, 1] without lifting the dense shadow to grey.
+fn map_positive_density_to_linear(
+    input_density: [f32; 3],
+    d_min: [f32; 3],
+    d_max: [f32; 3],
+    printer_offsets: [f32; 3],
+) -> [f32; 3] {
+    let black_transmission = 10.0f32.powf(-POSITIVE_TRANSMISSION_DENSITY_RANGE);
+    let white_span = (1.0 - black_transmission).max(1e-6);
+    let mut output = [0.0; 3];
+    for channel in 0..3 {
+        let span = (d_max[channel] - d_min[channel]).max(1e-4);
+        let highlight = ((d_max[channel] - input_density[channel]) / span).clamp(0.0, 1.0);
+        let mapped_density =
+            (1.0 - highlight) * POSITIVE_TRANSMISSION_DENSITY_RANGE - printer_offsets[channel];
+        let transmission = 10.0f32.powf(-mapped_density);
+        output[channel] = ((transmission - black_transmission) / white_span).clamp(0.0, 1.0);
+    }
+    output
+}
+
+/// Encode a linear-light positive for display. The user gamma is applied in
+/// linear light first, then the standard sRGB OETF turns that result into the
+/// display-referred signal consumed by Tone Curve and Post-Gamma. The staging
+/// negative uses the same order so preview, contact sheet and export agree.
+fn encode_linear_display_srgb(linear: [f32; 3], gamma: f32) -> [f32; 3] {
+    let inv_gamma = 1.0 / gamma.max(1e-6);
+    let gamma_adjusted = linear.map(|value| value.max(0.0).powf(inv_gamma).clamp(0.0, 1.0));
+    crate::color_science::encode_linear_rgb(gamma_adjusted, ColorSpaceId::SRgb)
+}
 
 /// Keep the normalized positive's channel ratio through the camera matrix's
 /// highlight range. Values at or below the knee are returned unchanged; above
@@ -15163,6 +15427,9 @@ fn render_shader_equivalent_core_with_camera_rolloff(
         .then(|| {
             camera_native_matrix.unwrap_or_else(|| positive_to_display_matrix(pipeline_state))
         });
+    let positive_display = positive_to_display;
+    let positive_frame = params.film_polarity.is_positive();
+    let negative_staging = !positive_frame && !params.inversion_enabled;
     // The Master D-Min/D-Max sliders shift whichever endpoints the active
     // route derived. Keeping the shift separate lets a sampled Roll keep its
     // fixed mapping while a frame is still trimmable.
@@ -15171,7 +15438,9 @@ fn render_shader_equivalent_core_with_camera_rolloff(
     // The WebGL shader picks the Roll-Anchored endpoints first and only then
     // folds them into one neutral BW pair. Doing it in the opposite order
     // normalises the grey density against three different colour spans.
-    let (base_dmin, base_dmax) = if roll_anchored {
+    let (base_dmin, base_dmax) = if positive_frame {
+        (params.density.d_min, params.density.d_max)
+    } else if roll_anchored {
         (
             pipeline_state.render_mapping.density_low,
             pipeline_state.render_mapping.density_high,
@@ -15249,14 +15518,38 @@ fn render_shader_equivalent_core_with_camera_rolloff(
             let raw = smart_auto_to_srgb
                 .map(|matrix| apply_linear_matrix(raw, matrix))
                 .unwrap_or(raw);
-            let density = if pipeline_state.contract == ProcessingContract::CaptureCorrectedV11 {
-                let Some(true_density) = pipeline.compute_relative_density(&raw, true) else {
-                    return;
+            if negative_staging {
+                // Match the Develop shader's staging branch: show the decoded
+                // negative without running density inversion or any of the
+                // display-grade stages. This is what the user exports when the
+                // negative has not been inverted yet.
+                let staged = [
+                    (raw[0] * 2.0f32.powf(master_exposure + channel_exposure_offsets[0]))
+                        .clamp(0.0, 1.0),
+                    (raw[1] * 2.0f32.powf(master_exposure + channel_exposure_offsets[1]))
+                        .clamp(0.0, 1.0),
+                    (raw[2] * 2.0f32.powf(master_exposure + channel_exposure_offsets[2]))
+                        .clamp(0.0, 1.0),
+                ];
+                let staged = if params.film_mode == FilmMode::BW {
+                    let luma = staged
+                        .iter()
+                        .zip(luma_coefficients)
+                        .map(|(value, coefficient)| value * coefficient)
+                        .sum::<f32>();
+                    [luma; 3]
+                } else {
+                    positive_display
+                        .map(|matrix| apply_linear_matrix(staged, matrix))
+                        .unwrap_or(staged)
                 };
-                pipeline.apply_exposure(&true_density)
-            } else {
-                pipeline.process_pixel(&raw)
-            };
+                let staged_display = encode_linear_display_srgb(staged, params.density.gamma);
+                for channel in 0..3 {
+                    out_pixel[channel] =
+                        (staged_display[channel].clamp(0.0, 1.0) * 65535.0).round() as u16;
+                }
+                return;
+            }
             let working_gamma = if legacy_compatibility {
                 params.density.gamma
             } else {
@@ -15269,19 +15562,48 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                     normalize_density_channel(value, low, high, 0.0, 0.0, working_gamma)
                 }
             };
-            let normalized_working = [
-                normalize(density[0], d_min[0], d_max[0]),
-                normalize(density[1], d_min[1], d_max[1]),
-                normalize(density[2], d_min[2], d_max[2]),
-            ];
+            let normalized_working = if positive_frame {
+                let input_density = raw.map(|value| -value.max(1e-6).log10());
+                // Positive film is read in transmission density. The mapped
+                // output density is returned to linear light with
+                // T' = 10^(-D') before it reaches the display matrix.
+                map_positive_density_to_linear(
+                    input_density,
+                    d_min,
+                    d_max,
+                    channel_exposure_offsets,
+                )
+            } else {
+                let density = if pipeline_state.contract == ProcessingContract::CaptureCorrectedV11
+                {
+                    let Some(true_density) = pipeline.compute_relative_density(&raw, true) else {
+                        return;
+                    };
+                    pipeline.apply_exposure(&true_density)
+                } else {
+                    pipeline.process_pixel(&raw)
+                };
+                [
+                    normalize(density[0], d_min[0], d_max[0]),
+                    normalize(density[1], d_min[1], d_max[1]),
+                    normalize(density[2], d_min[2], d_max[2]),
+                ]
+            };
             let positive_linear = if modern_pipeline {
                 let exposure_gain = 2.0f32.powf(master_exposure);
                 let work = normalized_working.map(|value| value.max(0.0) * exposure_gain);
                 let work = apply_linear_highlight_adjustment_rgb(work, params.tone.highlights);
                 let work = finite_soft_clip_highlights_rgb(work, 0.88);
-                positive_to_display
+                positive_display
                     .map(|matrix| apply_linear_matrix(work, matrix))
                     .unwrap_or(work)
+            } else if positive_frame {
+                let work = normalized_working.map(|value| value.clamp(0.0, 1.0));
+                if legacy_compatibility {
+                    work
+                } else {
+                    work.map(|value| value * 2.0f32.powf(master_exposure))
+                }
             } else {
                 let positive_linear = positive_to_display
                     .map(|matrix| apply_linear_matrix(normalized_working, matrix))
@@ -15292,28 +15614,27 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                     positive_linear.map(|value| value * 2.0f32.powf(master_exposure))
                 }
             };
-            let normalized = if legacy_compatibility {
-                positive_linear
+            let inv_gamma = 1.0 / params.density.gamma.max(1e-6);
+            let camera_native_display = modern_pipeline
+                && params.film_mode == FilmMode::Color
+                && camera_native_matrix.is_some()
+                && apply_camera_rolloff;
+            let display_linear = if camera_native_display {
+                rolloff_camera_display_rgb(positive_linear)
             } else {
-                let inv_gamma = 1.0 / params.density.gamma.max(1e-6);
-                if !modern_pipeline {
-                    // Capture-corrected keeps its historical display clamp.
-                    positive_linear.map(|value| value.clamp(0.0, 1.0).powf(inv_gamma))
-                } else {
-                    let camera_native_display = params.film_mode == FilmMode::Color
-                        && camera_native_matrix.is_some()
-                        && apply_camera_rolloff;
-                    let display_linear = if camera_native_display {
-                        rolloff_camera_display_rgb(positive_linear)
-                    } else {
-                        positive_linear.map(|value| value.clamp(0.0, 1.0))
-                    };
-                    if camera_native_display {
-                        apply_camera_display_gamma(display_linear, inv_gamma)
-                    } else {
-                        display_linear.map(|value| value.powf(inv_gamma))
-                    }
-                }
+                positive_linear.map(|value| value.clamp(0.0, 1.0))
+            };
+            let normalized = if positive_frame {
+                encode_linear_display_srgb(display_linear, params.density.gamma)
+            } else if legacy_compatibility {
+                positive_linear
+            } else if !modern_pipeline {
+                // Capture-corrected keeps its historical display clamp.
+                positive_linear.map(|value| value.clamp(0.0, 1.0).powf(inv_gamma))
+            } else if camera_native_display {
+                apply_camera_display_gamma(display_linear, inv_gamma)
+            } else {
+                display_linear.map(|value| value.powf(inv_gamma))
             };
             let (saturation, temperature, tint) = if params.film_mode == FilmMode::Color {
                 (
@@ -15386,7 +15707,7 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 out_pixel[channel] = (rendered[channel].clamp(0.0, 1.0) * 65535.0).round() as u16;
             }
         });
-    if !detail_is_neutral {
+    if !detail_is_neutral && !negative_staging {
         apply_detail_stage(&mut output, &sprocket_masks, &detail_settings);
     }
     output
@@ -15784,6 +16105,8 @@ mod export_name_tests {
             camera: "Camera {X}".to_string(),
             notes: String::new(),
             image_paths: Vec::new(),
+            frame_ids: Vec::new(),
+            film_polarity: crate::app_state::FilmPolarity::Negative,
             density_anchors: DensityAnchors::default(),
             calibration_profile_id: None,
             scanner_profile_id: None,
@@ -16779,7 +17102,12 @@ fn load_export_snapshot_from_connection(
     file_path: String,
 ) -> Result<ExportItemSnapshot, String> {
     let (params, geom, base_color, mut pipeline_state) =
-        load_image_state_from_connection(connection, &roll_id, &file_path)?
+        load_image_state_from_connection_by_frame_id(connection, &id)?
+            .or_else(|| {
+                load_image_state_from_connection(connection, &roll_id, &file_path)
+                    .ok()
+                    .flatten()
+            })
             .map(|(_, params, geom, base_color, pipeline_state)| {
                 (params, geom, base_color, pipeline_state)
             })
@@ -16961,14 +17289,21 @@ pub struct ContactSheetFrameResult {
 /// light.
 #[tauri::command]
 pub async fn render_contact_sheet_frame(
-    roll_id: String,
-    file_path: String,
+    frame_id: String,
     target_long_edge: u32,
     state: State<'_, EngineState>,
 ) -> Result<ContactSheetFrameResult, String> {
     if !(256..=16384).contains(&target_long_edge) {
         return Err("Contact sheet frame size must be between 256 and 16384 pixels".to_string());
     }
+    let (roll_id, file_path) = {
+        let entry = state
+            .items
+            .get(&frame_id)
+            .ok_or_else(|| format!("Frame is no longer available: {frame_id}"))?;
+        let item = read_lock(entry.value());
+        (item.roll_id.clone(), item.file_path.clone())
+    };
     let rolls = read_lock(&state.rolls).clone();
     let calibration_profiles = tokio::task::spawn_blocking(load_calibration_profile_views)
         .await
@@ -17004,9 +17339,9 @@ pub async fn render_contact_sheet_frame(
             .map_err(|error| format!("Failed to start contact sheet snapshot: {error}"))?;
         let mut snapshot = load_export_snapshot_from_connection(
             &transaction,
-            format!("contact-sheet:{roll_id}:{file_path}"),
-            roll_id,
-            file_path,
+            frame_id.clone(),
+            roll_id.clone(),
+            file_path.clone(),
         )?;
         transaction
             .commit()
@@ -17175,7 +17510,12 @@ pub async fn batch_export_images(
 
         for (id, file_path, roll_id, _is_loose) in identities {
             let (params, geom, base_color, mut pipeline_state) =
-                load_image_state_from_connection(&transaction, &roll_id, &file_path)?
+                load_image_state_from_connection_by_frame_id(&transaction, &id)?
+                    .or_else(|| {
+                        load_image_state_from_connection(&transaction, &roll_id, &file_path)
+                            .ok()
+                            .flatten()
+                    })
                     .map(|(_, params, geom, base_color, pipeline_state)| {
                         (params, geom, base_color, pipeline_state)
                     })
@@ -18818,9 +19158,19 @@ fn remove_failed_roll_paths(
         return false;
     };
     let original_len = rolls[index].image_paths.len();
-    rolls[index]
-        .image_paths
-        .retain(|path| !failed_paths.contains(&normalize_path(path)));
+    let mut kept_paths = Vec::with_capacity(original_len);
+    let mut kept_frame_ids = Vec::with_capacity(rolls[index].frame_ids.len());
+    for (path_index, path) in rolls[index].image_paths.iter().enumerate() {
+        if failed_paths.contains(&normalize_path(path)) {
+            continue;
+        }
+        kept_paths.push(path.clone());
+        if let Some(frame_id) = rolls[index].frame_ids.get(path_index) {
+            kept_frame_ids.push(frame_id.clone());
+        }
+    }
+    rolls[index].image_paths = kept_paths;
+    rolls[index].frame_ids = kept_frame_ids;
     if rolls[index].image_paths.len() == original_len {
         return false;
     }
@@ -18828,6 +19178,50 @@ fn remove_failed_roll_paths(
         rolls.remove(index);
     }
     true
+}
+
+fn sync_roll_frame_ids(state: &EngineState, roll_id: &str) -> Result<(), String> {
+    let _mutation = state.roll_mutation.blocking_lock();
+    let mut rolls = read_lock(&state.rolls).clone();
+    let Some(roll) = rolls.iter_mut().find(|roll| roll.roll_id == roll_id) else {
+        return Ok(());
+    };
+    let items = state
+        .items
+        .iter()
+        .filter_map(|entry| {
+            let item = read_lock(entry.value());
+            (item.roll_id == roll_id).then(|| {
+                (
+                    normalize_path(&item.file_path),
+                    item.id.clone(),
+                    item.file_path.clone(),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut ordered = Vec::new();
+    for path in &roll.image_paths {
+        let key = normalize_path(path);
+        if let Some((_, frame_id, _)) = items.iter().find(|(item_path, _, _)| *item_path == key) {
+            ordered.push(frame_id.clone());
+        }
+    }
+    for (_, frame_id, path) in &items {
+        if !ordered.iter().any(|existing| existing == frame_id)
+            && !roll
+                .image_paths
+                .iter()
+                .any(|candidate| normalize_path(candidate) == normalize_path(path))
+        {
+            ordered.push(frame_id.clone());
+        }
+    }
+    roll.frame_ids = ordered;
+    persist_roll_snapshot(&rolls)?;
+    update_rolls_compatibility_mirror(&rolls);
+    *write_lock(&state.rolls) = rolls;
+    Ok(())
 }
 
 #[tauri::command]
@@ -19248,6 +19642,8 @@ mod calibration_profile_contract_tests {
             camera: String::new(),
             notes: String::new(),
             image_paths: Vec::new(),
+            frame_ids: Vec::new(),
+            film_polarity: crate::app_state::FilmPolarity::Negative,
             density_anchors: DensityAnchors::default(),
             calibration_profile_id: profile_id.map(str::to_string),
             scanner_profile_id: None,
@@ -19961,16 +20357,24 @@ fn prune_deleted_images_from_rolls(
     let mut source_paths = HashMap::new();
     for roll in rolls.iter_mut() {
         let roll_id = roll.roll_id.clone();
-        roll.image_paths.retain(|path| {
+        let mut kept_paths = Vec::with_capacity(roll.image_paths.len());
+        let mut kept_frame_ids = Vec::with_capacity(roll.frame_ids.len());
+        for (index, path) in roll.image_paths.iter().enumerate() {
             let should_remove = deleted_keys.contains(&(roll_id.clone(), normalize_path(path)));
             if should_remove {
                 removed_from_rolls += 1;
                 source_paths
                     .entry(normalize_path(path))
                     .or_insert_with(|| path.clone());
+            } else {
+                kept_paths.push(path.clone());
+                if let Some(frame_id) = roll.frame_ids.get(index) {
+                    kept_frame_ids.push(frame_id.clone());
+                }
             }
-            !should_remove
-        });
+        }
+        roll.image_paths = kept_paths;
+        roll.frame_ids = kept_frame_ids;
         roll.density_anchors
             .sampled_frame_paths
             .retain(|path| !deleted_keys.contains(&(roll_id.clone(), normalize_path(path))));
@@ -19996,6 +20400,8 @@ mod image_deletion_tests {
             camera: "Camera".to_string(),
             notes: String::new(),
             image_paths: paths.iter().map(|path| path.to_string()).collect(),
+            frame_ids: paths.iter().map(|path| format!("frame:{path}")).collect(),
+            film_polarity: FilmPolarity::Negative,
             density_anchors: DensityAnchors {
                 sampled_frame_paths: paths.iter().map(|path| path.to_string()).collect(),
                 ..Default::default()
@@ -20023,6 +20429,7 @@ mod image_deletion_tests {
         assert_eq!(removed_rolls, 1);
         assert_eq!(rolls.len(), 2);
         assert_eq!(rolls[0].image_paths, vec!["C:\\Frames\\B.dng"]);
+        assert_eq!(rolls[0].frame_ids, vec!["frame:C:\\Frames\\B.dng"]);
         assert_eq!(
             rolls[0].density_anchors.sampled_frame_paths,
             vec!["C:\\Frames\\B.dng"]
@@ -21288,12 +21695,39 @@ fn persist_tuning_parameters(
 ) -> Result<(), String> {
     let serialized = serde_json::to_string(params)
         .map_err(|error| format!("Failed to serialize tuning parameters: {error}"))?;
-    persist_single_image_update(
-        roll_id,
-        file_path,
-        "UPDATE image_states SET params = ?1, updated_at = ?2 WHERE roll_id = ?3 AND file_path = ?4",
-        serialized,
-    )
+    let source_region = params
+        .source_region
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| format!("Failed to serialize source region: {error}"))?;
+    let connection = persistence::open_connection()
+        .map_err(|error| format!("Failed to open image database: {error}"))?;
+    let changed = connection
+        .execute(
+            "UPDATE image_states
+             SET params = ?1,
+                 film_polarity = ?2,
+                 inversion_enabled = ?3,
+                 source_region = ?4,
+                 updated_at = ?5
+             WHERE roll_id = ?6 AND file_path = ?7",
+            rusqlite::params![
+                serialized,
+                params.film_polarity.as_str(),
+                i64::from(params.inversion_enabled),
+                source_region,
+                persistence::now_timestamp(),
+                roll_id,
+                file_path,
+            ],
+        )
+        .map_err(|error| format!("Failed to persist tuning parameters: {error}"))?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(format!("Persisted image state was not found: {file_path}"))
+    }
 }
 
 fn persist_geometry_and_pipeline(
@@ -21467,6 +21901,50 @@ fn load_image_state_from_connection(
     Ok(None)
 }
 
+fn load_image_state_from_connection_by_frame_id(
+    connection: &rusqlite::Connection,
+    frame_id: &str,
+) -> Result<Option<PersistedImageState>, String> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT COALESCE(rendered_thumb_base64, embedded_thumb_base64, thumbnail_base64),
+                COALESCE(length(rendered_thumb_base64), 0) > 0, params, geom, base_color,
+                pipeline_state
+         FROM image_states WHERE frame_id = ?1",
+        )
+        .map_err(|error| format!("Failed to prepare image-state read: {error}"))?;
+    let mut rows = stmt
+        .query(rusqlite::params![frame_id])
+        .map_err(|error| format!("Failed to query image state: {error}"))?;
+    if let Some(row) = rows
+        .next()
+        .map_err(|error| format!("Failed to read image state: {error}"))?
+    {
+        let thumb: String = row.get(0).map_err(|error| error.to_string())?;
+        let has_rendered_thumbnail: bool = row.get(1).map_err(|error| error.to_string())?;
+        let params_str: String = row.get(2).map_err(|error| error.to_string())?;
+        let geom_str: String = row.get(3).map_err(|error| error.to_string())?;
+        let base_color_str: String = row.get(4).map_err(|error| error.to_string())?;
+        let pipeline_state_str: String = row.get(5).map_err(|error| error.to_string())?;
+        let params = serde_json::from_str(&params_str)
+            .map_err(|error| format!("Invalid persisted tuning parameters: {error}"))?;
+        let geom = serde_json::from_str(&geom_str)
+            .map_err(|error| format!("Invalid persisted geometry: {error}"))?;
+        let base_color = serde_json::from_str(&base_color_str)
+            .map_err(|error| format!("Invalid persisted base color: {error}"))?;
+        let pipeline_state = serde_json::from_str(&pipeline_state_str)
+            .map_err(|error| format!("Invalid persisted pipeline state: {error}"))?;
+        return Ok(Some((
+            thumb,
+            params,
+            normalize_persisted_geometry_for_rendered_image(geom, has_rendered_thumbnail),
+            base_color,
+            pipeline_state,
+        )));
+    }
+    Ok(None)
+}
+
 pub fn load_image_state_from_db(roll_id: &str, file_path: &str) -> Option<PersistedImageState> {
     let connection = persistence::open_connection().ok()?;
     connection
@@ -21483,7 +21961,7 @@ fn load_all_image_states_from_connection(
 ) -> Result<(), String> {
     let mut statement = connection
         .prepare(
-            "SELECT roll_id, file_path,
+            "SELECT frame_id, roll_id, file_path,
                     COALESCE(embedded_thumb_base64, thumbnail_base64),
                     rendered_thumb_base64,
                     params, geom, base_color, pipeline_state
@@ -21496,11 +21974,12 @@ fn load_all_image_states_from_connection(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
             ))
         })
         .map_err(|error| format!("Failed to query image-state restore: {error}"))?;
@@ -21508,6 +21987,7 @@ fn load_all_image_states_from_connection(
     for row in rows {
         let row = row.map_err(|error| format!("Failed to read image-state row: {error}"))?;
         let (
+            frame_id,
             roll_id,
             file_path,
             embedded_thumb,
@@ -21517,7 +21997,7 @@ fn load_all_image_states_from_connection(
             base_color,
             pipeline_state_str,
         ) = row;
-        let img_id = format!("img_{}", NEXT_ID.fetch_add(1, Ordering::SeqCst));
+        let img_id = frame_id;
         let params = serde_json::from_str(&params)
             .map_err(|error| format!("Invalid tuning parameters for {file_path}: {error}"))?;
         let geom = serde_json::from_str(&geom)
@@ -21613,6 +22093,8 @@ fn migrate_legacy_loose_roll(
         camera: String::new(),
         notes: String::new(),
         image_paths: paths,
+        frame_ids: Vec::new(),
+        film_polarity: FilmPolarity::Negative,
         density_anchors: Default::default(),
         calibration_profile_id: None,
         scanner_profile_id: None,
@@ -21784,6 +22266,8 @@ mod phase_a_lock_order_tests {
             camera: String::new(),
             notes: "lock-order".into(),
             image_paths: vec!["first.dng".into(), "second.dng".into()],
+            frame_ids: Vec::new(),
+            film_polarity: FilmPolarity::Negative,
             density_anchors: Default::default(),
             calibration_profile_id: None,
             scanner_profile_id: None,
@@ -26059,6 +26543,8 @@ mod import_contract_tests {
             camera: String::new(),
             notes: String::new(),
             image_paths: Vec::new(),
+            frame_ids: Vec::new(),
+            film_polarity: crate::app_state::FilmPolarity::Negative,
             density_anchors: anchors,
             calibration_profile_id: None,
             scanner_profile_id: None,
@@ -35715,6 +36201,40 @@ mod import_contract_tests {
         assert!(crate::persistence::row_exists(&connection, "LOOSE_DEFAULT", "loose.dng").unwrap());
     }
 
+    #[test]
+    fn reimporting_the_same_file_keeps_the_existing_frame_id() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        crate::persistence::init_schema(&connection).unwrap();
+
+        let mut first = test_film_item("stable-frame-id", "roll-a", "same-file.dng");
+        first.params.film_polarity = crate::app_state::FilmPolarity::Negative;
+        first.params.inversion_enabled = false;
+        persist_import_batch(&mut connection, &[first]).unwrap();
+
+        let mut update = test_film_item("replacement-frame-id", "roll-a", "same-file.dng");
+        update.params.film_polarity = crate::app_state::FilmPolarity::Positive;
+        update.params.inversion_enabled = false;
+        persist_import_batch(&mut connection, &[update]).unwrap();
+
+        let stored = connection
+            .query_row(
+                "SELECT frame_id, film_polarity, inversion_enabled
+                 FROM image_states WHERE roll_id = 'roll-a' AND file_path = 'same-file.dng'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(stored.0, "stable-frame-id");
+        assert_eq!(stored.1, "positive");
+        assert_eq!(stored.2, 0);
+    }
+
     /// Manual diagnostic: how the windows this pipeline can build treat the
     /// *neutral surface* of one frame.
     ///
@@ -36740,6 +37260,8 @@ mod library_management_contract_tests {
             camera: "Test Camera".to_string(),
             notes: String::new(),
             image_paths: vec!["NEW.DNG".to_string()],
+            frame_ids: Vec::new(),
+            film_polarity: crate::app_state::FilmPolarity::Negative,
             density_anchors: Default::default(),
             calibration_profile_id: None,
             scanner_profile_id: None,
@@ -36784,6 +37306,8 @@ mod library_management_contract_tests {
             camera: String::new(),
             notes: String::new(),
             image_paths: vec!["scan.tif".to_string()],
+            frame_ids: Vec::new(),
+            film_polarity: crate::app_state::FilmPolarity::Negative,
             density_anchors: Default::default(),
             calibration_profile_id: None,
             scanner_profile_id: None,
@@ -38393,6 +38917,8 @@ mod roll_render_tests {
             camera: String::new(),
             notes: String::new(),
             image_paths: Vec::new(),
+            frame_ids: Vec::new(),
+            film_polarity: FilmPolarity::Negative,
             density_anchors: anchors,
             calibration_profile_id: None,
             scanner_profile_id: None,
@@ -38545,20 +39071,20 @@ mod roll_render_tests {
     fn display_endpoints_mark_a_committed_inversion() {
         let params = TuningParams::default();
         assert!(
-            !frame_has_display_endpoints(&params),
+            !crate::app_state::frame_has_display_endpoints(&params),
             "the untouched window means the frame was never inverted"
         );
 
         let mut inverted = TuningParams::default();
         inverted.density.d_min = [-0.061, -0.074, -0.099];
         inverted.density.d_max = [0.608, 0.731, 0.981];
-        assert!(frame_has_display_endpoints(&inverted));
+        assert!(crate::app_state::frame_has_display_endpoints(&inverted));
 
         let mut trimmed_only = TuningParams::default();
         trimmed_only.density.d_min_offset = -0.05;
         trimmed_only.density.d_max_offset = 0.03;
         assert!(
-            !frame_has_display_endpoints(&trimmed_only),
+            !crate::app_state::frame_has_display_endpoints(&trimmed_only),
             "the Master trim alone does not commit an inversion"
         );
     }
@@ -40736,5 +41262,108 @@ mod fixture_sweep_tests {
         )
         .unwrap();
         println!("[AB] wrote {}", report_path.display());
+    }
+}
+
+#[cfg(test)]
+mod phase1_polarity_tests {
+    use super::*;
+    use crate::app_state::{BaseColor, FilmPolarity, GeometryState, PipelineState, TuningParams};
+
+    fn webgl_srgb_encode(value: f32) -> f32 {
+        let linear = value.max(0.0) as f64;
+        let encoded = if linear <= 0.0031308 {
+            linear * 12.92
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        encoded.clamp(0.0, 1.0) as f32
+    }
+
+    #[test]
+    fn positive_density_mapping_returns_linear_light_before_the_matrix() {
+        let d_min = [0.1, 0.1, 0.1];
+        let d_max = [2.0, 2.0, 2.0];
+        let clear = map_positive_density_to_linear(d_min, d_min, d_max, [0.0; 3]);
+        let middle = map_positive_density_to_linear([1.05; 3], d_min, d_max, [0.0; 3]);
+        let dense = map_positive_density_to_linear(d_max, d_min, d_max, [0.0; 3]);
+        assert!((clear[0] - 1.0).abs() < 1e-5);
+        assert!((middle[0] - 0.0306534).abs() < 1e-5);
+        assert!(dense[0].abs() < 1e-6);
+        assert!(dense[0] < middle[0] && middle[0] < clear[0]);
+    }
+
+    #[test]
+    fn undeveloped_negative_cpu_export_matches_the_staging_view() {
+        let mut params = TuningParams::default();
+        params.film_polarity = FilmPolarity::Negative;
+        params.inversion_enabled = false;
+        params.density.gamma = 1.0;
+        let rendered = render_shader_equivalent_core(
+            1,
+            1,
+            |_| Some([0.25, 0.25, 0.25]),
+            &params,
+            &GeometryState::default(),
+            &BaseColor::default(),
+            &PipelineState::default(),
+            None,
+        );
+        let expected = (webgl_srgb_encode(0.25) * 65535.0).round() as u16;
+        let actual = rendered.get_pixel(0, 0).0;
+        assert_eq!(actual, [expected; 3]);
+    }
+
+    #[test]
+    fn positive_cpu_export_matches_the_webgl_srgb_reference() {
+        let d_min = [0.1, 0.1, 0.1];
+        let d_max = [2.0, 2.0, 2.0];
+        let desired_linear = 0.18f32;
+        let black_transmission = 10.0f32.powf(-POSITIVE_TRANSMISSION_DENSITY_RANGE);
+        let transmission = desired_linear * (1.0 - black_transmission) + black_transmission;
+        let output_density = -transmission.log10();
+        let highlight = 1.0 - output_density / POSITIVE_TRANSMISSION_DENSITY_RANGE;
+        let input_density = d_max[0] - highlight * (d_max[0] - d_min[0]);
+        let raw = 10.0f32.powf(-input_density);
+
+        let mut params = TuningParams::default();
+        params.film_polarity = FilmPolarity::Positive;
+        params.density.d_min = d_min;
+        params.density.d_max = d_max;
+        params.density.gamma = 1.0;
+        let rendered = render_shader_equivalent_core(
+            1,
+            1,
+            |_| Some([raw; 3]),
+            &params,
+            &GeometryState::default(),
+            &BaseColor::default(),
+            &PipelineState::default(),
+            None,
+        );
+
+        // The shader maps the same density to desired_linear, then calls
+        // linearSrgbToDisplay(pow(desired_linear, vec3(1.0))).
+        let expected = (webgl_srgb_encode(desired_linear) * 65535.0).round() as u16;
+        let actual = rendered.get_pixel(0, 0).0;
+        assert!(
+            actual.iter().all(|channel| channel.abs_diff(expected) <= 1),
+            "CPU={actual:?} WebGL={expected}"
+        );
+    }
+
+    #[test]
+    fn positive_and_negative_frames_expose_the_expected_development_state() {
+        let mut params = TuningParams::default();
+        params.density.d_min = [0.0; 3];
+        params.density.d_max = [1.0; 3];
+        params.film_polarity = FilmPolarity::Positive;
+        params.inversion_enabled = false;
+        assert!(frame_is_developed(&params));
+        params.film_polarity = FilmPolarity::Negative;
+        params.inversion_enabled = false;
+        assert!(!frame_is_developed(&params));
+        params.inversion_enabled = true;
+        assert!(frame_is_developed(&params));
     }
 }

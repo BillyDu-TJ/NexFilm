@@ -622,6 +622,10 @@
                             <button id="btn-auto-color-roll" data-i18n="develop.autoInvertRoll" class="flex-1 px-3 py-2 text-[10px] font-bold tracking-widest uppercase bg-zinc-800 hover:bg-zinc-700 text-zinc-100 rounded transition-colors shadow-sm border border-zinc-700/50 disabled:opacity-50" hidden disabled>Auto Invert Roll</button>
                             <button id="btn-reset-color" class="flex-none px-3 py-2 text-[10px] font-bold tracking-widest uppercase bg-zinc-800 hover:bg-zinc-700 text-zinc-100 rounded transition-colors shadow-sm border border-zinc-700/50 disabled:opacity-50" disabled>Reset</button>
                         </div>
+                        <div class="mt-2 flex items-center justify-between gap-2">
+                            <span id="inversion-state-label" class="text-[10px] font-medium tracking-wide text-zinc-500"></span>
+                            <button id="btn-toggle-inversion" type="button" data-i18n="develop.showOriginal" class="px-2.5 py-1.5 text-[9px] font-bold uppercase tracking-wider bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded border border-zinc-700/50 disabled:opacity-40" disabled>Show Original</button>
+                        </div>
                     </div>
 
                     <!-- Color Mode -->
@@ -629,6 +633,10 @@
                         <div class="flex items-center justify-between bg-[#121214] p-1 rounded-md border border-[#28282c]">
                             <button id="btn-mode-color" class="flex-1 text-[10px] font-bold tracking-widest uppercase py-2 rounded transition-all bg-[#28282c] text-zinc-100 shadow-sm disabled:opacity-50">Color</button>
                             <button id="btn-mode-bw" class="flex-1 text-[10px] font-bold tracking-widest uppercase py-2 rounded transition-all text-zinc-500 hover:text-zinc-300 disabled:opacity-50">B&W</button>
+                        </div>
+                        <div class="mt-2 flex items-center justify-between bg-[#121214] p-1 rounded-md border border-[#28282c]">
+                            <button id="btn-polarity-negative" type="button" data-i18n="develop.negativeFilm" class="flex-1 text-[10px] font-bold tracking-widest uppercase py-2 rounded transition-all bg-[#28282c] text-zinc-100 shadow-sm disabled:opacity-50" aria-pressed="true">Negative</button>
+                            <button id="btn-polarity-positive" type="button" data-i18n="develop.positiveFilm" class="flex-1 text-[10px] font-bold tracking-widest uppercase py-2 rounded transition-all text-zinc-500 hover:text-zinc-300 disabled:opacity-50" aria-pressed="false">Positive</button>
                         </div>
                     </div>
 
@@ -1357,6 +1365,13 @@
                         </div>
                     </div>
                     <div class="import-form-row flex items-center justify-between">
+                        <label for="roll-film-polarity" class="text-[11px] font-bold tracking-widest text-zinc-500 uppercase" data-i18n="develop.filmPolarity">Film Polarity</label>
+                        <select id="roll-film-polarity" class="bg-[#1C1C1E] border border-[#28282c] text-zinc-300 text-[12px] rounded px-3 py-1.5 focus:outline-none focus:border-zinc-500 w-48">
+                            <option value="negative" data-i18n="develop.negativeFilm">Negative</option>
+                            <option value="positive" data-i18n="develop.positiveFilm">Positive</option>
+                        </select>
+                    </div>
+                    <div class="import-form-row flex items-center justify-between">
                         <label for="roll-date" class="text-[11px] font-bold tracking-widest text-zinc-500 uppercase">Date</label>
                         <input type="date" id="roll-date" class="bg-[#1C1C1E] border border-[#28282c] text-zinc-300 text-[12px] rounded px-3 py-1.5 focus:outline-none focus:border-zinc-500 w-48">
                     </div>
@@ -1856,6 +1871,12 @@
                 </div>
             </footer>
         </section>
+    </div>
+
+    <div id="library-context-menu" class="library-context-menu" role="menu" aria-hidden="true" hidden>
+        <div class="library-context-menu-heading" id="library-context-menu-heading">1 frame selected</div>
+        <button type="button" role="menuitem" data-library-context-action="negative" data-i18n="context.setNegative">Switch to Negative</button>
+        <button type="button" role="menuitem" data-library-context-action="positive" data-i18n="context.setPositive">Switch to Positive</button>
     </div>
 
     <script src="geometry.js"></script>

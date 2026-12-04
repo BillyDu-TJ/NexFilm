@@ -257,5 +257,33 @@ const mergedFilmBase = mergeCopyPayload(currentParams, currentGeom, filmBasePayl
 assert.deepEqual(mergedFilmBase.extra.base_density, [0.85, 1.15, 1.45]);
 assert.equal(mergedFilmBase.extra.invert_active, true);
 
+const polarityProtectedPayload = createCopyPayload(
+    { ...sourceParams, film_polarity: 'negative', inversion_enabled: true },
+    sourceGeom,
+    ['filmBase', 'densityLimits', 'exposure'],
+    {
+        ...sourceExtra,
+        film_polarity: 'negative',
+        invert_active: true
+    }
+);
+const polarityProtectedTarget = mergeCopyPayload(
+    { ...currentParams, film_polarity: 'positive', inversion_enabled: false },
+    currentGeom,
+    polarityProtectedPayload
+);
+assert.ok(polarityProtectedTarget.warnings.includes('film_polarity_mismatch'));
+assert.equal(polarityProtectedTarget.params.exposure, 0.4);
+assert.deepEqual(polarityProtectedTarget.params.d_min, currentParams.d_min);
+assert.equal(polarityProtectedTarget.params.inversion_enabled, false);
+
+const samePolarityTarget = mergeCopyPayload(
+    { ...currentParams, film_polarity: 'negative', inversion_enabled: false },
+    currentGeom,
+    polarityProtectedPayload
+);
+assert.equal(samePolarityTarget.params.inversion_enabled, true);
+assert.equal(samePolarityTarget.warnings, undefined);
+
 assert.throws(() => createCopyPayload(sourceParams, sourceGeom, []), /At least one/);
 console.log('Settings copy module tests passed.');

@@ -286,6 +286,10 @@ const btnAutoColor = document.getElementById('btn-auto-color');
 const btnAutoColorRoll = document.getElementById('btn-auto-color-roll');
 const btnSprocketPicker = document.getElementById('btn-sprocket-picker');
 const btnResetColor = document.getElementById('btn-reset-color');
+const btnPolarityNegative = document.getElementById('btn-polarity-negative');
+const btnPolarityPositive = document.getElementById('btn-polarity-positive');
+const btnToggleInversion = document.getElementById('btn-toggle-inversion');
+const libraryContextMenu = document.getElementById('library-context-menu');
 const btnRotateLeft = document.getElementById('btn-rotate-left');
 const btnRotateRight = document.getElementById('btn-rotate-right');
 const btnFlipH = document.getElementById('btn-flip-h');
@@ -450,6 +454,8 @@ let hasProcessedActiveImage = false;
 // inverted image. Keep the visual processing state separate from that metadata
 // so a newly opened negative remains untouched until Auto Invert is clicked.
 let autoInvertAppliedActiveImage = false;
+let currentFilmPolarity = 'negative';
+let currentInversionEnabled = false;
 // A complete Roll whose current frame has not been inverted deliberately keeps
 // the embedded negative thumbnail instead of exposing the staging proxy.
 let activeFrameKeepsRollAnchorNegative = false;
@@ -875,6 +881,14 @@ function appendMissingSourceBadge(container, item, onActivate = null) {
             onActivate(event);
         });
     }
+    container.appendChild(badge);
+}
+
+function appendPolarityBadge(container, item) {
+    if (item?.film_polarity !== 'positive') return;
+    const badge = document.createElement('div');
+    badge.className = 'absolute left-1 top-1 bg-sky-950/90 border border-sky-700/70 px-1.5 py-0.5 text-[8px] font-bold tracking-wider text-sky-200';
+    badge.textContent = i18nText('develop.positiveFilm').toUpperCase();
     container.appendChild(badge);
 }
 
@@ -1384,7 +1398,10 @@ function createLooseImportRoll(paths) {
         format: 'Loose',
         film_stock: 'Loose Import',
         camera: '',
-        image_paths: paths
+        image_paths: paths,
+        frame_ids: [],
+        film_polarity: 'negative',
+        density_anchors: {},
     };
 }
 
@@ -1439,6 +1456,8 @@ function resetWorkingLibrary() {
     activeProxyIsFull = false;
     hasProcessedActiveImage = false;
     autoInvertAppliedActiveImage = false;
+    currentFilmPolarity = 'negative';
+    currentInversionEnabled = false;
     activeFrameKeepsRollAnchorNegative = false;
     proxyPixels = null;
     proxyWidth = 0;
@@ -1703,6 +1722,8 @@ function captureEditState() {
     return {
         params: {
             film_mode: mode,
+            film_polarity: currentFilmPolarity,
+            inversion_enabled: Boolean(currentInversionEnabled),
             d_min: currentDMin.slice(),
             d_max: currentDMax.slice(),
             d_min_offset: currentDMinOffset,
@@ -2314,7 +2335,7 @@ function captureActiveCanvasThumbnail() {
         || !activeId
         || !previewCanvas
         || !activeProxyIsFull
-        || !proxyHasAnalyzedBase) {
+        || (!proxyHasAnalyzedBase && currentFilmPolarity !== 'positive')) {
         return false;
     }
     const persistId = activeId;
@@ -2511,6 +2532,8 @@ function saveCurrentState() {
     const mode = btnModeColor.classList.contains('bg-[#28282c]') ? 'Color' : 'BW';
     const params = {
         film_mode: mode,
+        film_polarity: currentFilmPolarity,
+        inversion_enabled: Boolean(currentInversionEnabled),
         d_min: currentDMin.slice(),
         d_max: currentDMax.slice(),
         d_min_offset: currentDMinOffset,
@@ -2627,6 +2650,7 @@ let u_temperature_loc;
 let u_tint_loc;
 let u_mode_loc;
 let u_invert_enabled_loc;
+let u_film_polarity_loc;
 let u_legacy_pipeline_loc;
 let u_capture_corrected_pipeline_loc;
 let u_high_quality_sampling_loc;
@@ -2811,7 +2835,8 @@ function rollCalibrationFramePaths(rollId) {
 
 function updateInvertActionLayout() {
     if (!btnAutoColorRoll) return;
-    const showRollBatch = rollHasCompleteAnchors(getDevelopRollId());
+    const showRollBatch = currentFilmPolarity !== 'positive'
+        && rollHasCompleteAnchors(getDevelopRollId());
     btnAutoColorRoll.hidden = !showRollBatch;
     const segment = btnAutoColorRoll.closest('.inspector-action-segment');
     if (segment) segment.classList.toggle('is-single-invert', !showRollBatch);
@@ -2819,10 +2844,46 @@ function updateInvertActionLayout() {
 
 function updateAutoInvertAvailability() {
     const needsFilmArea = pipelineRequiresFilmArea() && !current_geom?.calibration_points;
-    btnAutoColor.disabled = isCalibrationMode || needsFilmArea || Boolean(autoInvertRollProgress);
-    btnAutoColorRoll.disabled = isCalibrationMode || !rollHasCompleteAnchors(getDevelopRollId())
+    const positive = currentFilmPolarity === 'positive';
+    btnAutoColor.disabled = positive || isCalibrationMode || needsFilmArea || Boolean(autoInvertRollProgress);
+    btnAutoColorRoll.disabled = positive || isCalibrationMode || !rollHasCompleteAnchors(getDevelopRollId())
         || Boolean(autoInvertRollProgress);
     updateInvertActionLayout();
+}
+
+function updatePolarityUI() {
+    const positive = currentFilmPolarity === 'positive';
+    const negativeButton = document.getElementById('btn-polarity-negative');
+    const positiveButton = document.getElementById('btn-polarity-positive');
+    const toggle = document.getElementById('btn-toggle-inversion');
+    for (const [button, active] of [[negativeButton, !positive], [positiveButton, positive]]) {
+        if (!button) continue;
+        button.classList.toggle('bg-[#28282c]', active);
+        button.classList.toggle('text-zinc-100', active);
+        button.classList.toggle('shadow-sm', active);
+        button.classList.toggle('text-zinc-500', !active);
+        button.setAttribute('aria-pressed', String(active));
+    }
+    if (toggle) {
+        toggle.hidden = positive;
+        toggle.disabled = !activeId
+            || positive
+            || (!currentInversionEnabled && !proxyHasAnalyzedBase);
+        toggle.textContent = currentInversionEnabled
+            ? i18nText('develop.showOriginal')
+            : i18nText('develop.showInverted');
+        toggle.setAttribute('aria-pressed', String(currentInversionEnabled));
+    }
+    btnAutoColor.classList.toggle('is-primary-invert', !positive && !currentInversionEnabled);
+    const stateLabel = document.getElementById('inversion-state-label');
+    if (stateLabel) {
+        stateLabel.textContent = positive
+            ? i18nText('develop.positiveFilm')
+            : currentInversionEnabled
+                ? i18nText('develop.invertedFilm')
+                : i18nText('develop.originalNegative');
+    }
+    updateAutoInvertAvailability();
 }
 // Base analysis belongs to an image, not to the currently displayed buffer.
 // Keep it while a proxy is reloaded after Auto Invert.
@@ -2897,6 +2958,7 @@ function initWebGL({ quiet = false } = {}) {
     uniform float u_tint;
     uniform int u_mode;
     uniform int u_invert_enabled;
+    uniform int u_film_polarity;
     uniform int u_legacy_pipeline;
     uniform int u_capture_corrected_pipeline;
     uniform int u_high_quality_sampling;
@@ -3333,30 +3395,6 @@ function initWebGL({ quiet = false } = {}) {
             outColor = vec4(0.0, 0.0, 0.0, 1.0);
             return;
         }
-        float epsilon = 1e-6;
-        float t_r = u_capture_corrected_pipeline != 0 ? raw_rgb.r : max(raw_rgb.r, epsilon);
-        float t_g = u_capture_corrected_pipeline != 0 ? raw_rgb.g : max(raw_rgb.g, epsilon);
-        float t_b = u_capture_corrected_pipeline != 0 ? raw_rgb.b : max(raw_rgb.b, epsilon);
-        
-        vec3 density = vec3(-log(t_r) / log(10.0), -log(t_g) / log(10.0), -log(t_b) / log(10.0));
-        
-        if (u_mode == 0) {
-            vec3 delta = density - u_base_density;
-            density = u_legacy_pipeline != 0 ? STATUS_M * delta : delta;
-        } else {
-            density = density - u_base_density;
-            float gray = getLuma(density);
-            density = vec3(gray);
-        }
-        
-        if (u_mode == 0) {
-            density += u_exposure;
-            if (u_legacy_pipeline != 0) density += vec3(u_master_exposure);
-        } else {
-            density += u_exposure;
-            if (u_legacy_pipeline != 0) density += vec3(u_master_exposure);
-        }
-        
         vec3 effective_dmin = u_dmin;
         vec3 effective_dmax = u_dmax;
         if (u_mode != 0) {
@@ -3370,13 +3408,59 @@ function initWebGL({ quiet = false } = {}) {
         vec3 trim_scale = endpoint_span_luma > 1e-4 ? endpoint_span / endpoint_span_luma : vec3(1.0);
         effective_dmin += u_dmin_trim * trim_scale;
         effective_dmax += u_dmax_trim * trim_scale;
-        vec3 density_range = effective_dmax - effective_dmin;
-        bvec3 valid_range = greaterThan(abs(density_range), vec3(1e-6));
-        vec3 safe_range = mix(vec3(1.0), density_range, valid_range);
-        // A colour negative gains density where the scene is bright, so the
-        // positive ramps upward from D-min (clear film base) to D-max (fully
-        // exposed leader). Roll anchors only choose the endpoints.
-        vec3 norm = mix(vec3(0.0), (density - effective_dmin) / safe_range, valid_range);
+
+        vec3 norm;
+        float epsilon = 1e-6;
+        if (u_film_polarity != 0) {
+            // Positive transparency: read the source in transmission density,
+            // map D-min (clear highlight) to a bright output and D-max (dense
+            // shadow) to a dark one, then return the mapped density to linear
+            // light before the display matrix. The logarithm never reaches the
+            // linear matrix directly.
+            const float POSITIVE_DENSITY_RANGE = 3.0;
+            vec3 input_density = -log(max(raw_rgb, vec3(epsilon))) / log(10.0);
+            vec3 span = max(effective_dmax - effective_dmin, vec3(1e-4));
+            vec3 highlight = clamp((effective_dmax - input_density) / span, 0.0, 1.0);
+            vec3 output_density = (vec3(1.0) - highlight) * POSITIVE_DENSITY_RANGE - u_exposure;
+            vec3 transmission = pow(vec3(10.0), -output_density);
+            float black_transmission = pow(10.0, -POSITIVE_DENSITY_RANGE);
+            norm = clamp(
+                (transmission - vec3(black_transmission)) / (1.0 - black_transmission),
+                0.0,
+                1.0
+            );
+        } else {
+            float t_r = u_capture_corrected_pipeline != 0 ? raw_rgb.r : max(raw_rgb.r, epsilon);
+            float t_g = u_capture_corrected_pipeline != 0 ? raw_rgb.g : max(raw_rgb.g, epsilon);
+            float t_b = u_capture_corrected_pipeline != 0 ? raw_rgb.b : max(raw_rgb.b, epsilon);
+
+            vec3 density = vec3(-log(t_r) / log(10.0), -log(t_g) / log(10.0), -log(t_b) / log(10.0));
+
+            if (u_mode == 0) {
+                vec3 delta = density - u_base_density;
+                density = u_legacy_pipeline != 0 ? STATUS_M * delta : delta;
+            } else {
+                density = density - u_base_density;
+                float gray = getLuma(density);
+                density = vec3(gray);
+            }
+
+            if (u_mode == 0) {
+                density += u_exposure;
+                if (u_legacy_pipeline != 0) density += vec3(u_master_exposure);
+            } else {
+                density += u_exposure;
+                if (u_legacy_pipeline != 0) density += vec3(u_master_exposure);
+            }
+
+            vec3 density_range = effective_dmax - effective_dmin;
+            bvec3 valid_range = greaterThan(abs(density_range), vec3(1e-6));
+            vec3 safe_range = mix(vec3(1.0), density_range, valid_range);
+            // A colour negative gains density where the scene is bright, so the
+            // positive ramps upward from D-min (clear film base) to D-max (fully
+            // exposed leader). Roll anchors only choose the endpoints.
+            norm = mix(vec3(0.0), (density - effective_dmin) / safe_range, valid_range);
+        }
         
         bool modernPipeline = u_legacy_pipeline == 0 && u_capture_corrected_pipeline == 0;
         bool cameraNativeDisplay = modernPipeline && u_mode == 0 && u_camera_native_display != 0;
@@ -3395,9 +3479,11 @@ function initWebGL({ quiet = false } = {}) {
         vec3 display_linear = cameraNativeDisplay
             ? rolloffHighlights(work, 0.85, 0.990)
             : clamp(work, 0.0, 1.0);
-        vec3 final_rgb = cameraNativeDisplay
-            ? applyCameraDisplayGamma(display_linear, 1.0 / safe_gamma)
-            : pow(display_linear, vec3(1.0 / safe_gamma));
+        vec3 final_rgb = u_film_polarity != 0
+            ? linearSrgbToDisplay(pow(display_linear, vec3(1.0 / safe_gamma)))
+            : cameraNativeDisplay
+                ? applyCameraDisplayGamma(display_linear, 1.0 / safe_gamma)
+                : pow(display_linear, vec3(1.0 / safe_gamma));
         // The Tone Curve sits between the Printer Lights and the Aesthetics
         // stage, exactly where the panel puts it.
         final_rgb = applyToneCurves(final_rgb);
@@ -3529,6 +3615,7 @@ function initWebGL({ quiet = false } = {}) {
     u_tint_loc = gl.getUniformLocation(shaderProgram, "u_tint");
     u_mode_loc = gl.getUniformLocation(shaderProgram, "u_mode");
     u_invert_enabled_loc = gl.getUniformLocation(shaderProgram, "u_invert_enabled");
+    u_film_polarity_loc = gl.getUniformLocation(shaderProgram, "u_film_polarity");
     u_legacy_pipeline_loc = gl.getUniformLocation(shaderProgram, "u_legacy_pipeline");
     u_capture_corrected_pipeline_loc = gl.getUniformLocation(shaderProgram, "u_capture_corrected_pipeline");
     u_high_quality_sampling_loc = gl.getUniformLocation(shaderProgram, "u_high_quality_sampling");
@@ -3736,7 +3823,8 @@ function onWebGLContextLost(event) {
     const fallback = activeId ? getThumbnailSrc(activeId) : null;
     if (!activeWebGLFrameUsesPlaceholder() && fallback) {
         showThumbnailPlaceholder(fallback, {
-            rendered: autoInvertAppliedActiveImage && proxyHasAnalyzedBase,
+            rendered: autoInvertAppliedActiveImage
+                && (proxyHasAnalyzedBase || currentFilmPolarity === 'positive'),
         });
     }
     showWebGLRecoveryNotice('recovering');
@@ -5311,7 +5399,10 @@ function applyDevelopUniforms({
     baseUniform1f(u_temperature_loc, parseFloat(sliders.temperature.el.value));
     baseUniform1f(u_tint_loc, parseFloat(sliders.tint.el.value));
     baseUniform1i(u_mode_loc, mode);
-    baseUniform1i(u_invert_enabled_loc, proxyHasAnalyzedBase ? 1 : 0);
+    const positiveFilm = currentFilmPolarity === 'positive';
+    const shouldInvert = positiveFilm || (currentInversionEnabled && proxyHasAnalyzedBase);
+    baseUniform1i(u_invert_enabled_loc, shouldInvert ? 1 : 0);
+    baseUniform1i(u_film_polarity_loc, positiveFilm ? 1 : 0);
     baseUniform1i(u_high_quality_sampling_loc, previewStaticSamplingActive() ? 1 : 0);
     baseUniform1f(
         u_preview_texture_scale_loc,
@@ -6092,10 +6183,12 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
             headerLength = 64;
         }
         const pixels = new Uint16Array(arrayBuffer, byteOffset + headerLength, width * height * 4);
-        const wasShowingAnalyzedPositive = autoInvertAppliedActiveImage && proxyHasAnalyzedBase;
+        const wasShowingAnalyzedPositive = currentFilmPolarity === 'positive'
+            || (autoInvertAppliedActiveImage && proxyHasAnalyzedBase);
         if (options.isResolutionUpgrade === true
             && wasShowingAnalyzedPositive
-            && !baseAnalyzed) {
+            && !baseAnalyzed
+            && currentFilmPolarity !== 'positive') {
             console.warn('Resolution upgrade rejected: backend downgraded analysed base state', {
                 stage: 'preview_resolution_upgrade_rejected',
                 imageId: requestedId,
@@ -6138,7 +6231,8 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
         // A proxy is a clear, linear negative until Auto Invert explicitly
         // computes and persists the film-base estimate. Do not clear the
         // per-image state when the same proxy is reloaded after analysis.
-        proxyHasAnalyzedBase = baseAnalyzed && autoInvertAppliedActiveImage;
+        proxyHasAnalyzedBase = currentFilmPolarity === 'positive'
+            || (baseAnalyzed && autoInvertAppliedActiveImage);
         readyProxyIds.add(requestedId);
         if (Math.max(width, height) <= PREVIEW_PROXY_BASE_LONG_EDGE) {
             addToCache(requestedId, arrayBuffer, requestedGeom);
@@ -6263,6 +6357,10 @@ function updateUIFromParams(params, geom) {
     }
     updatePerspectiveUI();
     setMode(params.film_mode === 'BW' ? 'B&W' : 'Color');
+    currentFilmPolarity = params.film_polarity === 'positive' ? 'positive' : 'negative';
+    currentInversionEnabled = Boolean(params.inversion_enabled);
+    autoInvertAppliedActiveImage = currentFilmPolarity === 'positive' || currentInversionEnabled;
+    updatePolarityUI();
     if (activeProxyIsFull && proxyPixels) migrateRetiredSprocketTargetColor();
 }
 
@@ -8393,6 +8491,7 @@ function createLibraryItemElement(item, orderedIds) {
     libDiv.appendChild(libImg);
     guardBlackThumbnail(libImg, findKnownItem(item.id) || item);
     appendMissingSourceBadge(libDiv, item);
+    appendPolarityBadge(libDiv, item);
     return libDiv;
 }
 
@@ -8473,6 +8572,102 @@ function mountVirtualLibraryGrid(items) {
         cleanupLibraryVirtualizer = null;
     };
 }
+
+let libraryContextSelection = [];
+
+function closeLibraryContextMenu() {
+    if (!libraryContextMenu) return;
+    libraryContextMenu.hidden = true;
+    libraryContextMenu.setAttribute('aria-hidden', 'true');
+    libraryContextSelection = [];
+}
+
+function openLibraryContextMenu(event, itemId) {
+    if (!libraryContextMenu || !itemId) return;
+    if (!selectedLibraryIds.has(itemId)) {
+        setSingleImageSelection(itemId, 'library');
+    }
+    libraryContextSelection = [...selectedLibraryIds]
+        .filter(id => findKnownItem(id) && findKnownItem(id).status !== 'importing')
+        .slice();
+    if (libraryContextSelection.length === 0) return;
+    const heading = document.getElementById('library-context-menu-heading');
+    if (heading) {
+        heading.textContent = i18nText(
+            libraryContextSelection.length === 1
+                ? 'context.frameCount'
+                : 'context.frameCountPlural',
+            { count: libraryContextSelection.length }
+        );
+    }
+    libraryContextMenu.hidden = false;
+    libraryContextMenu.setAttribute('aria-hidden', 'false');
+    const margin = 8;
+    const rect = libraryContextMenu.getBoundingClientRect();
+    const left = Math.min(event.clientX, window.innerWidth - rect.width - margin);
+    const top = Math.min(event.clientY, window.innerHeight - rect.height - margin);
+    libraryContextMenu.style.left = `${Math.max(margin, left)}px`;
+    libraryContextMenu.style.top = `${Math.max(margin, top)}px`;
+}
+
+async function applyLibraryPolarity(polarity) {
+    const ids = libraryContextSelection.slice();
+    closeLibraryContextMenu();
+    if (ids.length === 0) return;
+    try {
+        const updated = await invoke('set_frames_film_polarity', {
+            frameIds: ids,
+            polarity,
+        });
+        for (const item of updated || []) {
+            upsertLibraryItem(item);
+            rememberItem(item);
+        }
+        if (activeId && ids.includes(activeId)) {
+            const targetId = activeId;
+            const activeItem = (updated || []).find(item => item.id === activeId);
+            currentFilmPolarity = polarity;
+            currentInversionEnabled = Boolean(activeItem?.inversion_enabled);
+            autoInvertAppliedActiveImage = polarity === 'positive' || currentInversionEnabled;
+            activeFrameKeepsRollAnchorNegative = false;
+            proxyHasAnalyzedBase = proxyAnalyzedBaseIds.has(targetId)
+                && (polarity === 'positive' || currentInversionEnabled);
+            updatePolarityUI();
+            requestRender();
+            if (autoInvertAppliedActiveImage) requestThumbnailSync();
+        }
+        await renderLibraryAndFilmstrip(true);
+        showToast(i18nText(polarity === 'positive'
+            ? 'context.setPositive'
+            : 'context.setNegative'), 'success');
+    } catch (error) {
+        showToast(`Could not change film polarity: ${error}`, 'error');
+    }
+}
+
+libraryGrid?.addEventListener('contextmenu', event => {
+    const tile = event.target.closest?.('.library-item[data-id]');
+    if (!tile) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openLibraryContextMenu(event, tile.dataset.id);
+});
+
+libraryContextMenu?.addEventListener('click', event => {
+    const action = event.target.closest?.('[data-library-context-action]')?.dataset.libraryContextAction;
+    if (action === 'negative' || action === 'positive') {
+        void applyLibraryPolarity(action);
+    }
+});
+
+window.addEventListener('pointerdown', event => {
+    if (!libraryContextMenu || libraryContextMenu.hidden) return;
+    if (!libraryContextMenu.contains(event.target)) closeLibraryContextMenu();
+});
+window.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeLibraryContextMenu();
+});
+window.addEventListener('blur', closeLibraryContextMenu);
 
 let renderVersion = 0;
 async function renderLibraryAndFilmstrip(skipFetch = false) {
@@ -8848,6 +9043,7 @@ async function renderLibraryAndFilmstrip(skipFetch = false) {
                 stripDiv.appendChild(stripImg);
                 guardBlackThumbnail(stripImg, findKnownItem(item.id) || item);
                 appendMissingSourceBadge(stripDiv, item);
+                appendPolarityBadge(stripDiv, item);
                 appendCalibrationFrameBadge(stripDiv, item);
             }
             filmstripContainer.appendChild(stripDiv);
@@ -9258,7 +9454,16 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
         // the negative, and a rendered thumbnail alone never decides this.
         const developedFrame = Boolean(state.developed);
         const showsRenderedPreview = hasRenderedPreview && developedFrame;
-        autoInvertAppliedActiveImage = showsRenderedPreview;
+        currentFilmPolarity = state.film_polarity === 'positive' || state.params?.film_polarity === 'positive'
+            ? 'positive'
+            : 'negative';
+        const explicitInversion = state.inversion_enabled ?? state.params?.inversion_enabled;
+        currentInversionEnabled = explicitInversion === undefined
+            ? developedFrame
+            : Boolean(explicitInversion);
+        autoInvertAppliedActiveImage = developedFrame
+            && (currentFilmPolarity === 'positive' || currentInversionEnabled);
+        updatePolarityUI();
         if (hasRenderedPreview && !developedFrame) {
             // The stored render was produced from a bare film base by an earlier
             // build: drop it so the filmstrip agrees with the canvas.
@@ -9405,6 +9610,82 @@ btnModeBw.addEventListener('click', async () => {
     requestThumbnailSync();
 });
 
+async function setActiveFramePolarity(polarity) {
+    if (!activeId || (polarity !== 'negative' && polarity !== 'positive')) return;
+    if (polarity === currentFilmPolarity) return;
+    const targetId = activeId;
+    pushUndoState();
+    try {
+        const updated = await invoke('set_frames_film_polarity', {
+            frameIds: [targetId],
+            polarity,
+        });
+        if (targetId !== activeId) return;
+        const item = updated?.find(candidate => candidate.id === targetId);
+        if (item) {
+            upsertLibraryItem(item);
+            rememberItem(item);
+        }
+        currentFilmPolarity = polarity;
+        currentInversionEnabled = Boolean(item?.inversion_enabled ?? currentInversionEnabled);
+        autoInvertAppliedActiveImage = polarity === 'positive' || currentInversionEnabled;
+        activeFrameKeepsRollAnchorNegative = false;
+        proxyHasAnalyzedBase = proxyAnalyzedBaseIds.has(targetId)
+            && (polarity === 'positive' || currentInversionEnabled);
+        updatePolarityUI();
+        requestRender();
+        if (autoInvertAppliedActiveImage || currentInversionEnabled) {
+            requestThumbnailSync();
+        } else {
+            const known = findKnownItem(targetId);
+            if (known) publishThumbnailUpdate(targetId, known.embedded_thumbnail_base64, { rendered: false });
+        }
+        showToast(i18nText(polarity === 'positive'
+            ? 'develop.positiveFilm'
+            : 'develop.negativeFilm'), 'success');
+    } catch (error) {
+        showToast(`Could not change film polarity: ${error}`, 'error');
+    }
+}
+
+btnPolarityNegative?.addEventListener('click', () => {
+    void setActiveFramePolarity('negative');
+});
+btnPolarityPositive?.addEventListener('click', () => {
+    void setActiveFramePolarity('positive');
+});
+
+btnToggleInversion?.addEventListener('click', async () => {
+    if (!activeId || currentFilmPolarity === 'positive') return;
+    const targetId = activeId;
+    const next = !currentInversionEnabled;
+    pushUndoState();
+    try {
+        const updated = await invoke('set_frame_inversion', {
+            id: targetId,
+            inversionEnabled: next,
+        });
+        if (targetId !== activeId) return;
+        if (updated) {
+            upsertLibraryItem(updated);
+            rememberItem(updated);
+        }
+        currentInversionEnabled = next;
+        autoInvertAppliedActiveImage = next;
+        activeFrameKeepsRollAnchorNegative = false;
+        updatePolarityUI();
+        requestRender();
+        if (next) {
+            requestThumbnailSync();
+        } else {
+            const item = findKnownItem(targetId);
+            if (item) publishThumbnailUpdate(targetId, item.embedded_thumbnail_base64, { rendered: false });
+        }
+    } catch (error) {
+        showToast(`Could not toggle inversion: ${error}`, 'error');
+    }
+});
+
 const doImportSingle = async () => {
     if (importInProgress || importDialogOpen) {
         showToast('Wait for the current import to finish before starting another.', 'error');
@@ -9486,6 +9767,9 @@ const doImportRoll = async () => {
         
         let film = document.getElementById('roll-film-select').value;
         if (film === "__new__") film = document.getElementById('roll-film-input').value;
+        const filmPolarity = document.getElementById('roll-film-polarity').value === 'positive'
+            ? 'positive'
+            : 'negative';
         const notes = document.getElementById('roll-notes').value.trim();
         
         if(!film) {
@@ -9513,7 +9797,18 @@ const doImportRoll = async () => {
             importPaths = paths;
             initImportToast(paths.length);
             const roll_id = `roll_${Date.now()}_${Math.floor(Math.random()*1000)}`;
-            const roll = { roll_id, date, format, film_stock: film, camera, notes, image_paths: paths, density_anchors: {} };
+            const roll = {
+                roll_id,
+                date,
+                format,
+                film_stock: film,
+                camera,
+                notes,
+                image_paths: paths,
+                frame_ids: [],
+                film_polarity: filmPolarity,
+                density_anchors: {},
+            };
             await beginWorkingImport(roll_id, paths);
             const tempItems = createImportTempItems(paths, roll_id);
             transientIds = tempItems.map(item => item.id);
@@ -9684,8 +9979,19 @@ document.getElementById('roll-camera-select').addEventListener('change', (e) => 
 });
 handleInputEnter('roll-camera-input', 'roll-camera-select');
 
+function filmStockImpliesPositive(select) {
+    const option = select?.selectedOptions?.[0];
+    if (!option || option.value === '__new__' || option.value === '') return false;
+    return option.parentElement?.tagName === 'OPTGROUP'
+        && /slide|reversal/i.test(option.parentElement.label || '');
+}
+
 document.getElementById('roll-film-select').addEventListener('change', (e) => {
     const input = document.getElementById('roll-film-input');
+    const polarity = document.getElementById('roll-film-polarity');
+    if (e.target.value !== '__new__' && polarity) {
+        polarity.value = filmStockImpliesPositive(e.target) ? 'positive' : 'negative';
+    }
     if (e.target.value === '__new__') {
         input.classList.remove('hidden');
         input.focus();
@@ -9719,6 +10025,7 @@ document.getElementById('btn-import-by-roll').addEventListener('click', () => {
     document.getElementById('btn-confirm-roll-meta').textContent = i18nText('actions.selectImages');
     document.getElementById('roll-format').value = '135';
     document.getElementById('roll-notes').value = '';
+    document.getElementById('roll-film-polarity').value = 'negative';
     if (!document.getElementById('roll-date').value) {
         const now = new Date();
         document.getElementById('roll-date').value = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
@@ -9768,6 +10075,9 @@ function openRollMetadataEditor(roll) {
     document.getElementById('roll-notes').value = roll.notes || '';
     setRollMetadataSelect('roll-camera-select', 'roll-camera-input', roll.camera);
     setRollMetadataSelect('roll-film-select', 'roll-film-input', roll.film_stock);
+    document.getElementById('roll-film-polarity').value = roll.film_polarity === 'positive'
+        ? 'positive'
+        : 'negative';
     window.NexFilmImportControls?.sync(true);
     document.getElementById('roll-metadata-modal').classList.remove('opacity-0', 'pointer-events-none');
     requestAnimationFrame(() => document.getElementById('roll-metadata-content').classList.remove('scale-95'));
@@ -9788,9 +10098,14 @@ async function updateCurrentRollMetadata() {
         showToast('Film stock is required', 'error');
         return;
     }
+    const previousRoll = allRolls.find(roll => roll.roll_id === rollId);
+    const selectedPolarity = document.getElementById('roll-film-polarity').value === 'positive'
+        ? 'positive'
+        : 'negative';
+    const polarityChanged = previousRoll?.film_polarity !== selectedPolarity;
 
     try {
-        const updated = await invoke('update_roll_metadata', {
+        let updated = await invoke('update_roll_metadata', {
             rollId,
             date: document.getElementById('roll-date').value,
             format: document.getElementById('roll-format').value,
@@ -9798,6 +10113,26 @@ async function updateCurrentRollMetadata() {
             camera,
             notes: document.getElementById('roll-notes').value
         });
+        if (polarityChanged) {
+            updated = await invoke('set_roll_film_polarity', {
+                rollId,
+                polarity: selectedPolarity,
+            });
+            const refreshedFrames = await invoke('get_roll_filmstrip', { rollId });
+            for (const frame of refreshedFrames || []) {
+                upsertLibraryItem(frame);
+                rememberItem(frame);
+                if (frame.id === activeId) {
+                    currentFilmPolarity = selectedPolarity;
+                    currentInversionEnabled = Boolean(frame.inversion_enabled);
+                    autoInvertAppliedActiveImage = selectedPolarity === 'positive'
+                        || currentInversionEnabled;
+                    activeFrameKeepsRollAnchorNegative = false;
+                    updatePolarityUI();
+                    requestRender();
+                }
+            }
+        }
         const index = allRolls.findIndex(roll => roll.roll_id === rollId);
         if (index >= 0) allRolls[index] = updated;
         rollPreviewCache.clear();
@@ -11342,6 +11677,7 @@ async function refreshRollFilmstripThumbnails(rollId) {
                 // proxy render/reveal path.
                 if (item.id === activeId && item.rendered_thumbnail_base64) {
                     autoInvertAppliedActiveImage = true;
+                    currentInversionEnabled = Boolean(item.inversion_enabled);
                     proxyHasAnalyzedBase = true;
                     activeFrameKeepsRollAnchorNegative = false;
                 }
@@ -11397,6 +11733,8 @@ async function syncActiveFrameAfterRollInvert(rollId) {
     updateUIFromParams(activeState.params, current_geom);
     const developed = Boolean(activeState.developed);
     autoInvertAppliedActiveImage = developed;
+    currentFilmPolarity = activeState.film_polarity === 'positive' ? 'positive' : 'negative';
+    currentInversionEnabled = Boolean(activeState.inversion_enabled);
     proxyHasAnalyzedBase = developed;
     const keepRollAnchorNegative =
         pipelineHasCompleteRollAnchors(currentPipelineState) && !developed;
@@ -11581,7 +11919,9 @@ async function runAutoInvert() {
         if (generation !== developOperationRevision || targetId !== activeId) return;
         proxyAnalyzedBaseIds.add(targetId);
         autoInvertAppliedActiveImage = true;
+        currentInversionEnabled = true;
         proxyHasAnalyzedBase = true;
+        updatePolarityUI();
         const pendingDisplay = proxyDisplayPromises.get(targetId)?.promise;
         if (pendingDisplay) await pendingDisplay;
         if (token !== currentImageRequestToken || targetId !== activeId) return;
@@ -11901,6 +12241,7 @@ btnResetColor.addEventListener('click', async () => {
     const targetId = activeId;
     const isConfirmed = await showConfirm("Are you sure you want to reset all color adjustments?");
     if (!isConfirmed || targetId !== activeId) return;
+    const resetPositiveFilm = currentFilmPolarity === 'positive';
 
     pushUndoState();
     const generation = ++developOperationRevision;
@@ -11931,6 +12272,9 @@ btnResetColor.addEventListener('click', async () => {
     currentDMax = [2.0, 2.0, 2.0];
     currentDMinOffset = 0;
     currentDMaxOffset = 0;
+    currentInversionEnabled = false;
+    autoInvertAppliedActiveImage = resetPositiveFilm;
+    activeFrameKeepsRollAnchorNegative = false;
     lutRequestSeq += 1;
     releaseLutTexture();
     currentLutPath = null;
@@ -11980,7 +12324,8 @@ btnResetColor.addEventListener('click', async () => {
         currentPipelineContract = currentPipelineState.contract || 'legacy_v1';
         currentBaseColor = { base_r: 32768, base_g: 32768, base_b: 32768 };
         const retainedBase = currentPipelineState.density_anchors?.d_min_base?.density;
-        autoInvertAppliedActiveImage = false;
+        autoInvertAppliedActiveImage = resetPositiveFilm;
+        currentInversionEnabled = false;
         activeFrameKeepsRollAnchorNegative = false;
         if (retainedBase) {
             proxyAnalyzedBaseIds.add(targetId);
@@ -11994,6 +12339,7 @@ btnResetColor.addEventListener('click', async () => {
             currentBaseDensity = [0, 0, 0];
         }
         updatePipelineStatus();
+        updatePolarityUI();
         const item = findKnownItem(targetId);
         if (item) {
             item.base_analyzed = Boolean(retainedBase);
@@ -12016,7 +12362,7 @@ btnResetColor.addEventListener('click', async () => {
     } finally {
         if (targetId === activeId && generation === developOperationRevision) {
             btnResetColor.disabled = false;
-            updateAutoInvertAvailability();
+            updatePolarityUI();
         }
     }
 });
@@ -12321,7 +12667,13 @@ btnConfirmBatchApply.addEventListener('click', async () => {
             modules
         });
         closeBatchApplyModal();
-        showToast(i18nText('batch.appliedWithOwnBase', { count: result.updated }), "success");
+        const warning = Array.isArray(result.warnings) ? result.warnings[0] : null;
+        showToast(
+            warning
+                ? i18nText('batch.polarityProtected', { count: result.updated })
+                : i18nText('batch.appliedWithOwnBase', { count: result.updated }),
+            warning ? 'info' : 'success'
+        );
     } catch (error) {
         console.error('Batch Apply failed', error);
         showToast("Batch Apply failed: " + error, "error");
@@ -12478,6 +12830,7 @@ btnConfirmCopySettings.addEventListener('click', () => {
     if (!params) return;
     const extra = {
         base_density: currentBaseDensity.slice(),
+        film_polarity: currentFilmPolarity,
         invert_active: Boolean(autoInvertAppliedActiveImage || proxyHasAnalyzedBase),
         base_source: currentPipelineState?.processing_report?.base_source || 'detected_film_base',
     };
@@ -12495,12 +12848,21 @@ btnPasteSettings.addEventListener('click', async () => {
         targetId === activeId && targetToken === currentImageRequestToken;
     const previousParams = cloneSettingsValue(saveCurrentState());
     const previousGeom = cloneSettingsValue(current_geom);
-    const { params: nextParams, geom: nextGeom } = mergeCopyPayload(
+    const {
+        params: nextParams,
+        geom: nextGeom,
+        warnings: copyWarnings = [],
+    } = mergeCopyPayload(
         previousParams,
         previousGeom,
         copiedSettings
     );
     const settings = new Set(copiedSettings.settings || copiedSettings.modules);
+    const polarityProtected = copyWarnings.includes('film_polarity_mismatch');
+    if (polarityProtected) {
+        settings.delete('filmBase');
+        settings.delete('densityLimits');
+    }
 
     const geometryChanged = ['crop', 'rotateFlip', 'perspective'].some(setting => settings.has(setting));
     const sourceWasInverted = copiedSettings.extra?.invert_active !== false;
@@ -12552,10 +12914,11 @@ btnPasteSettings.addEventListener('click', async () => {
             currentBaseDensity = appliedDensity.map(value => Number(value) || 0);
             currentBaseColor = baseColorFromDensity(currentBaseDensity);
             autoInvertAppliedActiveImage = true;
+            currentInversionEnabled = true;
             proxyHasAnalyzedBase = true;
             activeFrameKeepsRollAnchorNegative = false;
             proxyAnalyzedBaseIds.add(targetId);
-            updateAutoInvertAvailability();
+            updatePolarityUI();
             if (applied && applied.measured_on_frame === false) {
                 filmBaseNotice = i18nText('develop.pasteFilmBaseInherited');
             }
@@ -12577,7 +12940,11 @@ btnPasteSettings.addEventListener('click', async () => {
         if (proxyHasAnalyzedBase) {
             requestThumbnailSync();
         }
-        showToast(filmBaseNotice || "Settings pasted.", filmBaseNotice ? "info" : "success");
+        showToast(
+            filmBaseNotice
+                || (polarityProtected ? i18nText('develop.pastePolarityProtected') : "Settings pasted."),
+            filmBaseNotice || polarityProtected ? "info" : "success"
+        );
     } catch (error) {
         if (!targetIsCurrent()) return;
         current_geom = previousGeom;
@@ -13043,8 +13410,7 @@ async function exportContactSheet() {
             let result;
             try {
                 result = await invoke('render_contact_sheet_frame', {
-                    rollId: session.roll.roll_id,
-                    filePath: item.file_path,
+                    frameId: item.id,
                     targetLongEdge,
                 });
             } catch (error) {

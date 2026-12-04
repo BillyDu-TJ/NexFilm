@@ -5,7 +5,10 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
     const SETTING_FIELDS = {
         filmMode: { params: ['film_mode'] },
-        filmBase: { extra: ['base_density', 'base_color', 'base_source', 'invert_active'] },
+        filmBase: {
+            params: ['inversion_enabled'],
+            extra: ['base_density', 'base_color', 'base_source', 'invert_active']
+        },
         densityLimits: { params: ['d_min', 'd_max', 'd_min_offset', 'd_max_offset'] },
         printerRed: { params: ['exp_r'] },
         printerGreen: { params: ['exp_g'] },
@@ -149,7 +152,15 @@
         const nextParams = cloneSettingsValue(params);
         const nextGeom = cloneSettingsValue(geom);
         const nextExtra = cloneSettingsValue(extra) || {};
-        const selectedSettings = normalizeSettings(payload?.settings || payload?.modules);
+        let selectedSettings = normalizeSettings(payload?.settings || payload?.modules);
+        const sourcePolarity = payload?.extra?.film_polarity || 'negative';
+        const targetPolarity = nextParams.film_polarity || 'negative';
+        const polarityMismatch = sourcePolarity !== targetPolarity;
+        if (polarityMismatch) {
+            selectedSettings = selectedSettings.filter(
+                setting => setting !== 'filmBase' && setting !== 'densityLimits'
+            );
+        }
 
         selectedSettings.forEach(setting => {
             const fields = SETTING_FIELDS[setting];
@@ -161,7 +172,11 @@
             mergeSprocketPointParams(nextParams, payload?.params);
         }
 
-        return { params: nextParams, geom: nextGeom, extra: nextExtra };
+        const result = { params: nextParams, geom: nextGeom, extra: nextExtra };
+        if (polarityMismatch) {
+            result.warnings = ['film_polarity_mismatch'];
+        }
+        return result;
     }
 
     return { cloneSettingsValue, createCopyPayload, mergeCopyPayload, normalizeSettings };

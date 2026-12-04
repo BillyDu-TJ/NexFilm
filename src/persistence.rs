@@ -1,7 +1,7 @@
 use crate::app_state::{
-    BaseColor, CalibrationConfigProfile, CalibrationLevel, CalibrationProfilePayload,
-    CalibrationReference, CalibrationReferenceKind, GeometryState, PipelineState,
-    ProcessingContract, Roll, TuningParams,
+    frame_has_display_endpoints, BaseColor, CalibrationConfigProfile, CalibrationLevel,
+    CalibrationProfilePayload, CalibrationReference, CalibrationReferenceKind, GeometryState,
+    PipelineState, ProcessingContract, Roll, TuningParams,
 };
 use crate::scanner_profile::{ScannerInputProfile, ScannerProfileRecord};
 use rusqlite::{Connection, OptionalExtension};
@@ -125,8 +125,13 @@ pub fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
     )?;
     connection.execute(
         "CREATE TABLE IF NOT EXISTS image_states (
+            frame_id TEXT NOT NULL PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
             roll_id TEXT NOT NULL,
             file_path TEXT NOT NULL,
+            source_path TEXT NOT NULL DEFAULT '',
+            film_polarity TEXT NOT NULL DEFAULT 'negative',
+            inversion_enabled INTEGER NOT NULL DEFAULT 0,
+            source_region TEXT,
             thumbnail_base64 TEXT,
             embedded_thumb_base64 TEXT,
             rendered_thumb_base64 TEXT,
@@ -137,7 +142,7 @@ pub fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
             math_version INTEGER NOT NULL DEFAULT 3,
             raw_decode_version INTEGER NOT NULL DEFAULT 6,
             updated_at INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (roll_id, file_path)
+            UNIQUE (roll_id, file_path)
         )",
         [],
     )?;
@@ -150,6 +155,8 @@ pub fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
             camera TEXT NOT NULL,
             notes TEXT NOT NULL DEFAULT '',
             image_paths TEXT NOT NULL,
+            frame_ids TEXT NOT NULL DEFAULT '[]',
+            film_polarity TEXT NOT NULL DEFAULT 'negative',
             density_anchors TEXT NOT NULL DEFAULT '{}',
             scanner_profile_id TEXT,
             sort_order INTEGER NOT NULL,
@@ -213,7 +220,7 @@ pub fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute(
         "CREATE TABLE IF NOT EXISTS scanner_profiles (
             profile_id TEXT PRIMARY KEY,
-            source_path TEXT NOT NULL,
+            source_path TEXT NOT NULL DEFAULT '',
             source_digest TEXT NOT NULL,
             payload TEXT NOT NULL,
             updated_at INTEGER NOT NULL DEFAULT 0
@@ -223,6 +230,7 @@ pub fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
 
     add_column_if_missing(connection, "embedded_thumb_base64", "TEXT")?;
     add_column_if_missing(connection, "rendered_thumb_base64", "TEXT")?;
+    add_column_if_missing(connection, "frame_id", "TEXT")?;
     add_column_if_missing(connection, "math_version", "INTEGER NOT NULL DEFAULT 1")?;
     add_column_if_missing(
         connection,
@@ -231,11 +239,31 @@ pub fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
     )?;
     add_column_if_missing(connection, "updated_at", "INTEGER NOT NULL DEFAULT 0")?;
     add_column_if_missing(connection, "pipeline_state", "TEXT NOT NULL DEFAULT '{}'")?;
+    add_column_if_missing(connection, "source_path", "TEXT")?;
+    add_column_if_missing(
+        connection,
+        "film_polarity",
+        "TEXT NOT NULL DEFAULT 'negative'",
+    )?;
+    add_column_if_missing(
+        connection,
+        "inversion_enabled",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_missing(connection, "source_region", "TEXT")?;
     add_roll_column_if_missing(connection, "density_anchors", "TEXT NOT NULL DEFAULT '{}'")?;
+    add_roll_column_if_missing(connection, "frame_ids", "TEXT NOT NULL DEFAULT '[]'")?;
+    add_roll_column_if_missing(
+        connection,
+        "film_polarity",
+        "TEXT NOT NULL DEFAULT 'negative'",
+    )?;
     add_roll_column_if_missing(connection, "calibration_profile_id", "TEXT")?;
     add_roll_column_if_missing(connection, "scanner_profile_id", "TEXT")?;
     add_roll_column_if_missing(connection, "notes", "TEXT NOT NULL DEFAULT ''")?;
     add_calibration_profile_column_if_missing(connection, "payload", "TEXT NOT NULL DEFAULT '{}'")?;
+    migrate_frame_identity_schema(connection)?;
+    backfill_roll_frame_ids(connection)?;
     migrate_legacy_thumbnails(connection)?;
     migrate_raw_decode_settings(connection)?;
     migrate_density_contract(connection)?;
@@ -363,6 +391,237 @@ fn add_calibration_profile_column_if_missing(
     Ok(())
 }
 
+fn image_state_primary_key_is_frame_id(connection: &Connection) -> rusqlite::Result<bool> {
+    let mut statement = connection.prepare("PRAGMA table_info(image_states)")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+    })?;
+    for row in rows {
+        let (name, primary_key_index) = row?;
+        if name == "frame_id" && primary_key_index == 1 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Upgrades the v1.2 `(roll_id, file_path)` key to a stable logical frame id.
+///
+/// SQLite cannot change a primary key in place, so this rebuilds the table once.
+/// The migration deliberately derives the inversion flag from each frame's own
+/// persisted density window instead of flipping every historical negative.
+fn migrate_frame_identity_schema(connection: &Connection) -> rusqlite::Result<()> {
+    if image_state_primary_key_is_frame_id(connection)? {
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute(
+            "UPDATE image_states
+             SET source_path = file_path
+             WHERE source_path IS NULL OR trim(source_path) = ''",
+            [],
+        )?;
+        transaction.commit()?;
+        return Ok(());
+    }
+
+    // The rebuild spans several statements that SQLite cannot roll back at
+    // statement granularity once the old table is dropped. Keep the whole
+    // copy-and-swap in one transaction so a malformed row or a disk error
+    // leaves the user's original image_states table untouched.
+    let transaction = connection.unchecked_transaction()?;
+    transaction.execute_batch(
+        "DROP TABLE IF EXISTS image_states_v13;
+         CREATE TABLE image_states_v13 (
+            frame_id TEXT NOT NULL PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+            roll_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            film_polarity TEXT NOT NULL DEFAULT 'negative',
+            inversion_enabled INTEGER NOT NULL DEFAULT 0,
+            source_region TEXT,
+            thumbnail_base64 TEXT,
+            embedded_thumb_base64 TEXT,
+            rendered_thumb_base64 TEXT,
+            params TEXT,
+            geom TEXT,
+            base_color TEXT,
+            pipeline_state TEXT NOT NULL DEFAULT '{}',
+            math_version INTEGER NOT NULL DEFAULT 3,
+            raw_decode_version INTEGER NOT NULL DEFAULT 6,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (roll_id, file_path)
+         );",
+    )?;
+
+    let rows = {
+        let mut statement = transaction.prepare(
+            "SELECT frame_id, roll_id, file_path, source_path, film_polarity,
+                    inversion_enabled, source_region, thumbnail_base64,
+                    embedded_thumb_base64, rendered_thumb_base64, params, geom,
+                    base_color, pipeline_state, math_version, raw_decode_version,
+                    updated_at
+             FROM image_states",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, i64>(14)?,
+                    row.get::<_, i64>(15)?,
+                    row.get::<_, i64>(16)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    let mut insert = transaction.prepare(
+        "INSERT INTO image_states_v13 (
+            frame_id, roll_id, file_path, source_path, film_polarity,
+            inversion_enabled, source_region, thumbnail_base64,
+            embedded_thumb_base64, rendered_thumb_base64, params, geom,
+            base_color, pipeline_state, math_version, raw_decode_version,
+            updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+    )?;
+    for (
+        frame_id,
+        roll_id,
+        file_path,
+        source_path,
+        film_polarity,
+        _old_inversion,
+        source_region,
+        thumbnail,
+        embedded_thumb,
+        rendered_thumb,
+        params_json,
+        geom,
+        base_color,
+        pipeline_state,
+        math_version,
+        raw_decode_version,
+        updated_at,
+    ) in rows
+    {
+        let mut params = params_json
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<TuningParams>(value).ok())
+            .unwrap_or_default();
+        params.film_polarity = film_polarity
+            .as_deref()
+            .and_then(|value| value.parse::<crate::app_state::FilmPolarity>().ok())
+            .unwrap_or(crate::app_state::FilmPolarity::Negative);
+        params.inversion_enabled = frame_has_display_endpoints(&params);
+        params.source_region = source_region
+            .as_deref()
+            .and_then(|value| serde_json::from_str(value).ok());
+        let serialized_params = serde_json::to_string(&params)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let frame_id = frame_id
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let source_path = source_path
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| file_path.clone());
+        insert.execute(rusqlite::params![
+            frame_id,
+            roll_id,
+            file_path,
+            source_path,
+            params.film_polarity.as_str(),
+            i64::from(params.inversion_enabled),
+            source_region,
+            thumbnail,
+            embedded_thumb,
+            rendered_thumb,
+            serialized_params,
+            geom,
+            base_color,
+            pipeline_state,
+            math_version,
+            raw_decode_version,
+            updated_at,
+        ])?;
+    }
+    drop(insert);
+
+    transaction.execute_batch(
+        "DROP TABLE image_states;
+         ALTER TABLE image_states_v13 RENAME TO image_states;
+         CREATE INDEX IF NOT EXISTS image_states_frame_id_idx ON image_states(frame_id);
+         CREATE INDEX IF NOT EXISTS image_states_roll_path_idx ON image_states(roll_id, file_path);",
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn backfill_roll_frame_ids(connection: &Connection) -> rusqlite::Result<()> {
+    let rolls = {
+        let mut statement =
+            connection.prepare("SELECT roll_id, image_paths, frame_ids FROM rolls")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (roll_id, image_paths_json, frame_ids_json) in rolls {
+        let image_paths: Vec<String> = serde_json::from_str(&image_paths_json).unwrap_or_default();
+        let existing_frame_ids: Vec<String> =
+            serde_json::from_str(&frame_ids_json).unwrap_or_default();
+        let mut frame_ids = Vec::with_capacity(image_paths.len());
+        for path in &image_paths {
+            let path_key = crate::app_state::normalize_frame_path(path);
+            let frame_id = connection
+                .query_row(
+                    "SELECT frame_id FROM image_states
+                     WHERE roll_id = ?1
+                       AND (file_path = ?2 OR lower(replace(file_path, '\\', '/')) = ?3)
+                     ORDER BY updated_at DESC LIMIT 1",
+                    rusqlite::params![roll_id, path, path_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(frame_id) = frame_id {
+                frame_ids.push(frame_id);
+            }
+        }
+        if frame_ids.is_empty() {
+            frame_ids = existing_frame_ids;
+        }
+        if frame_ids != serde_json::from_str::<Vec<String>>(&frame_ids_json).unwrap_or_default() {
+            connection.execute(
+                "UPDATE rolls SET frame_ids = ?1 WHERE roll_id = ?2",
+                rusqlite::params![
+                    serde_json::to_string(&frame_ids).map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?,
+                    roll_id
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn migrate_legacy_thumbnails(connection: &Connection) -> rusqlite::Result<()> {
     let mut statement = connection.prepare(
         "SELECT rowid, thumbnail_base64, params, geom, base_color,
@@ -390,7 +649,16 @@ fn migrate_legacy_thumbnails(connection: &Connection) -> rusqlite::Result<()> {
         let edited = params
             .as_deref()
             .and_then(|value| serde_json::from_str::<TuningParams>(value).ok())
-            .is_some_and(|value| value != TuningParams::default())
+            .is_some_and(|value| {
+                // The frame-identity migration writes the explicit inversion
+                // switch into every old row. That system field alone must not
+                // make an otherwise untouched legacy frame look edited.
+                let mut normalized = value;
+                normalized.film_polarity = crate::app_state::FilmPolarity::Negative;
+                normalized.inversion_enabled = true;
+                normalized.source_region = None;
+                normalized != TuningParams::default()
+            })
             || geom
                 .as_deref()
                 .and_then(|value| serde_json::from_str::<GeometryState>(value).ok())
@@ -506,11 +774,13 @@ fn migrate_density_contract(connection: &Connection) -> rusqlite::Result<()> {
             let default_density = crate::app_state::DensityParams::default();
             params.density.d_min = default_density.d_min;
             params.density.d_max = default_density.d_max;
+            params.inversion_enabled = false;
             state.content_range = None;
             state.render_mapping = Default::default();
             state.processing_report.base_source = "unresolved".to_string();
             state.processing_report.base_confidence = "low".to_string();
         }
+        let inversion_enabled = i64::from(params.inversion_enabled);
         let params = serde_json::to_string(&params)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let pipeline_state = serde_json::to_string(&state)
@@ -524,14 +794,16 @@ fn migrate_density_contract(connection: &Connection) -> rusqlite::Result<()> {
                  raw_decode_version = ?3,
                  params = ?4,
                  pipeline_state = ?5,
-                 updated_at = ?6
-             WHERE rowid = ?7",
+                 inversion_enabled = ?6,
+                 updated_at = ?7
+             WHERE rowid = ?8",
             rusqlite::params![
                 default_base,
                 math_version_for_contract(state.contract),
                 RAW_DECODE_VERSION,
                 params,
                 pipeline_state,
+                inversion_enabled,
                 now_timestamp(),
                 row_id
             ],
@@ -658,7 +930,7 @@ pub fn relocate_image_state(
     new_path: &str,
 ) -> rusqlite::Result<usize> {
     connection.execute(
-        "UPDATE image_states SET file_path = ?1, updated_at = ?2
+        "UPDATE image_states SET file_path = ?1, source_path = ?1, updated_at = ?2
          WHERE roll_id = ?3 AND file_path = ?4",
         rusqlite::params![new_path, now_timestamp(), roll_id, old_path],
     )
@@ -693,7 +965,7 @@ pub fn relocate_image_state_by_normalized_path(
         return Ok(0);
     };
     connection.execute(
-        "UPDATE image_states SET file_path = ?1, updated_at = ?2
+        "UPDATE image_states SET file_path = ?1, source_path = ?1, updated_at = ?2
          WHERE roll_id = ?3 AND file_path = ?4",
         rusqlite::params![new_path, now_timestamp(), roll_id, actual_path],
     )
@@ -702,13 +974,16 @@ pub fn relocate_image_state_by_normalized_path(
 fn insert_roll(connection: &Connection, roll: &Roll, sort_order: usize) -> rusqlite::Result<()> {
     let image_paths = serde_json::to_string(&roll.image_paths)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let frame_ids = serde_json::to_string(&roll.frame_ids)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     let density_anchors = serde_json::to_string(&roll.density_anchors)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     connection.execute(
         "INSERT INTO rolls (
              roll_id, date, roll_format, film_stock, camera, notes,
-             image_paths, density_anchors, calibration_profile_id, scanner_profile_id, sort_order, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             image_paths, frame_ids, film_polarity, density_anchors,
+             calibration_profile_id, scanner_profile_id, sort_order, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         rusqlite::params![
             roll.roll_id,
             roll.date,
@@ -717,6 +992,8 @@ fn insert_roll(connection: &Connection, roll: &Roll, sort_order: usize) -> rusql
             roll.camera,
             roll.notes,
             image_paths,
+            frame_ids,
+            roll.film_polarity.as_str(),
             density_anchors,
             roll.calibration_profile_id,
             roll.scanner_profile_id,
@@ -800,8 +1077,8 @@ pub fn save_rolls_and_pipeline_states_reset_thumbnails(
 
 pub fn load_rolls(connection: &Connection) -> rusqlite::Result<Vec<Roll>> {
     let mut statement = connection.prepare(
-        "SELECT roll_id, date, roll_format, film_stock, camera, notes, image_paths, density_anchors,
-                calibration_profile_id, scanner_profile_id
+        "SELECT roll_id, date, roll_format, film_stock, camera, notes, image_paths, frame_ids,
+                film_polarity, density_anchors, calibration_profile_id, scanner_profile_id
          FROM rolls ORDER BY sort_order, roll_id",
     )?;
     let rows = statement.query_map([], |row| {
@@ -813,10 +1090,16 @@ pub fn load_rolls(connection: &Connection) -> rusqlite::Result<Vec<Roll>> {
                 Box::new(error),
             )
         })?;
-        let density_anchors_json: String = row.get(7)?;
+        let frame_ids_json: String = row.get(7)?;
+        let frame_ids = serde_json::from_str(&frame_ids_json).unwrap_or_default();
+        let film_polarity = row
+            .get::<_, String>(8)?
+            .parse()
+            .unwrap_or(crate::app_state::FilmPolarity::Negative);
+        let density_anchors_json: String = row.get(9)?;
         let density_anchors = serde_json::from_str(&density_anchors_json).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
-                7,
+                9,
                 rusqlite::types::Type::Text,
                 Box::new(error),
             )
@@ -829,9 +1112,11 @@ pub fn load_rolls(connection: &Connection) -> rusqlite::Result<Vec<Roll>> {
             camera: row.get(4)?,
             notes: row.get(5)?,
             image_paths,
+            frame_ids,
+            film_polarity,
             density_anchors,
-            calibration_profile_id: row.get(8)?,
-            scanner_profile_id: row.get(9)?,
+            calibration_profile_id: row.get(10)?,
+            scanner_profile_id: row.get(11)?,
         })
     })?;
     rows.collect()
@@ -1448,7 +1733,7 @@ pub fn relocate_roll_paths(
         };
         let sentinel = format!("__nexfilm_reloc_{}__", uuid::Uuid::new_v4());
         let updated = transaction.execute(
-            "UPDATE image_states SET file_path = ?1, updated_at = ?2
+            "UPDATE image_states SET file_path = ?1, source_path = ?1, updated_at = ?2
              WHERE roll_id = ?3 AND file_path = ?4",
             rusqlite::params![sentinel, timestamp, roll_id, actual_path],
         )?;
@@ -1460,7 +1745,7 @@ pub fn relocate_roll_paths(
     let mut relocated_rows = 0;
     for (sentinel, new_path) in staged {
         relocated_rows += transaction.execute(
-            "UPDATE image_states SET file_path = ?1, updated_at = ?2
+            "UPDATE image_states SET file_path = ?1, source_path = ?1, updated_at = ?2
              WHERE roll_id = ?3 AND file_path = ?4",
             rusqlite::params![new_path, timestamp, roll_id, sentinel],
         )?;
@@ -2204,6 +2489,8 @@ mod tests {
             camera: "Test Camera".to_string(),
             notes: "Roll note".to_string(),
             image_paths: paths.iter().map(|path| path.to_string()).collect(),
+            frame_ids: Vec::new(),
+            film_polarity: crate::app_state::FilmPolarity::Negative,
             density_anchors: Default::default(),
             calibration_profile_id: None,
             scanner_profile_id: None,
@@ -3031,5 +3318,156 @@ mod tests {
                 .as_deref(),
             Some("1.2.4")
         );
+    }
+
+    #[test]
+    fn v13_migration_assigns_frame_ids_and_preserves_the_inversion_decision() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("phase1-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!(
+            "v13-migration-{}.db",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let connection = Connection::open(&path).unwrap();
+        configure_connection(&connection).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE image_states (
+                    roll_id TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    film_polarity TEXT NOT NULL DEFAULT 'negative',
+                    inversion_enabled INTEGER NOT NULL DEFAULT 0,
+                    thumbnail_base64 TEXT,
+                    embedded_thumb_base64 TEXT,
+                    rendered_thumb_base64 TEXT,
+                    params TEXT,
+                    geom TEXT,
+                    base_color TEXT,
+                    pipeline_state TEXT NOT NULL DEFAULT '{}',
+                    math_version INTEGER NOT NULL DEFAULT 3,
+                    raw_decode_version INTEGER NOT NULL DEFAULT 6,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (roll_id, file_path)
+                );
+                CREATE TABLE rolls (
+                    roll_id TEXT PRIMARY KEY,
+                    date TEXT NOT NULL,
+                    roll_format TEXT NOT NULL,
+                    film_stock TEXT NOT NULL,
+                    camera TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    image_paths TEXT NOT NULL,
+                    density_anchors TEXT NOT NULL DEFAULT '{}',
+                    calibration_profile_id TEXT,
+                    scanner_profile_id TEXT,
+                    sort_order INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+        let mut developed = TuningParams::default();
+        developed.density.d_min = [0.2, 0.21, 0.22];
+        developed.density.d_max = [1.7, 1.8, 1.9];
+        let undeveloped = TuningParams::default();
+        for (path, params, polarity) in [
+            ("developed.dng", developed, "negative"),
+            ("undeveloped.dng", undeveloped, "negative"),
+            ("positive.dng", TuningParams::default(), "positive"),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO image_states (
+                        roll_id, file_path, film_polarity, thumbnail_base64,
+                        embedded_thumb_base64, params, geom, base_color, pipeline_state,
+                        math_version, raw_decode_version
+                     ) VALUES ('roll-a', ?1, ?2, 'thumb', 'thumb', ?3, ?4, ?5, '{}', ?6, ?7)",
+                    rusqlite::params![
+                        path,
+                        polarity,
+                        serde_json::to_string(&params).unwrap(),
+                        serde_json::to_string(&GeometryState::default()).unwrap(),
+                        serde_json::to_string(&BaseColor::default()).unwrap(),
+                        MATH_VERSION,
+                        RAW_DECODE_VERSION,
+                    ],
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO rolls (
+                    roll_id, date, roll_format, film_stock, camera, notes,
+                    image_paths, density_anchors, sort_order, updated_at
+                 ) VALUES ('roll-a', '', '135', 'Test', '', '',
+                    '[\"developed.dng\",\"undeveloped.dng\",\"positive.dng\"]', '{}', 0, 0)",
+                [],
+            )
+            .unwrap();
+
+        init_schema(&connection).unwrap();
+
+        let rows = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT frame_id, file_path, film_polarity, inversion_enabled, params
+                     FROM image_states ORDER BY file_path",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(rows.len(), 3);
+        assert_ne!(rows[0].0, rows[1].0);
+        let developed_row = rows.iter().find(|row| row.1 == "developed.dng").unwrap();
+        let undeveloped_row = rows.iter().find(|row| row.1 == "undeveloped.dng").unwrap();
+        let positive_row = rows.iter().find(|row| row.1 == "positive.dng").unwrap();
+        assert_eq!(developed_row.2, "negative");
+        assert_eq!(developed_row.3, 1);
+        assert_eq!(undeveloped_row.2, "negative");
+        assert_eq!(undeveloped_row.3, 0);
+        assert_eq!(positive_row.2, "positive");
+        assert_eq!(positive_row.3, 0);
+        let developed_params: TuningParams = serde_json::from_str(&developed_row.4).unwrap();
+        let undeveloped_params: TuningParams = serde_json::from_str(&undeveloped_row.4).unwrap();
+        let positive_params: TuningParams = serde_json::from_str(&positive_row.4).unwrap();
+        assert!(developed_params.inversion_enabled);
+        assert!(!undeveloped_params.inversion_enabled);
+        assert_eq!(
+            positive_params.film_polarity,
+            crate::app_state::FilmPolarity::Positive
+        );
+
+        let rolls = load_rolls(&connection).unwrap();
+        assert_eq!(rolls.len(), 1);
+        assert_eq!(
+            rolls[0].film_polarity,
+            crate::app_state::FilmPolarity::Negative
+        );
+        assert_eq!(rolls[0].frame_ids.len(), 3);
+        assert!(rolls[0]
+            .frame_ids
+            .iter()
+            .all(|frame_id| rows.iter().any(|row| &row.0 == frame_id)));
+
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 }

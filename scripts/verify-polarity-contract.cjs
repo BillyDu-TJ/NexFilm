@@ -1,0 +1,111 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const root = path.join(__dirname, '..');
+const read = relative => fs.readFileSync(path.join(root, relative), 'utf8');
+
+const main = read('ui/main.js');
+const html = read('ui/index.html');
+const i18n = read('ui/i18n.js');
+const commands = read('src/commands.rs');
+const appState = read('src/app_state.rs');
+const persistence = read('src/persistence.rs');
+const mainRs = read('src/main.rs');
+const settingsCopy = read('ui/settings-copy.js');
+const batchSettings = read('src/batch_settings.rs');
+
+for (const id of [
+    'roll-film-polarity',
+    'btn-polarity-negative',
+    'btn-polarity-positive',
+    'btn-toggle-inversion',
+    'library-context-menu',
+]) {
+    assert.match(html, new RegExp(`id=["']${id}["']`), `${id} is missing`);
+}
+
+assert.match(main, /function filmStockImpliesPositive\(/);
+assert.match(main, /function setActiveFramePolarity\(/);
+assert.match(main, /function applyLibraryPolarity\(/);
+assert.match(main, /data-library-context-action/);
+assert.match(main, /invoke\('set_frames_film_polarity'/);
+assert.match(main, /invoke\('set_frame_inversion'/);
+assert.match(main, /invoke\('set_roll_film_polarity'/);
+assert.match(main, /frameId: item\.id/);
+assert.match(main, /u_film_polarity/);
+assert.match(main, /vec3 input_density = -log\(max\(raw_rgb/);
+assert.match(main, /POSITIVE_DENSITY_RANGE = 3\.0/);
+assert.match(main, /transmission - vec3\(black_transmission\)/);
+assert.match(main, /linearSrgbToDisplay\(pow\(display_linear/);
+assert.match(
+    main,
+    /const shouldInvert = positiveFilm \|\| \(currentInversionEnabled && proxyHasAnalyzedBase\);/,
+    'the Develop inversion uniform must follow the explicit inversion state',
+);
+assert.match(
+    main,
+    /proxyHasAnalyzedBase = proxyAnalyzedBaseIds\.has\(targetId\)[\s\S]{0,100}?currentInversionEnabled/,
+    'polarity changes must not invent an analysed base',
+);
+assert.match(main, /const resetPositiveFilm = currentFilmPolarity === 'positive';/);
+assert.match(main, /autoInvertAppliedActiveImage = resetPositiveFilm;/);
+assert.match(
+    main,
+    /generation === developOperationRevision\) \{[\s\S]{0,120}?updatePolarityUI\(\);/,
+    'Reset must refresh polarity controls as well as Auto Invert availability',
+);
+
+assert.match(i18n, /'develop\.positiveFilm'/);
+assert.match(i18n, /'context\.setPositive'/);
+assert.match(i18n, /'develop\.pastePolarityProtected'/);
+
+assert.match(appState, /pub enum FilmPolarity/);
+assert.match(appState, /pub inversion_enabled: bool/);
+assert.match(appState, /pub film_polarity: FilmPolarity/);
+assert.match(appState, /pub frame_ids: Vec<String>/);
+assert.match(commands, /fn map_positive_density_to_linear\(/);
+assert.match(commands, /map_positive_density_to_linear\(/);
+assert.match(commands, /params\.inversion_enabled = true;/);
+assert.match(commands, /pub async fn set_frames_film_polarity\(/);
+assert.match(commands, /pub async fn set_frame_inversion\(/);
+assert.match(commands, /pub async fn set_roll_film_polarity\(/);
+assert.match(mainRs, /commands::set_frames_film_polarity/);
+assert.match(mainRs, /commands::set_frame_inversion/);
+assert.match(mainRs, /commands::set_roll_film_polarity/);
+assert.match(commands, /POSITIVE_TRANSMISSION_DENSITY_RANGE: f32 = 3\.0/);
+assert.match(commands, /\(transmission - black_transmission\) \/ white_span/);
+assert.match(commands, /encode_linear_rgb\(gamma_adjusted, ColorSpaceId::SRgb\)/);
+assert.match(
+    commands,
+    /let positive_display = positive_to_display;/,
+    'Smart Auto already converts to sRGB and must not receive a second matrix',
+);
+assert.match(commands, /webgl_srgb_encode\(0\.25\)/);
+assert.match(commands, /webgl_srgb_encode\(desired_linear\)/);
+assert.match(commands, /SELECT frame_id, file_path,/);
+assert.match(commands, /let id = frame_id\.clone\(\);/);
+assert.doesNotMatch(commands, /frame_id=excluded\.frame_id/);
+
+assert.match(persistence, /frame_id TEXT NOT NULL PRIMARY KEY/);
+assert.match(persistence, /frame_ids TEXT NOT NULL DEFAULT '\[\]'/);
+assert.match(persistence, /params\.inversion_enabled = frame_has_display_endpoints\(&params\)/);
+assert.match(persistence, /UNIQUE \(roll_id, file_path\)/);
+assert.match(persistence, /let transaction = connection\.unchecked_transaction\(\)\?;/);
+assert.match(
+    persistence,
+    /value\.parse::<crate::app_state::FilmPolarity>\(\)\.ok\(\)/,
+);
+
+assert.match(settingsCopy, /film_polarity_mismatch/);
+assert.match(settingsCopy, /selectedSettings = selectedSettings\.filter/);
+assert.match(batchSettings, /read_frame_polarity/);
+assert.match(batchSettings, /film_polarity_mismatch/);
+
+const srgbOetf = value => value <= 0.0031308
+    ? value * 12.92
+    : 1.055 * Math.pow(value, 1 / 2.4) - 0.055;
+assert.ok(Math.abs(srgbOetf(0.18) - 0.46135613) < 1e-5);
+assert.ok(Math.abs(srgbOetf(0.25) - 0.5370987) < 1e-5);
+
+console.log('Phase 1 film polarity and frame identity contract verified.');

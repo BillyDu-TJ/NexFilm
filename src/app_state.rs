@@ -1178,6 +1178,58 @@ pub enum FilmMode {
     BW,
 }
 
+/// Physical polarity of the photographed film. A negative must be inverted by
+/// the density stage; a slide/reversal frame is displayed directly and never
+/// receives the orange-mask inversion.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FilmPolarity {
+    #[default]
+    Negative,
+    Positive,
+}
+
+impl FilmPolarity {
+    pub fn is_positive(self) -> bool {
+        self == Self::Positive
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Negative => "negative",
+            Self::Positive => "positive",
+        }
+    }
+}
+
+impl std::str::FromStr for FilmPolarity {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "negative" => Ok(Self::Negative),
+            "positive" => Ok(Self::Positive),
+            _ => Err(()),
+        }
+    }
+}
+
+/// A normalized region inside a source scan. Phase 1 persists the shape so the
+/// virtual-subframe engine can start using it without a second schema change.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct SourceRegion {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub angle_degrees: f32,
+    #[serde(default)]
+    pub parent_frame_id: Option<String>,
+    #[serde(default)]
+    pub frame_index: Option<u32>,
+}
+
 impl Default for FilmMode {
     fn default() -> Self {
         FilmMode::Color
@@ -1392,6 +1444,12 @@ fn default_lut_opacity() -> f32 {
     1.0
 }
 
+fn default_inversion_enabled() -> bool {
+    // Persisted v1.2 edits had no explicit switch and were already rendered as
+    // positives. New imports overwrite this to false before the first save.
+    true
+}
+
 impl Default for LutParams {
     fn default() -> Self {
         Self {
@@ -1404,6 +1462,17 @@ impl Default for LutParams {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct TuningParams {
     pub film_mode: FilmMode,
+    /// Polarity of this logical frame. It is copied from the Roll on import and
+    /// can be overridden per frame without changing the source pixels.
+    #[serde(default)]
+    pub film_polarity: FilmPolarity,
+    /// Explicit non-destructive inversion switch. Positive frames never run the
+    /// negative inversion, regardless of this flag.
+    #[serde(default = "default_inversion_enabled")]
+    pub inversion_enabled: bool,
+    /// Placeholder for Phase 2 virtual subframes.
+    #[serde(default)]
+    pub source_region: Option<SourceRegion>,
     #[serde(flatten)]
     pub density: DensityParams,
     #[serde(flatten)]
@@ -1426,6 +1495,9 @@ impl Default for TuningParams {
     fn default() -> Self {
         Self {
             film_mode: FilmMode::Color,
+            film_polarity: FilmPolarity::Negative,
+            inversion_enabled: default_inversion_enabled(),
+            source_region: None,
             density: DensityParams::default(),
             exposure: ExposureParams::default(),
             tone: ToneParams::default(),
@@ -1436,6 +1508,35 @@ impl Default for TuningParams {
             raw_decode: RawDecodeParams::default(),
         }
     }
+}
+
+/// True when a frame carries the display endpoints a negative is rendered with.
+///
+/// A film base alone is not a developed frame: Batch Apply installs one so the
+/// next decode can measure it, but the endpoints stay untouched until the user
+/// runs Auto Invert (or pastes inversion settings). Legacy migration uses this
+/// exact predicate to keep undeveloped negatives undeveloped.
+pub fn frame_has_display_endpoints(params: &TuningParams) -> bool {
+    const PLACEHOLDER_D_MIN: f32 = 0.1;
+    const PLACEHOLDER_D_MAX: f32 = 2.0;
+    const TOLERANCE: f32 = 1.0e-4;
+    let placeholder_min = params
+        .density
+        .d_min
+        .iter()
+        .all(|value| (value - PLACEHOLDER_D_MIN).abs() < TOLERANCE);
+    let placeholder_max = params
+        .density
+        .d_max
+        .iter()
+        .all(|value| (value - PLACEHOLDER_D_MAX).abs() < TOLERANCE);
+    !(placeholder_min && placeholder_max)
+}
+
+/// A positive is always display-ready; a negative needs an explicit inversion.
+pub fn frame_is_developed(params: &TuningParams) -> bool {
+    params.film_polarity.is_positive()
+        || (params.inversion_enabled && frame_has_display_endpoints(params))
 }
 
 #[cfg(test)]
@@ -1733,6 +1834,8 @@ pub struct FilmstripItem {
     pub id: String,
     pub roll_id: String,
     pub file_path: String,
+    pub film_polarity: FilmPolarity,
+    pub inversion_enabled: bool,
     /// Preferred thumbnail retained for compatibility with the current UI.
     pub thumbnail_base64: String,
     pub embedded_thumbnail_base64: String,
@@ -1755,6 +1858,13 @@ pub struct Roll {
     #[serde(default)]
     pub notes: String,
     pub image_paths: Vec<String>,
+    /// Stable logical frame ids in the same order as `image_paths`. Phase 1
+    /// keeps a 1:1 source/frame relationship but already uses the final key.
+    #[serde(default)]
+    pub frame_ids: Vec<String>,
+    /// Default polarity inherited by frames imported into this Roll.
+    #[serde(default)]
+    pub film_polarity: FilmPolarity,
     #[serde(default)]
     pub density_anchors: DensityAnchors,
     /// `None` is the explicit Smart Auto choice. Existing rolls deserialize

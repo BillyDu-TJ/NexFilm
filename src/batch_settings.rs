@@ -19,6 +19,7 @@ pub struct BatchCopyResult {
     pub updated: usize,
     pub targets: Vec<ImageKey>,
     pub modules: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -65,6 +66,7 @@ pub fn copy_settings_transaction(
                 updated: 0,
                 targets,
                 modules: modules.to_vec(),
+                warnings: Vec::new(),
             },
             geometry: None,
             inherited_base_color: None,
@@ -110,7 +112,9 @@ pub fn copy_settings_transaction(
             None
         };
     let source_base_color = source_film_base.as_deref().filter(|base| !base.is_empty());
+    let source_polarity = read_frame_polarity(&transaction, source)?;
     let mut inherited_targets = Vec::new();
+    let mut polarity_protected_targets = 0usize;
 
     for target in &targets {
         if let Some(source_geometry) = source_geometry.as_ref() {
@@ -173,7 +177,12 @@ pub fn copy_settings_transaction(
                 ));
             }
         }
-        if let Some(base_color) = source_base_color {
+        let target_polarity = read_frame_polarity(&transaction, target)?;
+        let polarity_compatible = source_polarity == target_polarity;
+        if source_base_color.is_some() && !polarity_compatible {
+            polarity_protected_targets += 1;
+        }
+        if let Some(base_color) = source_base_color.as_deref().filter(|_| polarity_compatible) {
             let (target_base_color, target_pipeline_state): (Option<String>, Option<String>) =
                 transaction
                     .query_row(
@@ -234,6 +243,14 @@ pub fn copy_settings_transaction(
             updated: targets.len(),
             targets,
             modules: modules.to_vec(),
+            warnings: (polarity_protected_targets > 0)
+                .then(|| {
+                    format!(
+                        "film_polarity_mismatch|{polarity_protected_targets}|film base and inversion settings were not copied across polarities"
+                    )
+                })
+                .into_iter()
+                .collect(),
         },
         geometry: source_geometry,
         inherited_base_color: source_base_color.map(str::to_string),
@@ -315,6 +332,28 @@ fn read_json_column(
             key.roll_id, key.file_path
         )
     })
+}
+
+fn read_frame_polarity(connection: &Connection, key: &ImageKey) -> Result<String, String> {
+    let params: Option<String> = connection
+        .query_row(
+            "SELECT params FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
+            params![key.roll_id, key.file_path],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("Failed to read frame polarity: {error}"))?
+        .flatten();
+    Ok(params
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .and_then(|value| {
+            value
+                .get("film_polarity")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "negative".to_string()))
 }
 
 /// Recursive object merge preserves forward-compatible target keys while the
@@ -891,5 +930,62 @@ mod tests {
             "film_edge_band",
             &BaseColor::default()
         ));
+    }
+
+    #[test]
+    fn film_base_copy_is_blocked_across_film_polarities() {
+        let (mut connection, source, target) = film_base_pair();
+        set_film_base_state(
+            &connection,
+            &source,
+            &json!({
+                "film_polarity": "negative",
+                "inversion_enabled": true,
+                "d_min": [0.2, 0.2, 0.2],
+                "d_max": [1.7, 1.7, 1.7]
+            }),
+            "[17338,12035,6787]",
+            &film_base_state("film_edge_band"),
+        );
+        set_film_base_state(
+            &connection,
+            &target,
+            &json!({
+                "film_polarity": "positive",
+                "inversion_enabled": false,
+                "d_min": [0.1, 0.1, 0.1],
+                "d_max": [2.0, 2.0, 2.0]
+            }),
+            "[32768,32768,32768]",
+            &film_base_state("unresolved"),
+        );
+
+        let commit = copy_settings_transaction(
+            &mut connection,
+            &source,
+            std::slice::from_ref(&target),
+            &[FILM_BASE_MODULE.to_string()],
+            123,
+        )
+        .unwrap();
+
+        assert!(commit
+            .result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("film_polarity_mismatch")));
+        let (params, base_color, rendered): (String, String, Option<String>) = connection
+            .query_row(
+                "SELECT params, base_color, rendered_thumb_base64
+                 FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
+                params![target.roll_id, target.file_path],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let params: Value = serde_json::from_str(&params).unwrap();
+        assert_eq!(params["film_polarity"], json!("positive"));
+        assert_eq!(params["inversion_enabled"], json!(false));
+        assert_eq!(base_color, "[32768,32768,32768]");
+        assert_eq!(rendered.as_deref(), Some("target"));
     }
 }

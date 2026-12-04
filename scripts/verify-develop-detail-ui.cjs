@@ -79,6 +79,7 @@ window.fetch = async (input, init) => {
 
 const previewParams = {
     film_mode: 'Color', d_min: [0.1, 0.1, 0.1], d_max: [2, 2, 2],
+    film_polarity: 'negative', inversion_enabled: true,
     exposure: 0, gamma: 1, contrast: 0.1, saturation: 0, temperature: 0, tint: 0,
     exp_r: 0, exp_g: 0, exp_b: 0, highlights: 0, shadows: 0,
     lut_path: null, lut_opacity: 1, working_colorspace: 'linear-srgb',
@@ -103,13 +104,17 @@ const previewItems = [{
     thumbnail_base64: previewThumb, embedded_thumbnail_base64: previewThumb,
     rendered_thumbnail_base64: null, thumbnail_kind: 'embedded',
     state_available: true, file_missing: false,
-    base_analyzed: true, developed: true, pipeline_state: previewPipeline
+    base_analyzed: true, developed: true,
+    film_polarity: 'negative', inversion_enabled: true,
+    pipeline_state: previewPipeline
 }, {
     id: 'b-2', roll_id: 'roll-a', file_path: 'mock/b-2.tif',
     thumbnail_base64: previewThumb, embedded_thumbnail_base64: previewThumb,
     rendered_thumbnail_base64: null, thumbnail_kind: 'embedded',
     state_available: true, file_missing: false,
-    base_analyzed: true, developed: true, pipeline_state: previewPipeline
+    base_analyzed: true, developed: true,
+    film_polarity: 'negative', inversion_enabled: true,
+    pipeline_state: previewPipeline
 }];
 const previewRolls = [{
     roll_id: 'roll-a', date: '2026-07-12', format: '135', film_stock: 'Kodak Gold 200',
@@ -135,6 +140,7 @@ window.__TAURI__ = {
                 return {
                     params: clonePreview(previewParams), geom: clonePreview(previewGeom),
                     base_analyzed: true, developed: true,
+                    film_polarity: 'negative', inversion_enabled: true,
                     pipeline_state: clonePreview(previewPipeline)
                 };
             }

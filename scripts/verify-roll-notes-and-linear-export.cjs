@@ -36,7 +36,7 @@ assert.match(
 );
 assert.match(
     main,
-    /film_stock: film, camera, notes,/,
+    /const roll = \{[\s\S]{0,300}?film_stock: film,[\s\S]{0,120}?notes,/,
     'The imported roll must carry its note',
 );
 assert.match(
