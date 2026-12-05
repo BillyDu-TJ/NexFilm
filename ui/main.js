@@ -275,7 +275,8 @@ const contactSheetQuality = document.getElementById('contact-sheet-quality');
 const contactSheetQualityValue = document.getElementById('contact-sheet-quality-val');
 const contactSheetExportStatus = document.getElementById('contact-sheet-export-status');
 
-const btnModeColor = document.getElementById('btn-mode-color');
+const btnModeNegative = document.getElementById('btn-mode-negative');
+const btnModePositive = document.getElementById('btn-mode-positive');
 const btnModeBw = document.getElementById('btn-mode-bw');
 
 // DOM: Crop & Transform
@@ -289,9 +290,6 @@ const btnAutoColor = document.getElementById('btn-auto-color');
 const btnAutoColorRoll = document.getElementById('btn-auto-color-roll');
 const btnSprocketPicker = document.getElementById('btn-sprocket-picker');
 const btnResetColor = document.getElementById('btn-reset-color');
-const btnPolarityNegative = document.getElementById('btn-polarity-negative');
-const btnPolarityPositive = document.getElementById('btn-polarity-positive');
-const btnToggleInversion = document.getElementById('btn-toggle-inversion');
 const libraryContextMenu = document.getElementById('library-context-menu');
 const btnRotateLeft = document.getElementById('btn-rotate-left');
 const btnRotateRight = document.getElementById('btn-rotate-right');
@@ -389,7 +387,6 @@ let currentDMax = [2.0, 2.0, 2.0];
 let currentDMinOffset = 0;
 let currentDMaxOffset = 0;
 const CHANNEL_CONTROL_SCALE = 0.5;
-const LUT_CONTROL_SCALE = 0.5;
 
 function effectiveDensityEndpoints() {
     // The trim is scaled per channel so the Master sliders cannot tint the
@@ -418,6 +415,8 @@ const sliders = {
     highlights: { el: document.getElementById('highlights'), val: document.getElementById('val-highlights') },
     shadows: { el: document.getElementById('shadows'), val: document.getElementById('val-shadows') },
     lutOpacity: { el: document.getElementById('lut-opacity'), val: document.getElementById('val-lut-opacity') },
+    paperBaseTint: { el: document.getElementById('paper-base-tint'), val: document.getElementById('val-paper-base-tint') },
+    printContrast: { el: document.getElementById('print-contrast'), val: document.getElementById('val-print-contrast') },
     sprocketTolerance: { el: document.getElementById('sprocket-tolerance'), val: document.getElementById('val-sprocket-tolerance') },
     sprocketFeather: { el: document.getElementById('sprocket-feather'), val: document.getElementById('val-sprocket-feather') },
     sharpeningAmount: { el: document.getElementById('sharpening-amount'), val: document.getElementById('val-sharpening-amount') },
@@ -431,7 +430,8 @@ const sliders = {
 
 const twoDecimalSliderKeys = new Set([
     'masterDmin', 'masterDmax', 'exposure', 'gamma', 'contrast', 'saturation', 'highlights', 'shadows',
-    'temperature', 'tint', 'sprocketTolerance', 'sprocketFeather', 'sharpeningRadius'
+    'temperature', 'tint', 'sprocketTolerance', 'sprocketFeather', 'sharpeningRadius',
+    'paperBaseTint', 'printContrast'
 ]);
 // Sharpening and Presence read as plain numbers in Lightroom: 37, not 37.000.
 const integerSliderKeys = new Set([
@@ -458,6 +458,7 @@ let hasProcessedActiveImage = false;
 // so a newly opened negative remains untouched until Auto Invert is clicked.
 let autoInvertAppliedActiveImage = false;
 let currentFilmPolarity = 'negative';
+let currentFilmMode = 'Color';
 let currentInversionEnabled = false;
 // A complete Roll whose current frame has not been inverted deliberately keeps
 // the embedded negative thumbnail instead of exposing the staging proxy.
@@ -1744,7 +1745,7 @@ let historyRestoreInProgress = false;
 
 function captureEditState() {
     if (!activeId) return null;
-    const mode = btnModeColor.classList.contains('bg-[#28282c]') ? 'Color' : 'BW';
+    const mode = currentFilmMode;
     return {
         params: {
             film_mode: mode,
@@ -1777,7 +1778,11 @@ function captureEditState() {
             clarity: parseFloat(sliders.clarity.el.value),
             dehaze: parseFloat(sliders.dehaze.el.value),
             lut_path: currentLutPath,
+            lut_id: currentLutId,
             lut_opacity: parseFloat(sliders.lutOpacity.el.value),
+            lut_domain: currentLutDomain,
+            print_paper_tint: parseFloat(sliders.paperBaseTint.el.value),
+            print_contrast: parseFloat(sliders.printContrast.el.value),
             working_colorspace: currentWorkingColorspace,
             sprocket_uv: Array.from(currentSprocketUV),
             sprocket_tolerance: currentSprocketTolerance,
@@ -2555,7 +2560,7 @@ function requestThumbnailSync() {
 
 function saveCurrentState() {
     if (!activeId) return null;
-    const mode = btnModeColor.classList.contains('bg-[#28282c]') ? 'Color' : 'BW';
+    const mode = currentFilmMode;
     const params = {
         film_mode: mode,
         film_polarity: currentFilmPolarity,
@@ -2587,7 +2592,11 @@ function saveCurrentState() {
         clarity: parseFloat(sliders.clarity.el.value),
         dehaze: parseFloat(sliders.dehaze.el.value),
         lut_path: currentLutPath,
+        lut_id: currentLutId,
         lut_opacity: parseFloat(sliders.lutOpacity.el.value),
+        lut_domain: currentLutDomain,
+        print_paper_tint: parseFloat(sliders.paperBaseTint.el.value),
+        print_contrast: parseFloat(sliders.printContrast.el.value),
         working_colorspace: currentWorkingColorspace,
         sprocket_uv: Array.from(currentSprocketUV),
         sprocket_tolerance: currentSprocketTolerance,
@@ -2689,6 +2698,11 @@ let u_lut3d_loc;
 let u_lut_opacity_loc;
 let u_has_lut_loc;
 let u_lut1d_loc;
+let u_lut_domain_loc;
+let u_lut_domain_min_loc;
+let u_lut_domain_max_loc;
+let u_print_paper_tint_loc;
+let u_print_contrast_loc;
 let u_image_loc;
 let u_crop_loc;
 let u_perspective_loc;
@@ -2877,38 +2891,37 @@ function updateAutoInvertAvailability() {
     updateInvertActionLayout();
 }
 
-function updatePolarityUI() {
-    const positive = currentFilmPolarity === 'positive';
-    const negativeButton = document.getElementById('btn-polarity-negative');
-    const positiveButton = document.getElementById('btn-polarity-positive');
-    const toggle = document.getElementById('btn-toggle-inversion');
-    for (const [button, active] of [[negativeButton, !positive], [positiveButton, positive]]) {
+function updateFilmModeButtons() {
+    const physicalPositive = currentFilmPolarity === 'positive';
+    const activeButtonId = currentFilmMode === 'BW'
+        ? 'btn-mode-bw'
+        : physicalPositive || currentInversionEnabled
+            ? 'btn-mode-positive'
+            : 'btn-mode-negative';
+    for (const button of [btnModeNegative, btnModePositive, btnModeBw]) {
         if (!button) continue;
-        button.classList.toggle('bg-[#28282c]', active);
-        button.classList.toggle('text-zinc-100', active);
-        button.classList.toggle('shadow-sm', active);
-        button.classList.toggle('text-zinc-500', !active);
+        const active = button.id === activeButtonId;
+        button.classList.toggle('is-active', active);
         button.setAttribute('aria-pressed', String(active));
     }
-    if (toggle) {
-        toggle.hidden = positive;
-        toggle.disabled = !activeId
-            || positive
-            || (!currentInversionEnabled && !proxyHasAnalyzedBase);
-        toggle.textContent = currentInversionEnabled
-            ? i18nText('develop.showOriginal')
-            : i18nText('develop.showInverted');
-        toggle.setAttribute('aria-pressed', String(currentInversionEnabled));
+    if (btnModeNegative) {
+        btnModeNegative.disabled = !activeId || physicalPositive;
     }
-    btnAutoColor.classList.toggle('is-primary-invert', !positive && !currentInversionEnabled);
-    const stateLabel = document.getElementById('inversion-state-label');
-    if (stateLabel) {
-        stateLabel.textContent = positive
-            ? i18nText('develop.positiveFilm')
-            : currentInversionEnabled
-                ? i18nText('develop.invertedFilm')
-                : i18nText('develop.originalNegative');
+    if (btnModePositive) {
+        btnModePositive.disabled = !activeId
+            || (!physicalPositive && !currentInversionEnabled && !proxyHasAnalyzedBase);
     }
+    if (btnModeBw) {
+        btnModeBw.disabled = !activeId;
+    }
+}
+
+function updatePolarityUI() {
+    updateFilmModeButtons();
+    btnAutoColor.classList.toggle(
+        'is-primary-invert',
+        currentFilmPolarity !== 'positive' && !currentInversionEnabled,
+    );
     updateAutoInvertAvailability();
 }
 // Base analysis belongs to an image, not to the currently displayed buffer.
@@ -2999,6 +3012,11 @@ function initWebGL({ quiet = false } = {}) {
     uniform float u_lut_opacity;
     uniform int u_has_lut;
     uniform int u_lut_is_1d;
+    uniform int u_lut_domain;
+    uniform vec3 u_lut_domain_min;
+    uniform vec3 u_lut_domain_max;
+    uniform float u_print_paper_tint;
+    uniform float u_print_contrast;
     
     uniform vec4 u_perspective;
     uniform float u_lens_distortion;
@@ -3346,8 +3364,86 @@ function initWebGL({ quiet = false } = {}) {
         return (clamp(value, 0.0, 1.0) * (size - 1.0) + 0.5) / size;
     }
 
-    vec3 lutTextureCoord(vec3 value, vec3 size) {
-        return (clamp(value, 0.0, 1.0) * (size - 1.0) + 0.5) / size;
+    float srgbToLinearChannel(float value) {
+        float v = clamp(value, 0.0, 1.0);
+        return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+    }
+
+    vec3 lutDomainInput(vec3 displayRgb) {
+        if (u_lut_domain == 0) return clamp(displayRgb, 0.0, 1.0);
+        vec3 linear = vec3(
+            srgbToLinearChannel(displayRgb.r),
+            srgbToLinearChannel(displayRgb.g),
+            srgbToLinearChannel(displayRgb.b)
+        );
+        float offset = pow(10.0, (95.0 - 685.0) / 300.0);
+        vec3 scaled = linear * (1.0 - offset) + vec3(offset);
+        vec3 code = (vec3(685.0) + 300.0 * log(scaled) / log(10.0)) / 1023.0;
+        return clamp(code, vec3(95.0 / 1023.0), vec3(685.0 / 1023.0));
+    }
+
+    vec3 normalizeLutDomain(vec3 value) {
+        vec3 range = max(u_lut_domain_max - u_lut_domain_min, vec3(1.0e-8));
+        return clamp((value - u_lut_domain_min) / range, 0.0, 1.0);
+    }
+
+    vec3 sampleTetrahedralLut3D(vec3 value) {
+        vec3 inputValue = normalizeLutDomain(value);
+        ivec3 maximum = textureSize(u_lut3d, 0) - ivec3(1);
+        vec3 position = inputValue * vec3(maximum);
+        ivec3 low = ivec3(floor(position));
+        ivec3 high = min(low + ivec3(1), maximum);
+        vec3 fraction = position - vec3(low);
+        vec3 c000 = texelFetch(u_lut3d, low, 0).rgb;
+        vec3 c111 = texelFetch(u_lut3d, high, 0).rgb;
+        vec3 c100 = texelFetch(u_lut3d, ivec3(high.x, low.y, low.z), 0).rgb;
+        vec3 c010 = texelFetch(u_lut3d, ivec3(low.x, high.y, low.z), 0).rgb;
+        vec3 c001 = texelFetch(u_lut3d, ivec3(low.x, low.y, high.z), 0).rgb;
+        vec3 c110 = texelFetch(u_lut3d, ivec3(high.x, high.y, low.z), 0).rgb;
+        vec3 c101 = texelFetch(u_lut3d, ivec3(high.x, low.y, high.z), 0).rgb;
+        vec3 c011 = texelFetch(u_lut3d, ivec3(low.x, high.y, high.z), 0).rgb;
+        if (fraction.x > fraction.y) {
+            if (fraction.y > fraction.z) {
+                return (1.0 - fraction.x) * c000
+                    + (fraction.x - fraction.y) * c100
+                    + (fraction.y - fraction.z) * c110
+                    + fraction.z * c111;
+            } else if (fraction.x > fraction.z) {
+                return (1.0 - fraction.x) * c000
+                    + (fraction.x - fraction.z) * c100
+                    + (fraction.z - fraction.y) * c101
+                    + fraction.y * c111;
+            }
+            return (1.0 - fraction.z) * c000
+                + (fraction.z - fraction.x) * c001
+                + (fraction.x - fraction.y) * c101
+                + fraction.y * c111;
+        }
+        if (fraction.z > fraction.y) {
+            return (1.0 - fraction.z) * c000
+                + (fraction.z - fraction.y) * c001
+                + (fraction.y - fraction.x) * c011
+                + fraction.x * c111;
+        }
+        if (fraction.z > fraction.x) {
+            return (1.0 - fraction.y) * c000
+                + (fraction.y - fraction.z) * c010
+                + (fraction.z - fraction.x) * c011
+                + fraction.x * c111;
+        }
+        return (1.0 - fraction.y) * c000
+            + (fraction.y - fraction.x) * c010
+            + (fraction.x - fraction.z) * c110
+            + fraction.z * c111;
+    }
+
+    vec3 applyPrintFinish(vec3 color) {
+        float contrast = clamp(u_print_contrast, -1.0, 1.0);
+        vec3 contrasted = contrast >= 0.0
+            ? mix(color, smoothstep(vec3(0.0), vec3(1.0), color), contrast)
+            : mix(color, vec3(0.5) + (color - vec3(0.5)) * 0.65, -contrast);
+        float tint = clamp(u_print_paper_tint, -1.0, 1.0);
+        return contrasted * vec3(1.0 + 0.04 * tint, 1.0, 1.0 - 0.04 * tint);
     }
 
     void main() {
@@ -3514,22 +3610,24 @@ function initWebGL({ quiet = false } = {}) {
         // stage, exactly where the panel puts it.
         final_rgb = applyToneCurves(final_rgb);
         final_rgb = applyPostGammaAdjustments(final_rgb);
-        if (u_has_lut == 1) {
-            vec3 lut_in = clamp(final_rgb, 0.0, 1.0);
-            vec3 lut_color;
-            if (u_lut_is_1d == 1) {
-                float lut_size = float(textureSize(u_lut1d, 0).x);
-                lut_color.r = texture(u_lut1d, vec2(lutTextureCoord(lut_in.r, lut_size), 0.5)).r;
-                lut_color.g = texture(u_lut1d, vec2(lutTextureCoord(lut_in.g, lut_size), 0.5)).g;
-                lut_color.b = texture(u_lut1d, vec2(lutTextureCoord(lut_in.b, lut_size), 0.5)).b;
-            } else {
-                vec3 lut_size = vec3(textureSize(u_lut3d, 0));
-                lut_color = texture(u_lut3d, lutTextureCoord(lut_in, lut_size)).rgb;
-            }
-            final_rgb = mix(final_rgb, lut_color, u_lut_opacity);
-        }
+        // B&W is a pre-print neutralization. The paper LUT and its warm/cool
+        // base tint must still be able to add silver/paper colour afterwards.
         if (u_mode != 0) {
             final_rgb = vec3(getLuma(final_rgb));
+        }
+        if (u_has_lut == 1) {
+            vec3 lut_in = lutDomainInput(final_rgb);
+            vec3 lut_color;
+            if (u_lut_is_1d == 1) {
+                vec3 domain_value = normalizeLutDomain(lut_in);
+                float lut_size = float(textureSize(u_lut1d, 0).x);
+                lut_color.r = texture(u_lut1d, vec2(lutTextureCoord(domain_value.r, lut_size), 0.5)).r;
+                lut_color.g = texture(u_lut1d, vec2(lutTextureCoord(domain_value.g, lut_size), 0.5)).g;
+                lut_color.b = texture(u_lut1d, vec2(lutTextureCoord(domain_value.b, lut_size), 0.5)).b;
+            } else {
+                lut_color = sampleTetrahedralLut3D(lut_in);
+            }
+            final_rgb = applyPrintFinish(mix(final_rgb, lut_color, u_lut_opacity));
         }
 
         // The Film Area selection changes analysis only: pixels inside and
@@ -3655,6 +3753,11 @@ function initWebGL({ quiet = false } = {}) {
     u_lut_opacity_loc = gl.getUniformLocation(shaderProgram, "u_lut_opacity");
     u_has_lut_loc = gl.getUniformLocation(shaderProgram, "u_has_lut");
     u_lut_is_1d_loc = gl.getUniformLocation(shaderProgram, "u_lut_is_1d");
+    u_lut_domain_loc = gl.getUniformLocation(shaderProgram, "u_lut_domain");
+    u_lut_domain_min_loc = gl.getUniformLocation(shaderProgram, "u_lut_domain_min");
+    u_lut_domain_max_loc = gl.getUniformLocation(shaderProgram, "u_lut_domain_max");
+    u_print_paper_tint_loc = gl.getUniformLocation(shaderProgram, "u_print_paper_tint");
+    u_print_contrast_loc = gl.getUniformLocation(shaderProgram, "u_print_contrast");
     u_image_loc = gl.getUniformLocation(shaderProgram, "u_image");
     u_crop_loc = gl.getUniformLocation(shaderProgram, "u_crop");
     u_perspective_loc = gl.getUniformLocation(shaderProgram, "u_perspective");
@@ -4051,7 +4154,7 @@ async function restorePreviewAfterWebGLRestore() {
     }
 
     const params = saveCurrentState();
-    if (params?.lut_path) {
+    if (params?.lut_id || params?.lut_path) {
         try {
             await restoreLutForImage(params, { targetId, token });
         } catch (error) {
@@ -4713,15 +4816,24 @@ initWebGL();
 let hasLUT = false;
 let is1DLUT = false;
 let lutTex = null;
+let loadedLutReference = null;
 let currentLutPath = null;
+let currentLutId = null;
+let currentLutDomain = 'display_srgb';
+let currentLutDomainMin = [0, 0, 0];
+let currentLutDomainMax = [1, 1, 1];
+let builtinLutCatalog = [];
 let lutRequestSeq = 0;
 let currentWorkingColorspace = 'linear-srgb';
 
 function releaseLutTexture() {
     if (gl && !gl.isContextLost() && lutTex) gl.deleteTexture(lutTex);
     lutTex = null;
+    loadedLutReference = null;
     hasLUT = false;
     is1DLUT = false;
+    currentLutDomainMin = [0, 0, 0];
+    currentLutDomainMax = [1, 1, 1];
 }
 
 const WORKING_COLORSPACE_ALIASES = {
@@ -4766,23 +4878,70 @@ selectColorspace.addEventListener('change', async (e) => {
 });
 
 const selectBuiltinLut = document.getElementById('select-builtin-lut');
+const selectLutDomain = document.getElementById('select-lut-domain');
+const lutDomainField = document.getElementById('lut-domain-field');
+
+function localizedBuiltinName(entry, languageKey) {
+    const locale = i18n?.getLocale?.() || 'en';
+    const localizedKey = locale === 'zh-CN' ? `${languageKey}_zh` : `${languageKey}_en`;
+    const fallbackKey = locale === 'zh-CN' ? `${languageKey}_en` : `${languageKey}_zh`;
+    return entry?.[localizedKey] || entry?.[fallbackKey] || '';
+}
+
+function renderBuiltinLutOptions() {
+    const selected = currentLutId || selectBuiltinLut.value || '';
+    selectBuiltinLut.replaceChildren();
+    const empty = document.createElement('option');
+    empty.value = '';
+    empty.textContent = i18nText('develop.noBuiltinLut');
+    selectBuiltinLut.appendChild(empty);
+    const groups = new Map();
+    const entries = Array.isArray(builtinLutCatalog) ? builtinLutCatalog : [];
+    entries.forEach(entry => {
+        if (!entry || typeof entry !== 'object' || !entry.id) return;
+        let group = groups.get(entry.category);
+        if (!group) {
+            group = document.createElement('optgroup');
+            group.label = localizedBuiltinName(entry, 'category_name')
+                || entry.category
+                || 'LUT';
+            groups.set(entry.category, group);
+            selectBuiltinLut.appendChild(group);
+        }
+        const option = document.createElement('option');
+        option.value = entry.id;
+        option.textContent = localizedBuiltinName(entry, 'name') || entry.id;
+        option.dataset.defaultDomain = entry.default_domain || 'display_srgb';
+        option.dataset.path = entry.path || '';
+        option.dataset.license = entry.license || '';
+        group.appendChild(option);
+    });
+    selectBuiltinLut.value = selected
+        && Array.from(selectBuiltinLut.options).some(option => option.value === selected)
+        ? selected
+        : '';
+}
 
 async function initBuiltins() {
     try {
         const luts = await invoke('get_builtin_luts');
-        if (luts && luts.length > 0) {
-            luts.forEach(p => {
-                const name = p.split('\\').pop().split('/').pop();
-                const opt = document.createElement('option');
-                opt.value = p; opt.textContent = name;
-                selectBuiltinLut.appendChild(opt);
-            });
+        builtinLutCatalog = Array.isArray(luts) ? luts : [];
+        renderBuiltinLutOptions();
+        if (hasLUT && currentLutPath) {
+            const matched = builtinLutEntryForReference(currentLutPath);
+            if (matched && normalizedLutPath(loadedLutReference) === normalizedLutPath(currentLutPath)) {
+                currentLutId = matched.id;
+                currentLutPath = null;
+                loadedLutReference = matched.id;
+                syncBuiltinLutSelection(matched.id);
+            }
         }
     } catch (e) {
         console.error("Failed to load builtins", e);
     }
 }
 initBuiltins();
+i18n?.onChange?.(() => renderBuiltinLutOptions());
 
 function lutRequestIsCurrent(options = {}) {
     if (options.lutSeq != null && options.lutSeq !== lutRequestSeq) return false;
@@ -4794,48 +4953,123 @@ function beginLutRequest(options = {}) {
     return { ...options, lutSeq: ++lutRequestSeq };
 }
 
-function syncBuiltinLutSelection(path) {
-    selectBuiltinLut.value = path && Array.from(selectBuiltinLut.options)
-        .some(option => option.value === path)
-        ? path
+function currentLutReference() {
+    return currentLutId || currentLutPath || '';
+}
+
+function normalizedLutPath(value) {
+    return String(value || '')
+        .replace(/\\/g, '/')
+        .replace(/\/+/g, '/')
+        .toLowerCase();
+}
+
+function normalizedLutFilename(value) {
+    return normalizedLutPath(value).replace(/\.gz$/, '');
+}
+
+function builtinLutEntryForReference(reference) {
+    const value = String(reference || '').trim();
+    if (!value || !Array.isArray(builtinLutCatalog) || builtinLutCatalog.length === 0) {
+        return null;
+    }
+    if (value.startsWith('builtin:')) {
+        return builtinLutCatalog.find(entry => entry.id === value) || null;
+    }
+    const normalized = normalizedLutFilename(value);
+    const exact = builtinLutCatalog.find(
+        entry => normalizedLutFilename(entry.path) === normalized
+    );
+    if (exact) return exact;
+    if (!normalized.startsWith('assets/luts/') && !normalized.includes('/assets/luts/')) {
+        return null;
+    }
+    const fileName = normalized.split('/').pop();
+    if (!fileName) return null;
+    const matches = builtinLutCatalog.filter(
+        entry => normalizedLutFilename(entry.path).split('/').pop() === fileName
+    );
+    return matches.length === 1 ? matches[0] : null;
+}
+
+function syncBuiltinLutSelection(reference) {
+    selectBuiltinLut.value = reference && Array.from(selectBuiltinLut.options)
+        .some(option => option.value === reference)
+        ? reference
         : "";
+}
+
+function updateLutControlAvailability() {
+    const selectedBuiltin = currentLutId
+        ? builtinLutCatalog.find(entry => entry.id === currentLutId)
+        : null;
+    const showDomain = Boolean(activeId) && hasLUT && (
+        Boolean(currentLutPath)
+        || currentLutDomain === 'cineon_log'
+        || selectedBuiltin?.default_domain === 'cineon_log'
+    );
+    if (lutDomainField) lutDomainField.hidden = !showDomain;
+    selectLutDomain.disabled = !hasLUT;
+    sliders.lutOpacity.el.disabled = !hasLUT;
+    sliders.paperBaseTint.el.disabled = !hasLUT;
+    sliders.printContrast.el.disabled = !hasLUT;
 }
 
 async function applyLUT(lutData, sourcePath = null, quiet = false, options = {}) {
     if (!lutRequestIsCurrent(options)) return false;
     if (!webGLContextAvailable()) return false;
     const size = lutData.size;
-    is1DLUT = lutData.is_1d;
+    const nextIs1D = lutData.is_1d;
     const data = new Float32Array(new Uint8Array(lutData.data).buffer);
+    const nextDomainMin = Array.isArray(lutData.domain_min)
+        ? lutData.domain_min.slice(0, 3).map(Number)
+        : [0, 0, 0];
+    const nextDomainMax = Array.isArray(lutData.domain_max)
+        ? lutData.domain_max.slice(0, 3).map(Number)
+        : [1, 1, 1];
+    const nextDomain = options.lutDomain === 'cineon_log'
+        ? 'cineon_log'
+        : options.lutDomain === 'display_srgb'
+            ? 'display_srgb'
+            : currentLutDomain;
 
     // A WebGL texture object cannot change its binding target after first use.
     // Recreate it so switching between 1D (2D texture) and 3D LUTs is valid,
     // and so replaced LUT allocations are returned to the driver immediately.
-    if (lutTex) gl.deleteTexture(lutTex);
-    lutTex = gl.createTexture();
-    if (!lutTex) throw new Error('WebGL could not allocate the LUT texture.');
+    const nextLutTex = gl.createTexture();
+    if (!nextLutTex) throw new Error('WebGL could not allocate the LUT texture.');
     
-    if (is1DLUT) {
-        gl.bindTexture(gl.TEXTURE_2D, lutTex);
+    if (nextIs1D) {
+        gl.bindTexture(gl.TEXTURE_2D, nextLutTex);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, size, 1, 0, gl.RGBA, gl.FLOAT, data);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     } else {
-        gl.bindTexture(gl.TEXTURE_3D, lutTex);
+        gl.bindTexture(gl.TEXTURE_3D, nextLutTex);
         gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA32F, size, size, size, 0, gl.RGBA, gl.FLOAT, data);
-        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
     }
     
+    if (lutTex) gl.deleteTexture(lutTex);
+    lutTex = nextLutTex;
+    is1DLUT = nextIs1D;
+    currentLutDomainMin = nextDomainMin;
+    currentLutDomainMax = nextDomainMax;
     hasLUT = true;
-    currentLutPath = sourcePath;
-    syncBuiltinLutSelection(sourcePath);
-    sliders.lutOpacity.el.disabled = false;
+    loadedLutReference = sourcePath;
+    currentLutDomain = nextDomain;
+    selectLutDomain.value = currentLutDomain;
+    const builtinId = sourcePath && sourcePath.startsWith('builtin:') ? sourcePath : null;
+    currentLutId = builtinId;
+    currentLutPath = builtinId ? null : sourcePath;
+    syncBuiltinLutSelection(currentLutId);
+    updateLutControlAvailability();
     if (!quiet) showToast(is1DLUT ? "1D LUT loaded." : "3D LUT loaded.", "success");
     requestRender();
     requestThumbnailSync();
@@ -4850,60 +5084,87 @@ async function applyLUT(lutData, sourcePath = null, quiet = false, options = {})
 async function restoreLutForImage(params, options = {}) {
     const request = beginLutRequest(options);
     if (!lutRequestIsCurrent(request)) return false;
-    const path = params?.lut_path || null;
+    const requested = params?.lut_id || params?.lut_path || null;
+    const catalogEntry = requested ? builtinLutEntryForReference(requested) : null;
+    const reference = params?.lut_id || catalogEntry?.id || requested;
+    const nextDomain = params?.lut_domain === 'cineon_log' ? 'cineon_log' : 'display_srgb';
     sliders.lutOpacity.el.value = params?.lut_opacity ?? 1.0;
-    sliders.lutOpacity.val.textContent = parseFloat(sliders.lutOpacity.el.value).toFixed(3);
-    updateSliderTrack(sliders.lutOpacity.el);
-    if (!path) {
+    sliders.paperBaseTint.el.value = params?.print_paper_tint ?? 0.0;
+    sliders.printContrast.el.value = params?.print_contrast ?? 0.0;
+    for (const key of ['lutOpacity', 'paperBaseTint', 'printContrast']) {
+        sliders[key].val.textContent = formatSliderValue(key, sliders[key].el.value);
+        updateSliderTrack(sliders[key].el);
+    }
+    if (!reference) {
         releaseLutTexture();
         currentLutPath = null;
+        currentLutId = null;
+        currentLutDomain = nextDomain;
+        selectLutDomain.value = currentLutDomain;
         syncBuiltinLutSelection(null);
-        sliders.lutOpacity.el.disabled = true;
+        updateLutControlAvailability();
         return true;
     }
-    const alreadyLoaded = hasLUT && currentLutPath === path;
+    const alreadyLoaded = hasLUT && loadedLutReference === reference;
     if (alreadyLoaded) {
-        syncBuiltinLutSelection(path);
-        sliders.lutOpacity.el.disabled = false;
+        const builtinId = reference.startsWith('builtin:') ? reference : null;
+        currentLutId = builtinId;
+        currentLutPath = builtinId ? null : reference;
+        currentLutDomain = nextDomain;
+        selectLutDomain.value = currentLutDomain;
+        syncBuiltinLutSelection(currentLutId);
+        updateLutControlAvailability();
         return true;
     }
     try {
-        const lutData = await invoke('load_3d_lut', { path });
+        const lutData = await invoke('load_3d_lut', { path: reference });
         if (!lutRequestIsCurrent(request)) return false;
-        return await applyLUT(lutData, path, true, request);
+        return await applyLUT(lutData, reference, true, {
+            ...request,
+            lutDomain: nextDomain,
+        });
     } catch (error) {
         if (!lutRequestIsCurrent(request)) return false;
         releaseLutTexture();
         currentLutPath = null;
+        currentLutId = null;
         syncBuiltinLutSelection(null);
-        sliders.lutOpacity.el.disabled = true;
+        updateLutControlAvailability();
         showToast(`Failed to restore LUT: ${error}`, "error");
         return false;
     }
 }
 
 selectBuiltinLut.addEventListener('change', async (e) => {
-    if (activeId) pushUndoState();
     const targetId = activeId;
     const token = currentImageRequestToken;
     const request = beginLutRequest({ targetId, token });
     if (!e.target.value) {
+        if (activeId) pushUndoState();
         releaseLutTexture();
         currentLutPath = null;
+        currentLutId = null;
         syncBuiltinLutSelection(null);
-        sliders.lutOpacity.el.disabled = true;
+        updateLutControlAvailability();
         updateBackendParams();
         requestRender();
         requestThumbnailSync();
         return;
     }
     try {
+        const entry = builtinLutCatalog.find(candidate => candidate.id === e.target.value);
+        const nextDomain = entry?.default_domain === 'cineon_log' ? 'cineon_log' : 'display_srgb';
         const lutData = await invoke('load_3d_lut', { path: e.target.value });
         if (!lutRequestIsCurrent(request)) return;
-        await applyLUT(lutData, e.target.value, false, request);
+        if (activeId) pushUndoState();
+        await applyLUT(lutData, e.target.value, false, {
+            ...request,
+            lutDomain: nextDomain,
+        });
     } catch(err) {
         if (!lutRequestIsCurrent(request)) return;
-        syncBuiltinLutSelection(currentLutPath);
+        syncBuiltinLutSelection(currentLutId);
+        selectLutDomain.value = currentLutDomain;
         showToast("Failed to load built-in LUT", "error");
     }
 });
@@ -4913,20 +5174,37 @@ btnLoadLUT.addEventListener('click', async () => {
     try {
         const path = await invoke('open_lut_dialog');
         if (path) {
-            if (activeId) pushUndoState();
-            selectBuiltinLut.value = "";
             const targetId = activeId;
             const token = currentImageRequestToken;
             request = beginLutRequest({ targetId, token });
             const lutData = await invoke('load_3d_lut', { path });
             if (!lutRequestIsCurrent(request)) return;
-            await applyLUT(lutData, path, false, request);
+            if (activeId) pushUndoState();
+            await applyLUT(lutData, path, false, {
+                ...request,
+                lutDomain: 'display_srgb',
+            });
         }
     } catch(e) {
         if (request && !lutRequestIsCurrent(request)) return;
         console.error(e);
-        syncBuiltinLutSelection(currentLutPath);
+        syncBuiltinLutSelection(currentLutId);
+        selectLutDomain.value = currentLutDomain;
         showToast("Failed to load LUT", "error");
+    }
+});
+
+selectLutDomain.addEventListener('change', async event => {
+    if (!hasLUT) return;
+    if (activeId) pushUndoState();
+    currentLutDomain = event.target.value === 'cineon_log' ? 'cineon_log' : 'display_srgb';
+    event.target.value = currentLutDomain;
+    requestRender();
+    requestThumbnailSync();
+    try {
+        await updateBackendParams();
+    } catch (error) {
+        showToast(`Failed to update LUT input domain: ${error}`, "error");
     }
 });
 
@@ -5388,7 +5666,7 @@ function applyDevelopUniforms({
     basePassKey = 0;
     gl.useProgram(shaderProgram);
     gl.bindVertexArray(vao);
-    const mode = btnModeColor.classList.contains('bg-[#28282c]') ? 0 : 1;
+    const mode = currentFilmMode === 'BW' ? 1 : 0;
     // dmin/dmax are tracked globally
     const expVal = parseFloat(sliders.exposure.el.value);
     const exprVal = parseFloat(sliders.expr.el.value);
@@ -5448,9 +5726,14 @@ function applyDevelopUniforms({
     );
     baseUniform1f(u_highlights_loc, parseFloat(sliders.highlights.el.value));
     baseUniform1f(u_shadows_loc, parseFloat(sliders.shadows.el.value));
-    baseUniform1f(u_lut_opacity_loc, parseFloat(sliders.lutOpacity.el.value) * LUT_CONTROL_SCALE);
+    baseUniform1f(u_lut_opacity_loc, parseFloat(sliders.lutOpacity.el.value));
     baseUniform1i(u_has_lut_loc, hasLUT ? 1 : 0);
     baseUniform1i(u_lut_is_1d_loc, is1DLUT ? 1 : 0);
+    baseUniform1i(u_lut_domain_loc, currentLutDomain === 'cineon_log' ? 1 : 0);
+    baseUniform3fv(u_lut_domain_min_loc, currentLutDomainMin);
+    baseUniform3fv(u_lut_domain_max_loc, currentLutDomainMax);
+    baseUniform1f(u_print_paper_tint_loc, parseFloat(sliders.paperBaseTint.el.value));
+    baseUniform1f(u_print_contrast_loc, parseFloat(sliders.printContrast.el.value));
     // Film-area points define analysis/masking bounds only. Perspective is an
     // explicit Develop adjustment and is never inferred from these points.
     let pts = current_geom.calibration_points
@@ -5520,7 +5803,10 @@ function applyDevelopUniforms({
     mixBasePassKey(proxyWidth);
     mixBasePassKey(proxyHeight);
     mixBasePassKeyText(activeId);
-    mixBasePassKeyText(currentLutPath);
+    mixBasePassKeyText(currentLutReference());
+    mixBasePassKeyText(currentLutDomain);
+    currentLutDomainMin.forEach(value => mixBasePassKey(Math.round(value * 100000)));
+    currentLutDomainMax.forEach(value => mixBasePassKey(Math.round(value * 100000)));
     mixBasePassKeyText(currentWorkingColorspace);
 }
 
@@ -6285,11 +6571,9 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
 }
 
 function setMode(mode) {
-    if (mode === 'Color') {
-        btnModeColor.classList.add('bg-[#28282c]', 'text-zinc-100', 'shadow-sm');
-        btnModeColor.classList.remove('text-zinc-500', 'hover:text-zinc-300');
-        btnModeBw.classList.add('text-zinc-500', 'hover:text-zinc-300');
-        btnModeBw.classList.remove('bg-[#28282c]', 'text-zinc-100', 'shadow-sm');
+    const isBw = mode === 'BW' || mode === 'B&W';
+    currentFilmMode = isBw ? 'BW' : 'Color';
+    if (!isBw) {
         sliders.expr.el.disabled = false;
         sliders.expg.el.disabled = false;
         sliders.expb.el.disabled = false;
@@ -6297,10 +6581,6 @@ function setMode(mode) {
         sliders.temperature.el.disabled = false;
         sliders.tint.el.disabled = false;
     } else {
-        btnModeBw.classList.add('bg-[#28282c]', 'text-zinc-100', 'shadow-sm');
-        btnModeBw.classList.remove('text-zinc-500', 'hover:text-zinc-300');
-        btnModeColor.classList.add('text-zinc-500', 'hover:text-zinc-300');
-        btnModeColor.classList.remove('bg-[#28282c]', 'text-zinc-100', 'shadow-sm');
         sliders.expr.el.disabled = true;
         sliders.expg.el.disabled = true;
         sliders.expb.el.disabled = true;
@@ -6308,6 +6588,7 @@ function setMode(mode) {
         sliders.temperature.el.disabled = true;
         sliders.tint.el.disabled = true;
     }
+    updateFilmModeButtons();
 }
 
 function updateDMinMaxDisplay() {
@@ -6359,6 +6640,8 @@ function updateUIFromParams(params, geom) {
     if (params.clarity !== undefined) sliders.clarity.el.value = params.clarity;
     if (params.dehaze !== undefined) sliders.dehaze.el.value = params.dehaze;
     sliders.lutOpacity.el.value = params.lut_opacity ?? 1.0;
+    sliders.paperBaseTint.el.value = params.print_paper_tint ?? 0.0;
+    sliders.printContrast.el.value = params.print_contrast ?? 0.0;
     currentWorkingColorspace = normalizeWorkingColorspace(params.working_colorspace || 'linear-srgb');
     selectColorspace.value = currentWorkingColorspace;
     
@@ -6382,7 +6665,7 @@ function updateUIFromParams(params, geom) {
         updateSliderTrack(s.el);
     }
     updatePerspectiveUI();
-    setMode(params.film_mode === 'BW' ? 'B&W' : 'Color');
+    setMode(params.film_mode === 'BW' ? 'BW' : 'Color');
     currentFilmPolarity = params.film_polarity === 'positive' ? 'positive' : 'negative';
     currentInversionEnabled = Boolean(params.inversion_enabled);
     autoInvertAppliedActiveImage = currentFilmPolarity === 'positive' || currentInversionEnabled;
@@ -7273,7 +7556,7 @@ function enableUI() {
         sliders[key].el.disabled = false;
         updateSliderTrack(sliders[key].el);
     }
-    sliders.lutOpacity.el.disabled = !hasLUT;
+    updateLutControlAvailability();
     btnCropMode.disabled = false;
     btnPerspectiveMode.disabled = false;
     btnResetPerspective.disabled = false;
@@ -7313,7 +7596,7 @@ function disableUI() {
     for (const key in sliders) {
         sliders[key].el.disabled = true;
     }
-    sliders.lutOpacity.el.disabled = true;
+    selectLutDomain.disabled = true;
     btnCropMode.disabled = true;
     btnPerspectiveMode.disabled = true;
     btnResetPerspective.disabled = true;
@@ -7340,6 +7623,8 @@ function disableUI() {
     document.getElementById('btn-paste-settings').disabled = true;
     document.getElementById('btn-wb-eyedropper').disabled = true;
     developCalibrationProfileSelect.disabled = true;
+    updateLutControlAvailability();
+    updateFilmModeButtons();
 }
 
 let allRolls = [];
@@ -9797,29 +10082,89 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
     }
 }
 
-btnModeColor.addEventListener('click', async () => {
-    if (!activeId) return;
+async function selectFilmMode(target) {
+    if (!activeId || !['negative', 'positive', 'bw'].includes(target)) return;
+    if (target === 'bw') {
+        if (currentFilmMode === 'BW') return;
+        pushUndoState();
+        setMode('BW');
+        await updateBackendParams();
+        if (hasProcessedActiveImage) requestRender();
+        requestThumbnailSync();
+        return;
+    }
+
+    // A positive transparency is already display-referred. The three-way
+    // capsule only changes the display direction of a negative source; the
+    // physical film polarity stays with the frame/roll and remains available
+    // from the Library context menu.
+    if (currentFilmPolarity === 'positive') {
+        if (target === 'negative' || currentFilmMode === 'Color') return;
+        pushUndoState();
+        setMode('Color');
+        await updateBackendParams();
+        if (hasProcessedActiveImage) requestRender();
+        requestThumbnailSync();
+        return;
+    }
+
+    const nextInversion = target === 'positive';
+    if (currentFilmMode === 'Color' && currentInversionEnabled === nextInversion) return;
     pushUndoState();
+    const previousMode = currentFilmMode;
     setMode('Color');
+    const applied = await setActiveFrameInversion(nextInversion, { recordHistory: false });
+    if (!applied) {
+        setMode(previousMode);
+        await updateBackendParams();
+        return;
+    }
     await updateBackendParams();
     if (hasProcessedActiveImage) requestRender();
     requestThumbnailSync();
-});
+}
 
-btnModeBw.addEventListener('click', async () => {
-    if (!activeId) return;
-    pushUndoState();
-    setMode('BW');
-    await updateBackendParams();
-    if (hasProcessedActiveImage) requestRender();
-    requestThumbnailSync();
-});
+async function setActiveFrameInversion(nextInversion, { recordHistory = true } = {}) {
+    if (!activeId || currentFilmPolarity === 'positive') return false;
+    const next = Boolean(nextInversion);
+    if (currentInversionEnabled === next) return true;
+    const targetId = activeId;
+    if (recordHistory) pushUndoState();
+    try {
+        const updated = await invoke('set_frame_inversion', {
+            id: targetId,
+            inversionEnabled: next,
+        });
+        if (targetId !== activeId) return false;
+        if (updated) {
+            upsertLibraryItem(updated);
+            rememberItem(updated);
+        }
+        currentInversionEnabled = next;
+        autoInvertAppliedActiveImage = next;
+        activeFrameKeepsRollAnchorNegative = false;
+        updatePolarityUI();
+        requestRender();
+        if (next) {
+            requestThumbnailSync();
+        } else {
+            const item = findKnownItem(targetId);
+            if (item) {
+                publishThumbnailUpdate(targetId, item.embedded_thumbnail_base64, { rendered: false });
+            }
+        }
+        return true;
+    } catch (error) {
+        showToast(`Could not change display polarity: ${error}`, 'error');
+        return false;
+    }
+}
 
-async function setActiveFramePolarity(polarity) {
+async function setActiveFramePolarity(polarity, { recordHistory = true } = {}) {
     if (!activeId || (polarity !== 'negative' && polarity !== 'positive')) return;
     if (polarity === currentFilmPolarity) return;
     const targetId = activeId;
-    pushUndoState();
+    if (recordHistory) pushUndoState();
     try {
         const updated = await invoke('set_frames_film_polarity', {
             frameIds: [targetId],
@@ -9848,47 +10193,21 @@ async function setActiveFramePolarity(polarity) {
         showToast(i18nText(polarity === 'positive'
             ? 'develop.positiveFilm'
             : 'develop.negativeFilm'), 'success');
+        return true;
     } catch (error) {
         showToast(`Could not change film polarity: ${error}`, 'error');
+        return false;
     }
 }
 
-btnPolarityNegative?.addEventListener('click', () => {
-    void setActiveFramePolarity('negative');
+btnModeNegative?.addEventListener('click', () => {
+    void selectFilmMode('negative');
 });
-btnPolarityPositive?.addEventListener('click', () => {
-    void setActiveFramePolarity('positive');
+btnModePositive?.addEventListener('click', () => {
+    void selectFilmMode('positive');
 });
-
-btnToggleInversion?.addEventListener('click', async () => {
-    if (!activeId || currentFilmPolarity === 'positive') return;
-    const targetId = activeId;
-    const next = !currentInversionEnabled;
-    pushUndoState();
-    try {
-        const updated = await invoke('set_frame_inversion', {
-            id: targetId,
-            inversionEnabled: next,
-        });
-        if (targetId !== activeId) return;
-        if (updated) {
-            upsertLibraryItem(updated);
-            rememberItem(updated);
-        }
-        currentInversionEnabled = next;
-        autoInvertAppliedActiveImage = next;
-        activeFrameKeepsRollAnchorNegative = false;
-        updatePolarityUI();
-        requestRender();
-        if (next) {
-            requestThumbnailSync();
-        } else {
-            const item = findKnownItem(targetId);
-            if (item) publishThumbnailUpdate(targetId, item.embedded_thumbnail_base64, { rendered: false });
-        }
-    } catch (error) {
-        showToast(`Could not toggle inversion: ${error}`, 'error');
-    }
+btnModeBw?.addEventListener('click', () => {
+    void selectFilmMode('bw');
 });
 
 const doImportSingle = async () => {
@@ -11916,12 +12235,13 @@ listen('auto_invert_roll_progress', event => {
 async function syncActiveFrameAfterRollInvert(rollId) {
     if (!activeId) return;
     const targetId = activeId;
+    const token = currentImageRequestToken;
     const activeState = await invoke('switch_active_image', {
         id: targetId,
         rollId,
         generation: developOperationRevision,
     });
-    if (targetId !== activeId) return;
+    if (targetId !== activeId || token !== currentImageRequestToken) return;
     imageStates.set(targetId, {
         params: activeState.params,
         geom: activeState.geom,
@@ -11938,6 +12258,8 @@ async function syncActiveFrameAfterRollInvert(rollId) {
     updatePipelineStatus();
     showPipelineWarnings(currentPipelineState, targetId);
     updateUIFromParams(activeState.params, current_geom);
+    await restoreLutForImage(activeState.params, { targetId, token });
+    if (targetId !== activeId || token !== currentImageRequestToken) return;
     const developed = Boolean(activeState.developed);
     autoInvertAppliedActiveImage = developed;
     currentFilmPolarity = activeState.film_polarity === 'positive' ? 'positive' : 'negative';
@@ -12486,8 +12808,11 @@ btnResetColor.addEventListener('click', async () => {
     lutRequestSeq += 1;
     releaseLutTexture();
     currentLutPath = null;
+    currentLutId = null;
+    currentLutDomain = 'display_srgb';
+    selectLutDomain.value = currentLutDomain;
     syncBuiltinLutSelection(null);
-    sliders.lutOpacity.el.disabled = true;
+    updateLutControlAvailability();
     setMode('Color');
     updateDMinMaxDisplay();
     applyMasterDensityOffsetSliders();
@@ -12504,6 +12829,8 @@ btnResetColor.addEventListener('click', async () => {
     sliders.highlights.el.value = 0;
     sliders.shadows.el.value = 0;
     sliders.lutOpacity.el.value = 1;
+    sliders.paperBaseTint.el.value = 0;
+    sliders.printContrast.el.value = 0;
     // Reset clears the whole colour grade, so the curve and the Detail module
     // go back to their neutral state with it.
     curvePoints = NexFilmToneCurve.defaultCurveState();
@@ -15307,6 +15634,7 @@ function resetWebGLObjectReferences({ clearProxyData = false, clearContext = fal
     curveLutDirty = true;
     hasCurveLut = false;
     lutTex = null;
+    loadedLutReference = null;
     hasLUT = false;
     is1DLUT = false;
     detailPrograms = null;

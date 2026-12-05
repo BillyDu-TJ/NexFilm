@@ -5,7 +5,7 @@ trackOrder: 2
 chapterOrder: 5
 kicker: "02 / 工作台手册"
 title: "相纸与电影印片模拟（3D LUT）及银盐黑白工作流"
-subtitle: "两段式物理显影映射机制，14 款内置经典印片相纸 .cube LUT 详解与黑白反差号数控制"
+subtitle: "两段式物理显影映射机制，23 款内置 33³ 3D LUT、按需显示的输入域与纸基微调，以及黑白反差号数控制"
 readingTime: 9
 inApp: true
 sinceVersion: "v1.1.0"
@@ -23,52 +23,69 @@ sinceVersion: "v1.1.0"
 > [!NOTE] 拒绝暴力曲线性质失真
 > 市面上许多数字调色滤镜往往试图通过一步到位的激进高反差 RGB 曲线强行模仿胶片色彩，这种做法会导致暗部细节严重被压死、高光生硬截断并产生难看的色彩分离断层。NexFilm 坚持纯正的暗房两段式物理架构：第一步由核心引擎完成中立精确的密度域反相，第二步通过高精度三维查找表（3D LUT）将图像映射至真实的感光相纸响应空间中。
 
-## 内置 14 款官方 .cube LUT 全景特性矩阵 {#builtin-luts-matrix}
+## 内置 23 款官方 33³ 3D LUT 全景特性矩阵 {#builtin-luts-matrix}
 
-NexFilm 仓库原生分发并内置了 14 款 `.cube` 3D LUT 文件。所有文件都基于专业暗房分光光度计测量与感光测定数据拟合，不包含虚构的商业滤镜。
+NexFilm 原生内置 23 款 `LUT_3D_SIZE 33` 的 `.cube.gz` 文件。彩色相纸与电影印片来自开源项目 **spektrafilm** 的真实光谱胶片/相纸模型；风格化 LUT 来自 **RawTherapee Film Simulation Collection**（经 Retro-Film-LUTs 无损分发）的 HaldCLUT；7 款 Ilford MGFB 黑白号数按官方 Datasheet 的 ISO R 反差范围建模。完整上游仓库、Commit、原文件名与许可证记录在 `assets/luts/LICENSES.md`。
 
-下表系统梳理了全部 14 款内置 LUT 的介质类型、光学特性与推荐适配题材：
+下表保留 14 款经典相纸与电影印片的详细特性；其余新增 LUT 按分组列于表后。
 
 <table class="doc-table">
     <thead>
         <tr><th>LUT 精确文件名</th><th>模拟物理介质类别</th><th>影调曲线与色彩响应特性</th><th>推荐适配胶卷与典型题材</th></tr>
     </thead>
     <tbody>
-        <tr><td><code>Kodak 2383.cube</code></td><td>35mm 工业彩色电影印片正片胶片</td><td>好莱坞经典电影工业基准。高光平滑温润收敛，暗部带有优雅深沉的微冷调，中间调饱和度适度浓郁，具备极佳的肤色分离度。</td><td>Kodak Vision3 500T/250D 等电影负片，戏剧化夜景、街头纪实与电影感叙事画面。</td></tr>
-        <tr><td><code>Kodak 2393.cube</code></td><td>高反差工业彩色电影印片胶片</td><td>相比 2383 具有更纯正深邃的黑位、更高的反差系数与更饱和纯净的色彩张力，暗部沉淀感极强。</td><td>低照度夜景、高对比度舞台摄影、赛博朋克霓虹灯光等大光比题材。</td></tr>
-        <tr><td><code>Kodak Portra Endura.cube</code></td><td>专业人像彩色银盐正片相纸</td><td>柔和软调人像相纸标准。高光过渡极其透亮平缓，阴影细节丰满不生硬，精准还原黄色与洋红色肤色阶调。</td><td>Kodak Portra 160/400/800，自然光人像、婚纱、室内静物与温润家庭纪实。</td></tr>
-        <tr><td><code>Kodak Endura Premier.cube</code></td><td>现代专业高阶彩色银盐相纸</td><td>当代商业输出旗舰基准。具备极高的色彩饱和度、纯净的高光白场与出色的锐度表现，层次极其分明。</td><td>时尚大片、商业静物、现代都市建筑与高色彩纯度的现代街拍。</td></tr>
-        <tr><td><code>Kodak Supra Endura.cube</code></td><td>全能通用型专业彩色相纸</td><td>经典平衡型相纸。反差适中，色彩生动而不艳俗，具备优良的抗指纹与长久保存特性。</td><td>Kodak Gold 200、ColorPlus 200，旅行风景、人文抓拍与多用途综合题材。</td></tr>
-        <tr><td><code>Kodak Ultra Endura.cube</code></td><td>超高饱和与高反差彩色相纸</td><td>视觉冲击力极强。大幅拉开亮暗对比，极度强化红、绿、蓝三原色的鲜艳度，暗部厚重结实。</td><td>Kodak Ektar 100，壮阔自然风光、秋季红叶、热带海景与强烈色彩构成。</td></tr>
-        <tr><td><code>Kodak Ektacolor Edge.cube</code></td><td>经典民用消费级彩色相纸</td><td>八九十年代家庭相册的熟悉记忆。带有轻微温暖复古的黄色调倾向，中间调反差平缓，充满怀旧生活气息。</td><td>过期彩色负片、扫街随拍、童年复古记忆与生活日常随记。</td></tr>
-        <tr><td><code>Ilford MGFB 00.cube</code></td><td>可变反差纤维纸基黑白相纸（超软调 00 号）</td><td>极度平缓的阶调曲线，动态宽容度极大。能够将暴晒直射光下的极端高光与深暗完全容纳下来。</td><td>极端大光比强光外景、逆光高光溢出底片与迫冲过度底片。</td></tr>
-        <tr><td><code>Ilford MGFB 0.cube</code></td><td>可变反差黑白相纸（软调 0 号）</td><td>低反差柔和过渡，高光与阴影具有非常丰富的灰阶微调层级。</td><td>漫射光室内人像、雾天风景与需要保留丰富暗部细节的底片。</td></tr>
-        <tr><td><code>Ilford MGFB 1.cube</code></td><td>可变反差黑白相纸（微软调 1 号）</td><td>微偏软调，适合将拍摄冲洗偏硬、反差偏大的负片拉回至舒适视觉区间。</td><td>阳光直射的人文纪实、硬光建筑与强反差街头抓拍。</td></tr>
-        <tr><td><code>Ilford MGFB 2.cube</code></td><td>可变反差黑白相纸（标准 2 号 Normal）</td><td>暗房标准中性基准号数。阶调分布均匀自然，黑白灰配比延续经典纯银盐暗房的味道。</td><td>Ilford HP5 Plus、Kodak Tri-X 400，全天候标准黑白摄影作品。</td></tr>
-        <tr><td><code>Ilford MGFB 3.cube</code></td><td>可变反差黑白相纸（微硬调 3 号）</td><td>反差适度提振，增强微弱灰阶之间的辨识度，令原本平淡的画面焕发生机。</td><td>阴天户外、平光环境、低反差镜头拍摄的底片与微反差作品。</td></tr>
-        <tr><td><code>Ilford MGFB 4.cube</code></td><td>可变反差黑白相纸（硬调 4 号）</td><td>强烈的黑白反差，压暗中灰阶调，显著强化物体的几何轮廓与光影剪影效果。</td><td>森山大道风格高反差街拍、粗颗粒夜间抓拍与抽象图形摄影。</td></tr>
-        <tr><td><code>Ilford MGFB 5.cube</code></td><td>可变反差黑白相纸（超硬调 5 号）</td><td>极高的银盐反差。灰阶被大幅压缩，画面黑白分明，呈现版画般的刚劲力量感。</td><td>黑白木刻版画质感创作、纯图形剪影、极简光影构成与实验性摄影。</td></tr>
+        <tr><td><code>Kodak 2383.cube.gz</code></td><td>35mm 工业彩色电影印片正片胶片（D60）</td><td>好莱坞经典电影工业基准。高光平滑温润收敛，暗部带有优雅深沉的微冷调，中间调饱和度适度浓郁，具备极佳的肤色分离度。</td><td>Kodak Vision3 500T/250D 等电影负片，戏剧化夜景、街头纪实与电影感叙事画面。</td></tr>
+        <tr><td><code>Kodak 2393.cube.gz</code></td><td>高反差工业彩色电影印片胶片</td><td>相比 2383 具有更纯正深邃的黑位、更高的反差系数与更饱和纯净的色彩张力，暗部沉淀感极强。</td><td>低照度夜景、高对比度舞台摄影、赛博朋克霓虹灯光等大光比题材。</td></tr>
+        <tr><td><code>Kodak Portra Endura.cube.gz</code></td><td>专业人像彩色银盐正片相纸</td><td>柔和软调人像相纸标准。高光过渡极其透亮平缓，阴影细节丰满不生硬，精准还原黄色与洋红色肤色阶调。</td><td>Kodak Portra 160/400/800，自然光人像、婚纱、室内静物与温润家庭纪实。</td></tr>
+        <tr><td><code>Kodak Endura Premier.cube.gz</code></td><td>现代专业高阶彩色银盐相纸</td><td>当代商业输出旗舰基准。具备极高的色彩饱和度、纯净的高光白场与出色的锐度表现，层次极其分明。</td><td>时尚大片、商业静物、现代都市建筑与高色彩纯度的现代街拍。</td></tr>
+        <tr><td><code>Kodak Supra Endura.cube.gz</code></td><td>全能通用型专业彩色相纸</td><td>经典平衡型相纸。反差适中，色彩生动而不艳俗，具备优良的抗指纹与长久保存特性。</td><td>Kodak Gold 200、ColorPlus 200，旅行风景、人文抓拍与多用途综合题材。</td></tr>
+        <tr><td><code>Kodak Ultra Endura.cube.gz</code></td><td>超高饱和与高反差彩色相纸</td><td>视觉冲击力极强。大幅拉开亮暗对比，极度强化红、绿、蓝三原色的鲜艳度，暗部厚重结实。</td><td>Kodak Ektar 100，壮阔自然风光、秋季红叶、热带海景与强烈色彩构成。</td></tr>
+        <tr><td><code>Kodak Ektacolor Edge.cube.gz</code></td><td>经典民用消费级彩色相纸</td><td>八九十年代家庭相册的熟悉记忆。带有轻微温暖复古的黄色调倾向，中间调反差平缓，充满怀旧生活气息。</td><td>过期彩色负片、扫街随拍、童年复古记忆与生活日常随记。</td></tr>
+        <tr><td><code>Ilford MGFB 00.cube.gz</code></td><td>可变反差纤维纸基黑白相纸（超软调 00 号）</td><td>极度平缓的阶调曲线，动态宽容度极大。能够将暴晒直射光下的极端高光与深暗完全容纳下来。</td><td>极端大光比强光外景、逆光高光溢出底片与迫冲过度底片。</td></tr>
+        <tr><td><code>Ilford MGFB 0.cube.gz</code></td><td>可变反差黑白相纸（软调 0 号）</td><td>低反差柔和过渡，高光与阴影具有非常丰富的灰阶微调层级。</td><td>漫射光室内人像、雾天风景与需要保留丰富暗部细节的底片。</td></tr>
+        <tr><td><code>Ilford MGFB 1.cube.gz</code></td><td>可变反差黑白相纸（微软调 1 号）</td><td>微偏软调，适合将拍摄冲洗偏硬、反差偏大的负片拉回至舒适视觉区间。</td><td>阳光直射的人文纪实、硬光建筑与强反差街头抓拍。</td></tr>
+        <tr><td><code>Ilford MGFB 2.cube.gz</code></td><td>可变反差黑白相纸（标准 2 号 Normal）</td><td>暗房标准中性基准号数。阶调分布均匀自然，黑白灰配比延续经典纯银盐暗房的味道。</td><td>Ilford HP5 Plus、Kodak Tri-X 400，全天候标准黑白摄影作品。</td></tr>
+        <tr><td><code>Ilford MGFB 3.cube.gz</code></td><td>可变反差黑白相纸（微硬调 3 号）</td><td>反差适度提振，增强微弱灰阶之间的辨识度，令原本平淡的画面焕发生机。</td><td>阴天户外、平光环境、低反差镜头拍摄的底片与微反差作品。</td></tr>
+        <tr><td><code>Ilford MGFB 4.cube.gz</code></td><td>可变反差黑白相纸（硬调 4 号）</td><td>强烈的黑白反差，压暗中灰阶调，显著强化物体的几何轮廓与光影剪影效果。</td><td>森山大道风格高反差街拍、粗颗粒夜间抓拍与抽象图形摄影。</td></tr>
+        <tr><td><code>Ilford MGFB 5.cube.gz</code></td><td>可变反差黑白相纸（超硬调 5 号）</td><td>极高的银盐反差。灰阶被大幅压缩，画面黑白分明，呈现版画般的刚劲力量感。</td><td>黑白木刻版画质感创作、纯图形剪影、极简光影构成与实验性摄影。</td></tr>
     </tbody>
 </table>
+
+新增与分组内容：
+
+- **彩色相纸**：在 5 款 Kodak 经典相纸基础上增加 `Fujifilm Crystal Archive`，共 6 款，均由 spektrafilm 的胶片 × 相纸完整链路导出。
+- **电影印片**：`Kodak 2383 D55 / D60 / D65` 与 `Kodak 2393`。D60 的当前文件名为 `Kodak 2383.cube.gz`，旧数据库里的 `Kodak 2383.cube` 绝对路径会自动回退命中该文件。
+- **黑白多反差相纸**：7 款 Ilford MGFB 号数，按官方 ISO R 反差范围建模。
+- **风格化创意**：6 款 RawTherapee Film Simulation Collection 真实胶片 HaldCLUT：Portra 400、Ektar 100、Velvia 50、Provia 100F、FP-100C 与 Tri-X 400。
+- **扫描仪模拟**：已整体移除。未找到许可证干净且还原度可验证的 SP3000 / Noritsu / Flextight 开源资产，因此不保留旧的自制扫描仪风格。
+- **稳定逻辑 ID**：内置项由 `assets/luts/manifest.json` 管理，例如 `builtin:cinema-print/kodak-2383-d60`；数据库优先保存逻辑 ID，同时继续兼容旧版绝对路径与外部自定义文件。
 
 ## 混合强度控制与自定义 3D LUT 加载规范 {#opacity-and-custom-luts}
 
 在“印片胶片模拟（Print Emulation）”面板中，除了选择内置 LUT 外，NexFilm 还提供了细致的控制逻辑：
 
 - **不透明度（Opacity 0–100%）**：
-  默认值为 100%，代表完整映射相纸特性。用户可通过滑块进行无级线性混合。当调低至 60%–80% 区间时，画面既保留了底层物理反相的中性动态，又融入了一些相纸温润的高光滚降与色调沉淀，在写实记录与暗房味道之间取得平衡。当选择“无内置 LUT（No Built-in LUT）”且不加载外部文件时，整个 LUT 渲染通道自动关闭。
-- **加载外部自定义 `.cube` 文件**：
-  点击面板中的“Load Custom LUT”按钮，用户可加载第三方标准 3D LUT 文件。NexFilm 严格遵循行业通用的 Adobe `.cube` 规范，支持 17×17×17、33×33×33 以及 65×65×65 晶格分辨率，底层采用硬件三线性插值实时计算。
+  默认值为 100%，滑块数值现在真实对应 0–100% 混合强度，不再被内部折半。调低至 60%–80% 时，画面保留底层物理反相的中性动态，同时融入相纸的高光滚降与色调沉淀。
+- **输入域（Display sRGB / Cineon Log）**：
+  该控件默认隐藏，只在加载外部自定义 LUT，或当前内置 LUT 声明为 Cineon Log 输入时出现。Display sRGB 直接查表；Cineon Log 会先把 Tone Curve 后的显示 sRGB 信号经 sRGB EOTF 还原为线性光，再编码到 10-bit `95–685` 归一化域并安全限幅后查表。
+- **纸基白点暖冷与印片反差**：
+  两个轻量微调位于 LUT 之后。纸基白点用很小的红蓝通道偏移模拟相纸底色；印片反差在柔和与更硬朗的 S 曲线之间连续变化，默认值均为 0。
+- **加载外部自定义 `.cube` / `.cube.gz` 文件**：
+  NexFilm 支持标准 Adobe `.cube` 的 `DOMAIN_MIN` / `DOMAIN_MAX`，不会因为表内出现大于 1.0 的 HDR 输出值就把整表错误除以 1023。支持 17³、33³ 与 65³ 等晶格，透明读取 gzip 压缩文件。
+- **四面体插值**：
+  WebGL 预览与 CPU 16-bit 导出都使用同一套四面体插值，而不是预览端硬件三线性、导出端另一套算法。高饱和区与中灰过渡因此保持数值一致。
 
 > [!WARNING] 严禁误用影视摄影机 Log 还原 LUT
-> 检查器中的 3D LUT 模块位于渲染管线的成片输出端，其输入数据为已经完成密度反相的正片空间。切勿直接套用专为数字摄影机（如 ARRI LogC、Sony S-Log3）设计的 Log-to-Rec709 转换 LUT，否则会导致严重的饱和度过载与色彩相位颠倒。
+> 检查器中的 3D LUT 模块位于渲染管线的成片输出端。只有明确标记为 Cineon Log 的 LUT 才应选择 Cineon Log 输入域；不要直接把 ARRI LogC、Sony S-Log3 等摄影机 Log-to-Rec709 转换 LUT 当作 Cineon LUT 使用，否则会导致饱和度过载与色彩相位颠倒。
+
+`负片 | 正片 | 黑白` 中的前两项表示**显示方向**，不会改写胶卷的物理极性。物理极性由按卷导入时的选择或图库右键菜单维护：负片切换到正片只是把负片密度反相显示；随后进入黑白，仍走负片的黑白密度路径。真实的黑白反转片则保留 `film_polarity = positive`，进入黑白后按正片直接单色化。
 
 ## 纯粹银盐黑白暗房工作流实战 {#bw-darkroom-workflow}
 
 对于黑白摄影创作者而言，NexFilm 提供了一套高度拟真传统暗房可变反差相纸的工作流：
 
 1. **进入工作台切换至 B&W 模式**：
-   在检查器模式开关中点击 **B&W**。底层管线将三通道直接并入单通道密度域，消除彩色色罩干扰，直方图自动切换为纯单色亮度分布。
+   在检查器的 `负片 | 正片 | 黑白` 三段胶囊中点击 **黑白**。黑白模式保留当前帧的胶片极性（默认负片），底层管线将三通道直接并入单通道密度域；反向片仍可通过图库右键设为正片。直方图自动切换为纯单色亮度分布。
 2. **界定胶片范围并自动反相**：
    框定有效成像矩形，点击 **Auto Invert**。引擎依据底片测得的最小与最大密度解算出标准的黑白正片。
 3. **选择 Ilford MGFB 反差号数**：

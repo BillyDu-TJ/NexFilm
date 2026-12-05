@@ -10,6 +10,7 @@ pub(crate) mod dng_writer;
 pub mod film_border;
 pub mod geometry;
 pub mod io_processor;
+pub mod lut_catalog;
 pub mod persistence;
 pub mod pipeline;
 pub(crate) mod raw_backend;

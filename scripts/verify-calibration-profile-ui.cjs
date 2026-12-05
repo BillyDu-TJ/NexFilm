@@ -38,7 +38,7 @@ assert.match(
 );
 assert.match(
     referenceCss,
-    /#inspector-input #select-colorspace,\s*#inspector-input \.develop-calibration-profile select,\s*#inspector-print #select-builtin-lut \{[\s\S]*?appearance: none !important;[\s\S]*?linear-gradient\(45deg, transparent 50%, var\(--ui-muted\) 50%\)/,
+    /#inspector-input #select-colorspace,\s*#inspector-input \.develop-calibration-profile select,\s*#inspector-print #select-builtin-lut,\s*#inspector-print #select-lut-domain \{[\s\S]*?appearance: none !important;[\s\S]*?linear-gradient\(45deg, transparent 50%, var\(--ui-muted\) 50%\)/,
     'Every inspector dropdown must share one drawn, cross-platform field style',
 );
 assert.doesNotMatch(main, /window\.confirm/, 'Profile deletion must not use the blocked native confirm dialog');

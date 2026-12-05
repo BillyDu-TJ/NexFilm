@@ -144,7 +144,7 @@ const inspectorHtml = html.slice(
 const inspectorOrder = [
     'id="btn-copy-settings"',
     'id="btn-auto-color"',
-    'id="btn-mode-color"',
+    'id="btn-mode-negative"',
     'Density Limits',
     'Printer Lights',
     'Aesthetics',

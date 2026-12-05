@@ -370,6 +370,8 @@ positive reconstruction
 - Linear ProPhoto 不再被定义为默认 Density Input RGB。
 - LUT 必须声明输入色域、传递函数和显示/场景参考属性。
 - 不明域 `.cube` 只能作为显示参考风格。
+- 内置 3D LUT 使用 23 款压缩 `.cube.gz` 与 33³ 网格；彩色相纸/电影印片来自 spektrafilm 光谱模型，风格化项来自 RawTherapee Film Simulation Collection，黑白号数按 Ilford MGFB 官方 ISO R 范围建模。显示 sRGB 输入默认直接查表，Cineon Log 输入先经 sRGB EOTF 还原线性光，再编码到 10-bit 95–685 归一化域。
+- WebGL 预览与 CPU 导出都使用四面体插值，避免硬件三线性采样在高饱和区产生端间差异。
 - WebGL 预览转换到显示 sRGB。
 - 输出链只应用一次 OETF。
 - ICC 必须与像素编码一致。

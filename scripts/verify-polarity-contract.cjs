@@ -17,20 +17,27 @@ const batchSettings = read('src/batch_settings.rs');
 
 for (const id of [
     'roll-film-polarity',
-    'btn-polarity-negative',
-    'btn-polarity-positive',
-    'btn-toggle-inversion',
+    'btn-mode-negative',
+    'btn-mode-positive',
+    'btn-mode-bw',
     'library-context-menu',
 ]) {
     assert.match(html, new RegExp(`id=["']${id}["']`), `${id} is missing`);
 }
 
 assert.match(main, /function filmStockImpliesPositive\(/);
+assert.match(main, /function selectFilmMode\(/);
+assert.match(main, /function updateFilmModeButtons\(/);
+assert.match(main, /currentFilmMode/);
+assert.match(main, /currentFilmMode === 'BW'/);
+assert.match(main, /physicalPositive \|\| currentInversionEnabled[\s\S]{0,40}?'btn-mode-positive'/);
+assert.match(main, /function setActiveFrameInversion\(/);
+assert.match(main, /invoke\('set_frame_inversion'/);
+assert.match(main, /setActiveFrameInversion\(nextInversion, \{ recordHistory: false \}\)/);
 assert.match(main, /function setActiveFramePolarity\(/);
 assert.match(main, /function applyLibraryPolarity\(/);
 assert.match(main, /data-library-context-action/);
 assert.match(main, /invoke\('set_frames_film_polarity'/);
-assert.match(main, /invoke\('set_frame_inversion'/);
 assert.match(main, /invoke\('set_roll_film_polarity'/);
 assert.match(main, /frameId: item\.id/);
 assert.match(main, /u_film_polarity/);
@@ -54,6 +61,28 @@ assert.match(
     main,
     /generation === developOperationRevision\) \{[\s\S]{0,120}?updatePolarityUI\(\);/,
     'Reset must refresh polarity controls as well as Auto Invert availability',
+);
+
+assert.match(
+    main,
+    /const isBw = mode === 'BW' \|\| mode === 'B&W';/,
+    'setMode must accept both the current BW value and the legacy B&W value',
+);
+const updateUiStart = main.indexOf('function updateUIFromParams');
+const updateUiEnd = main.indexOf('\nfunction ', updateUiStart + 10);
+const updateUiSource = main.slice(
+    updateUiStart,
+    updateUiEnd > updateUiStart ? updateUiEnd : undefined,
+);
+assert.match(
+    updateUiSource,
+    /setMode\(params\.film_mode === 'BW' \? 'BW' : 'Color'\)/,
+    'restoring a BW frame must not fall back to the Color branch',
+);
+assert.doesNotMatch(
+    updateUiSource,
+    /setMode\(params\.film_mode === 'BW' \? 'B&W'/,
+    'updateUIFromParams must not pass the legacy B&W spelling to setMode',
 );
 
 assert.match(i18n, /'develop\.positiveFilm'/);

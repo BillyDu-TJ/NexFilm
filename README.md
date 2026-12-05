@@ -89,7 +89,7 @@ NexFilm Engine 用于将相机翻拍或扫描仪输出的胶片负片转换为�
 - **整卷标定与实验性硬件校正**：可按卷标定共享白点并整卷自动反相；硬件校正视图可管理采集校正配置（dark / open gate / flat / 透射目标）与扫描仪输入配置，用于固定的翻拍或扫描设备。该部分仍标记为实验性。
 - **实时 Develop 工作区**：WebGL 交互预览，支持裁切、拉直、透视、90 度旋转、水平/垂直翻转、缩放平移，以及直方图和波形图。
 - **设置复制与批处理**：可按类别选择要复制的校色、曲线、细节、LUT、齿孔和几何参数，再粘贴到其他相似画面。
-- **打印胶片模拟**：内置 Kodak 与 Ilford 打印胶片/相纸风格 LUT，支持载入自定义 <code>.cube</code> LUT 并调节强度。
+- **打印胶片模拟**：内置 23 款真 33³ `.cube.gz` LUT，按彩色相纸、电影印片、黑白多反差相纸和创意风格分组；彩色与电影印片来自 spektrafilm 光谱模型，风格化项来自 RawTherapee Film Simulation Collection。支持稳定逻辑 ID、自定义 <code>.cube</code> / <code>.cube.gz</code>、0–100% 强度、按需显示 Display sRGB / Cineon Log 输入域、纸基白点暖冷与印片反差。预览与 CPU 导出共用四面体插值。
 - **完整输出工具**：可导出选中画面或整卷，支持 16/8 位 TIFF、16 位 PNG、JPEG，以及线性 16 位 TIFF、线性 DNG 和相机 RAW DNG；提供输出色彩空间、尺寸、放大策略、锐化、JPEG 质量、命名模板、重名策略和可选 EXIF 胶卷信息。
 - **胶卷接触印样**：导出前预览整卷排版，支持包含或省略片边的严格排布，并以逐帧高清渲染合成带胶片型号、拍摄日期、相机和画面编号的 JPEG / PNG Contact Sheet。
 - **本地化与主题**：提供中文/英文界面和浅色/深色主题；前端样式随安装包本地打包，可离线使用，完整使用手册维护在 [docs/handbook](docs/handbook) 与官网文档中心。
@@ -297,7 +297,7 @@ NexFilm Engine converts camera-scanned or scanner-produced film negatives into p
 - **Roll calibration and experimental hardware calibration**: measure a shared roll white point and run Roll auto invert; the calibration view manages capture profiles (dark / open gate / flat / transmission target) and scanner input profiles for a fixed copy stand or scanner. This part is still marked experimental.
 - **Real-time Develop workspace** powered by WebGL, with crop, straighten, perspective, quarter-turn rotation, horizontal/vertical flip, zoom/pan, histogram, and waveform.
 - **Selective Copy Settings / Paste Settings** for grade, curve, detail, LUT, sprocket, and geometry groups.
-- **Print-film emulation** with bundled Kodak and Ilford print-film/paper LUTs, custom <code>.cube</code> LUT loading, and opacity control.
+- **Print-film emulation** with 23 bundled true 33³ `.cube.gz` LUTs grouped into color paper, cinema print, B&W multigrade paper, and creative looks. Colour and cinema prints come from spektrafilm spectral models; stylized looks come from the RawTherapee Film Simulation Collection. Supports stable logical IDs, custom <code>.cube</code> / <code>.cube.gz</code> files, true 0–100% opacity, an on-demand Display sRGB / Cineon Log input-domain control, paper-base tint, print contrast, and matching tetrahedral interpolation in the preview and CPU export.
 - **Complete output tools** for selected frames or a full roll: 16/8-bit TIFF, 16-bit PNG, JPEG, linear 16-bit TIFF, linear DNG, and camera RAW DNG; output color space; resizing; optional enlargement; sharpening; JPEG quality; filename templates; conflict policies; and optional roll metadata in EXIF.
 - **Contact sheet preview and export**, with strict layouts that include or omit film borders and per-frame high-quality rendering into JPEG or PNG, labeled with film stock, date, camera, and frame number.
 - **English/Chinese UI and light/dark themes**, with frontend styles bundled for offline use; full user manuals are maintained on the web docs hub and in [docs/handbook](docs/handbook).

@@ -56,6 +56,10 @@ fn main() {
     let app_result = tauri::Builder::default()
         .manage(state)
         .manage(nexfilm_engine::updater::UpdaterState::default())
+        .setup(|app| {
+            nexfilm_engine::commands::initialize_builtin_lut_catalog(app.handle());
+            Ok(())
+        })
         .register_asynchronous_uri_scheme_protocol(
             "nexfilm-proxy",
             |context, request, responder| {

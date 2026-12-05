@@ -8,8 +8,8 @@ use crate::app_state::{
     DensityAnchor, DensityAnchorConfidence, DensityAnchorScope, DensityAnchorSource,
     DensityAnchors, EngineState, FilmItem, FilmMode, FilmPolarity, FilmstripItem, GeometryState,
     InputDomainConfidence, InputDomainRecord, InputDomainSource, InputPrimaries, InputReference,
-    InputTransferCurve, PipelineProcessingReport, PipelineState, ProcessingContract, RenderMapping,
-    RenderMode, Roll, RollBaseStatus, RollCalibrationFormat, RollCalibrationMode,
+    InputTransferCurve, LutDomain, PipelineProcessingReport, PipelineState, ProcessingContract,
+    RenderMapping, RenderMode, Roll, RollBaseStatus, RollCalibrationFormat, RollCalibrationMode,
     RollCalibrationStatus, RollDmaxStatus, RollFrameStatus, RollToneStatus, SourceRegion,
     TuningParams, WorkingBasis, CALIBRATION_PROFILE_PAYLOAD_VERSION,
     CALIBRATION_PROFILE_SCHEMA_VERSION,
@@ -46,7 +46,11 @@ use crate::scanner_profile::{
 use serde::{Deserialize, Serialize};
 
 use base64::{engine::general_purpose, Engine as _};
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use flate2::{
+    read::{GzDecoder, ZlibDecoder},
+    write::ZlibEncoder,
+    Compression,
+};
 use image::{
     imageops::FilterType, GenericImageView, ImageBuffer, ImageOutputFormat, Rgb, RgbImage,
 };
@@ -80,7 +84,6 @@ const STALE_DEVELOPMENT_OPERATION: &str = "STALE_DEVELOPMENT_OPERATION";
 const IMPORT_ALREADY_ACTIVE: &str =
     "An import is already in progress. Wait for it to finish before starting another.";
 const CHANNEL_CONTROL_SCALE: f32 = 0.5;
-const LUT_CONTROL_SCALE: f32 = 0.5;
 
 const FALLBACK_THUMB: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mM8c+bMfwAIGwK9t856VAAAAABJRU5ErkJggg==";
 const IMPORT_PREVIEW_LONG_EDGE: u32 = 1024;
@@ -5811,7 +5814,7 @@ pub async fn select_export_dir() -> Result<Option<String>, String> {
 pub async fn open_lut_dialog() -> Result<Option<String>, String> {
     let file_path = tauri::async_runtime::spawn_blocking(|| {
         FileDialog::new()
-            .add_filter("3D LUT / JSON Config", &["cube", "json", "3dl"])
+            .add_filter("3D LUT / JSON Config", &["cube", "gz", "json", "3dl"])
             .pick_file()
     })
     .await
@@ -5820,25 +5823,19 @@ pub async fn open_lut_dialog() -> Result<Option<String>, String> {
     Ok(file_path.map(|p| p.to_string_lossy().to_string()))
 }
 
+pub fn initialize_builtin_lut_catalog(app_handle: &tauri::AppHandle) {
+    crate::lut_catalog::initialize(bundled_asset_dir(app_handle, "luts"));
+}
+
 #[tauri::command]
-pub async fn get_builtin_luts(app_handle: tauri::AppHandle) -> Result<Vec<String>, String> {
-    let mut luts = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(bundled_asset_dir(&app_handle, "luts")) {
-        for entry in entries.filter_map(Result::ok) {
-            if let Ok(file_type) = entry.file_type() {
-                if file_type.is_file() {
-                    let path = entry.path();
-                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                    if ext == "cube" || ext == "json" {
-                        if let Some(path_str) = path.to_str() {
-                            luts.push(path_str.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(luts)
+pub async fn get_builtin_luts(
+    app_handle: tauri::AppHandle,
+) -> Result<Vec<crate::lut_catalog::BuiltinLutEntry>, String> {
+    initialize_builtin_lut_catalog(&app_handle);
+    let root = bundled_asset_dir(&app_handle, "luts");
+    tokio::task::spawn_blocking(move || crate::lut_catalog::builtin_lut_entries(&root))
+        .await
+        .map_err(|error| format!("Built-in LUT catalog worker failed: {error}"))?
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10051,6 +10048,8 @@ pub struct LutData {
     pub size: u32,
     pub data: Vec<u8>,
     pub is_1d: bool,
+    pub domain_min: [f32; 3],
+    pub domain_max: [f32; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -10058,6 +10057,8 @@ struct ParsedLut {
     size: usize,
     rgba: Vec<f32>,
     is_1d: bool,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
 }
 
 impl ParsedLut {
@@ -10073,6 +10074,8 @@ impl ParsedLut {
             size: self.size as u32,
             data,
             is_1d: self.is_1d,
+            domain_min: self.domain_min,
+            domain_max: self.domain_max,
         }
     }
 
@@ -10080,6 +10083,14 @@ impl ParsedLut {
         if self.size < 2 || self.rgba.len() < self.size * 4 {
             return rgb;
         }
+        let rgb = [0, 1, 2].map(|channel| {
+            let range = self.domain_max[channel] - self.domain_min[channel];
+            if range.abs() <= 1.0e-8 {
+                rgb[channel]
+            } else {
+                ((rgb[channel] - self.domain_min[channel]) / range).clamp(0.0, 1.0)
+            }
+        });
         if self.is_1d {
             return [
                 self.sample_1d(rgb[0], 0),
@@ -10100,6 +10111,12 @@ impl ParsedLut {
         a + (b - a) * fraction
     }
 
+    fn texel(&self, coordinates: [usize; 3]) -> [f32; 3] {
+        let index =
+            ((coordinates[2] * self.size + coordinates[1]) * self.size + coordinates[0]) * 4;
+        [self.rgba[index], self.rgba[index + 1], self.rgba[index + 2]]
+    }
+
     fn sample_3d(&self, rgb: [f32; 3]) -> [f32; 3] {
         let position = rgb.map(|value| value.clamp(0.0, 1.0) * (self.size - 1) as f32);
         let low = position.map(|value| value.floor() as usize);
@@ -10109,38 +10126,36 @@ impl ParsedLut {
             position[1] - low[1] as f32,
             position[2] - low[2] as f32,
         ];
-        let mut output = [0.0; 3];
-        for z in 0..=1 {
-            for y in 0..=1 {
-                for x in 0..=1 {
-                    let coordinates = [
-                        if x == 0 { low[0] } else { high[0] },
-                        if y == 0 { low[1] } else { high[1] },
-                        if z == 0 { low[2] } else { high[2] },
-                    ];
-                    let weight = if x == 0 {
-                        1.0 - fraction[0]
-                    } else {
-                        fraction[0]
-                    } * if y == 0 {
-                        1.0 - fraction[1]
-                    } else {
-                        fraction[1]
-                    } * if z == 0 {
-                        1.0 - fraction[2]
-                    } else {
-                        fraction[2]
-                    };
-                    let index = ((coordinates[2] * self.size + coordinates[1]) * self.size
-                        + coordinates[0])
-                        * 4;
-                    for channel in 0..3 {
-                        output[channel] += self.rgba[index + channel] * weight;
-                    }
-                }
+        let c000 = self.texel(low);
+        let c111 = self.texel(high);
+        let c100 = self.texel([high[0], low[1], low[2]]);
+        let c010 = self.texel([low[0], high[1], low[2]]);
+        let c001 = self.texel([low[0], low[1], high[2]]);
+        let c110 = self.texel([high[0], high[1], low[2]]);
+        let c101 = self.texel([high[0], low[1], high[2]]);
+        let c011 = self.texel([low[0], high[1], high[2]]);
+        let [r, g, b] = fraction;
+        let (weights, colors) = if r > g {
+            if g > b {
+                ([1.0 - r, r - g, g - b, b], [c000, c100, c110, c111])
+            } else if r > b {
+                ([1.0 - r, r - b, b - g, g], [c000, c100, c101, c111])
+            } else {
+                ([1.0 - b, b - r, r - g, g], [c000, c001, c101, c111])
             }
-        }
-        output
+        } else if b > g {
+            ([1.0 - b, b - g, g - r, r], [c000, c001, c011, c111])
+        } else if b > r {
+            ([1.0 - g, g - b, b - r, r], [c000, c010, c011, c111])
+        } else {
+            ([1.0 - g, g - r, r - b, b], [c000, c010, c110, c111])
+        };
+        [0, 1, 2].map(|channel| {
+            weights[0] * colors[0][channel]
+                + weights[1] * colors[1][channel]
+                + weights[2] * colors[2][channel]
+                + weights[3] * colors[3][channel]
+        })
     }
 }
 
@@ -10215,10 +10230,42 @@ fn interpolate(x: f32, points: &[[f32; 2]]) -> f32 {
     x
 }
 
-fn parse_lut(path: &str) -> Result<ParsedLut, String> {
-    let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+fn read_lut_source(path: &str) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+    if path.to_ascii_lowercase().ends_with(".gz") {
+        let mut decoder = GzDecoder::new(bytes.as_slice());
+        let mut content = String::new();
+        decoder
+            .read_to_string(&mut content)
+            .map_err(|error| format!("{path}: invalid gzip LUT: {error}"))?;
+        Ok(content)
+    } else {
+        String::from_utf8(bytes).map_err(|error| format!("{path}: LUT is not UTF-8: {error}"))
+    }
+}
 
-    if path.to_lowercase().ends_with(".json") {
+fn lut_reference(lut: &crate::app_state::LutParams) -> Option<&str> {
+    lut.lut_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|reference| !reference.is_empty())
+        .or_else(|| {
+            lut.lut_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|reference| !reference.is_empty())
+        })
+}
+
+fn parse_lut_reference(reference: &str) -> Result<ParsedLut, String> {
+    let path = crate::lut_catalog::resolve_lut_reference(reference)?;
+    parse_lut(path.to_string_lossy().as_ref())
+}
+
+fn parse_lut(path: &str) -> Result<ParsedLut, String> {
+    let content = read_lut_source(path)?;
+
+    if path.to_ascii_lowercase().ends_with(".json") {
         let v: Value =
             serde_json::from_str(&content).map_err(|e| format!("Invalid JSON: {}", e))?;
         let mut r_points = extract_points(&v, "r");
@@ -10261,11 +10308,15 @@ fn parse_lut(path: &str) -> Result<ParsedLut, String> {
             size,
             rgba: data_floats,
             is_1d: true,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
         });
     }
 
     let mut size_3d: usize = 0;
     let mut size_1d: usize = 0;
+    let mut domain_min = [0.0f32; 3];
+    let mut domain_max = [1.0f32; 3];
     let mut data_floats: Vec<f32> = Vec::new();
 
     for line in content.lines() {
@@ -10283,10 +10334,31 @@ fn parse_lut(path: &str) -> Result<ParsedLut, String> {
             if parts.len() == 2 {
                 size_1d = parts[1].parse().unwrap_or(0);
             }
-        } else if line.starts_with("DOMAIN_MIN")
-            || line.starts_with("DOMAIN_MAX")
-            || line.starts_with("TITLE")
-        {
+        } else if line.starts_with("DOMAIN_MIN") || line.starts_with("DOMAIN_MAX") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() != 4 {
+                return Err(format!("Invalid LUT domain declaration: {line}"));
+            }
+            let values = [
+                parts[1]
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid LUT domain declaration: {line}"))?,
+                parts[2]
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid LUT domain declaration: {line}"))?,
+                parts[3]
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid LUT domain declaration: {line}"))?,
+            ];
+            if !values.iter().all(|value| value.is_finite()) {
+                return Err(format!("LUT domain values must be finite: {line}"));
+            }
+            if line.starts_with("DOMAIN_MIN") {
+                domain_min = values;
+            } else {
+                domain_max = values;
+            }
+        } else if line.starts_with("TITLE") {
             continue;
         } else {
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -10296,6 +10368,9 @@ fn parse_lut(path: &str) -> Result<ParsedLut, String> {
                     parts[1].parse::<f32>(),
                     parts[2].parse::<f32>(),
                 ) {
+                    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                        return Err(format!("LUT contains a non-finite value: {line}"));
+                    }
                     data_floats.push(r);
                     data_floats.push(g);
                     data_floats.push(b);
@@ -10313,17 +10388,17 @@ fn parse_lut(path: &str) -> Result<ParsedLut, String> {
     if size_1d > 65_536 {
         return Err("1D LUT size must not exceed 65536".into());
     }
-
-    let mut max_val: f32 = 0.0;
-    for &v in &data_floats {
-        if v > max_val {
-            max_val = v;
-        }
+    if size_1d > 0 && size_3d > 0 {
+        return Err(
+            "Mixed Shaper+3D .cube files are not supported; provide one LUT_1D_SIZE or one LUT_3D_SIZE table."
+                .into(),
+        );
     }
-    if max_val > 1.0 {
-        for v in &mut data_floats {
-            *v /= 1023.0;
-        }
+    if [0, 1, 2]
+        .iter()
+        .any(|channel| domain_max[*channel] - domain_min[*channel] <= 1.0e-8)
+    {
+        return Err("LUT domain range must be greater than zero.".into());
     }
 
     let mut final_size = size_3d;
@@ -10370,6 +10445,8 @@ fn parse_lut(path: &str) -> Result<ParsedLut, String> {
         size: final_size,
         rgba: rgba_floats,
         is_1d,
+        domain_min,
+        domain_max,
     })
 }
 
@@ -10595,7 +10672,12 @@ fn write_export_output(
 
 #[cfg(test)]
 mod lut_tests {
-    use super::ParsedLut;
+    use crate::app_state::{BaseColor, FilmMode, GeometryState, PipelineState, TuningParams};
+
+    use super::{
+        apply_print_finish, encode_display_cineon_log, lut_input_for_domain,
+        render_shader_equivalent_core, sample_color_lut, LutDomain, ParsedLut,
+    };
 
     #[test]
     fn identity_1d_lut_preserves_rgb() {
@@ -10603,6 +10685,8 @@ mod lut_tests {
             size: 2,
             rgba: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
             is_1d: true,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
         };
 
         let input = [0.2, 0.5, 0.8];
@@ -10626,6 +10710,8 @@ mod lut_tests {
             size: 2,
             rgba,
             is_1d: false,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
         };
 
         let input = [0.2, 0.5, 0.8];
@@ -10636,26 +10722,175 @@ mod lut_tests {
     }
 
     #[test]
-    fn frontend_lut_sampling_uses_texel_center_coordinates() {
-        let frontend = include_str!("../ui/main.js");
-        assert!(frontend.contains("(clamp(value, 0.0, 1.0) * (size - 1.0) + 0.5) / size"));
-
-        for size in [2.0_f32, 17.0, 33.0, 65.0] {
-            for value in [0.0_f32, 0.2, 0.5, 0.8, 1.0] {
-                let texture_coordinate = (value * (size - 1.0) + 0.5) / size;
-                let texture_grid_position = texture_coordinate * size - 0.5;
-                let cpu_grid_position = value * (size - 1.0);
-                assert!((texture_grid_position - cpu_grid_position).abs() < 1e-6);
+    fn tetrahedral_sampling_tracks_an_affine_lut() {
+        let mut rgba = Vec::with_capacity(3 * 3 * 3 * 4);
+        for blue in 0..3 {
+            for green in 0..3 {
+                for red in 0..3 {
+                    rgba.extend_from_slice(&[
+                        red as f32 / 2.0,
+                        green as f32 / 2.0,
+                        blue as f32 / 2.0,
+                        1.0,
+                    ]);
+                }
             }
         }
+        let lut = ParsedLut {
+            size: 3,
+            rgba,
+            is_1d: false,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+        };
+        let input = [0.17, 0.43, 0.91];
+        let output = lut.sample(input);
+        for channel in 0..3 {
+            assert!((output[channel] - input[channel]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn lut_domain_is_applied_before_indexing() {
+        let mut rgba = Vec::with_capacity(2 * 2 * 2 * 4);
+        for blue in 0..=1 {
+            for green in 0..=1 {
+                for red in 0..=1 {
+                    rgba.extend_from_slice(&[
+                        if red == 0 { 0.1 } else { 0.9 },
+                        if green == 0 { 0.1 } else { 0.9 },
+                        if blue == 0 { 0.1 } else { 0.9 },
+                        1.0,
+                    ]);
+                }
+            }
+        }
+        let lut = ParsedLut {
+            size: 2,
+            rgba,
+            is_1d: false,
+            domain_min: [0.0; 3],
+            domain_max: [2.0; 3],
+        };
+        let output = lut.sample([1.0, 1.0, 1.0]);
+        for channel in output {
+            assert!((channel - 0.5).abs() < 1e-6);
+        }
+        let clamped = lut.sample([4.0, 4.0, 4.0]);
+        for channel in clamped {
+            assert!((channel - 0.9).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn cineon_input_and_print_finish_are_bounded() {
+        let black = lut_input_for_domain([0.0; 3], LutDomain::CineonLog);
+        let white = lut_input_for_domain([1.0; 3], LutDomain::CineonLog);
+        for channel in 0..3 {
+            assert!((black[channel] - 95.0 / 1023.0).abs() < 1e-6);
+            assert!((white[channel] - 685.0 / 1023.0).abs() < 1e-6);
+            assert!(encode_display_cineon_log(0.18) > black[channel]);
+            assert!(encode_display_cineon_log(0.18) < white[channel]);
+        }
+        let mut previous = encode_display_cineon_log(0.0);
+        for step in 1..=105 {
+            let encoded = encode_display_cineon_log(step as f32 / 1000.0);
+            assert!(
+                encoded > previous,
+                "Cineon encoding is not monotonic at {step}"
+            );
+            previous = encoded;
+        }
+        assert!(encode_display_cineon_log(0.05) > encode_display_cineon_log(0.0));
+        let neutral = apply_print_finish([0.5; 3], 0.0, 0.0);
+        assert_eq!(neutral, [0.5; 3]);
+        let warm = apply_print_finish([0.5; 3], 1.0, 0.0);
+        assert!(warm[0] > warm[1] && warm[1] > warm[2]);
+        let contrasted = apply_print_finish([0.25; 3], 0.0, 1.0);
+        assert!(contrasted[0] < 0.25);
+        let flattened = apply_print_finish([0.25; 3], 0.0, -1.0);
+        assert!(flattened[0] > 0.25);
+    }
+
+    #[test]
+    fn lut_opacity_is_a_real_zero_to_one_mix() {
+        let lut = ParsedLut {
+            size: 2,
+            rgba: vec![0.0; 2 * 2 * 2 * 4],
+            is_1d: false,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+        };
+        let full = sample_color_lut(&lut, [0.5; 3], LutDomain::DisplaySrgb, 1.0, 0.0, 0.0);
+        assert_eq!(full, [0.0; 3]);
+        let half = sample_color_lut(&lut, [0.5; 3], LutDomain::DisplaySrgb, 0.5, 0.0, 0.0);
+        assert_eq!(half, [0.25; 3]);
+    }
+
+    #[test]
+    fn bw_neutralizes_before_the_print_lut_and_paper_tint() {
+        let mut rgba = Vec::with_capacity(2 * 2 * 2 * 4);
+        for blue in 0..=1 {
+            for green in 0..=1 {
+                for red in 0..=1 {
+                    rgba.extend_from_slice(&[red as f32, green as f32, blue as f32, 1.0]);
+                }
+            }
+        }
+        let identity = ParsedLut {
+            size: 2,
+            rgba,
+            is_1d: false,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+        };
+        let mut params = TuningParams::default();
+        params.film_mode = FilmMode::BW;
+        params.inversion_enabled = true;
+        params.density.gamma = 1.0;
+        params.lut.lut_opacity = 1.0;
+        params.lut.print_paper_tint = 1.0;
+
+        let render = |lut: Option<&ParsedLut>| {
+            render_shader_equivalent_core(
+                1,
+                1,
+                |_| Some([0.25; 3]),
+                &params,
+                &GeometryState::default(),
+                &BaseColor::default(),
+                &PipelineState::default(),
+                lut,
+            )
+        };
+
+        let grayscale = render(None).get_pixel(0, 0).0;
+        assert_eq!(grayscale[0], grayscale[1]);
+        assert_eq!(grayscale[1], grayscale[2]);
+        let tinted = render(Some(&identity)).get_pixel(0, 0).0;
+        assert!(
+            tinted[0] > tinted[1] && tinted[1] > tinted[2],
+            "B&W paper tint was neutralized after the LUT: {tinted:?}"
+        );
+    }
+
+    #[test]
+    fn frontend_lut_sampling_uses_texel_fetch_tetrahedra() {
+        let frontend = include_str!("../ui/main.js");
+        assert!(frontend.contains("texelFetch(u_lut3d"));
+        assert!(frontend.contains("vec3 sampleTetrahedralLut3D"));
     }
 }
 
 #[tauri::command]
-pub async fn load_3d_lut(path: String) -> Result<LutData, String> {
-    tokio::task::spawn_blocking(move || parse_lut(&path).map(ParsedLut::into_ipc))
-        .await
-        .map_err(|error| format!("LUT worker failed: {error}"))?
+pub async fn load_3d_lut(app_handle: tauri::AppHandle, path: String) -> Result<LutData, String> {
+    initialize_builtin_lut_catalog(&app_handle);
+    tokio::task::spawn_blocking(move || {
+        let resolved = crate::lut_catalog::resolve_lut_reference(&path)?;
+        parse_lut(resolved.to_string_lossy().as_ref()).map(ParsedLut::into_ipc)
+    })
+    .await
+    .map_err(|error| format!("LUT worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -15929,6 +16164,70 @@ fn encode_linear_display_srgb(linear: [f32; 3], gamma: f32) -> [f32; 3] {
     crate::color_science::encode_linear_rgb(gamma_adjusted, ColorSpaceId::SRgb)
 }
 
+fn display_srgb_to_linear_component(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Standard 10-bit Cineon-style log code normalized to 0..1. The 95..685 code
+/// range is exposed as the declared LUT input domain and clipped at both ends.
+fn encode_display_cineon_log(value: f32) -> f32 {
+    let linear = display_srgb_to_linear_component(value);
+    let offset = 10.0f32.powf((95.0 - 685.0) / 300.0);
+    let scaled = linear * (1.0 - offset) + offset;
+    let code = 685.0 + 300.0 * scaled.log10();
+    (code / 1023.0).clamp(95.0 / 1023.0, 685.0 / 1023.0)
+}
+
+fn lut_input_for_domain(rgb: [f32; 3], domain: LutDomain) -> [f32; 3] {
+    match domain {
+        LutDomain::DisplaySrgb => rgb.map(|value| value.clamp(0.0, 1.0)),
+        LutDomain::CineonLog => rgb.map(encode_display_cineon_log),
+    }
+}
+
+fn smoothstep_display(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    value * value * (3.0 - 2.0 * value)
+}
+
+fn apply_print_finish(rgb: [f32; 3], paper_tint: f32, print_contrast: f32) -> [f32; 3] {
+    let contrast = print_contrast.clamp(-1.0, 1.0);
+    let contrast_applied = rgb.map(|value| {
+        if contrast >= 0.0 {
+            value + (smoothstep_display(value) - value) * contrast
+        } else {
+            let flattened = 0.5 + (value - 0.5) * 0.65;
+            value + (flattened - value) * -contrast
+        }
+    });
+    let tint = paper_tint.clamp(-1.0, 1.0);
+    [
+        contrast_applied[0] * (1.0 + 0.04 * tint),
+        contrast_applied[1],
+        contrast_applied[2] * (1.0 - 0.04 * tint),
+    ]
+}
+
+fn sample_color_lut(
+    lut: &ParsedLut,
+    baseline: [f32; 3],
+    domain: LutDomain,
+    opacity: f32,
+    paper_tint: f32,
+    print_contrast: f32,
+) -> [f32; 3] {
+    let mapped = lut.sample(lut_input_for_domain(baseline, domain));
+    let mixed = [0, 1, 2].map(|channel| {
+        baseline[channel] + (mapped[channel] - baseline[channel]) * opacity.clamp(0.0, 1.0)
+    });
+    apply_print_finish(mixed, paper_tint, print_contrast)
+}
+
 /// Keep the normalized positive's channel ratio through the camera matrix's
 /// highlight range. Values at or below the knee are returned unchanged; above
 /// it all three channels share one positive scale factor, so a bright sky does
@@ -16021,7 +16320,7 @@ fn render_shader_equivalent_core_with_camera_rolloff(
         explicit_sprocket_target.or_else(|| sprocket_uv.and_then(|uv| sample(uv)));
     let tolerance = params.sprocket.sprocket_tolerance.unwrap_or(0.10);
     let feather = params.sprocket.sprocket_feather.unwrap_or(0.05);
-    let lut_opacity = params.lut.lut_opacity.clamp(0.0, 1.0) * LUT_CONTROL_SCALE;
+    let lut_opacity = params.lut.lut_opacity.clamp(0.0, 1.0);
     let luma_coefficients = DENSITY_LUMA_COEFFICIENTS;
     let master_exposure = params.exposure.exposure;
     let channel_exposure_offsets = if params.film_mode == FilmMode::BW {
@@ -16326,24 +16625,28 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 tint,
                 luma_coefficients,
             );
-            let mut rendered = if let Some(lut) = lut {
-                let mapped = lut.sample(baseline);
-                [
-                    baseline[0] + (mapped[0] - baseline[0]) * lut_opacity,
-                    baseline[1] + (mapped[1] - baseline[1]) * lut_opacity,
-                    baseline[2] + (mapped[2] - baseline[2]) * lut_opacity,
-                ]
-            } else {
-                baseline
-            };
-            if params.film_mode == FilmMode::BW {
-                let luma = rendered
+            let baseline = if params.film_mode == FilmMode::BW {
+                let luma = baseline
                     .iter()
                     .zip(luma_coefficients)
                     .map(|(value, coefficient)| value * coefficient)
                     .sum();
-                rendered = [luma; 3];
-            }
+                [luma; 3]
+            } else {
+                baseline
+            };
+            let mut rendered = if let Some(lut) = lut {
+                sample_color_lut(
+                    lut,
+                    baseline,
+                    params.lut.lut_domain,
+                    lut_opacity,
+                    params.lut.print_paper_tint,
+                    params.lut.print_contrast,
+                )
+            } else {
+                baseline
+            };
 
             if let Some(target) = sprocket_target {
                 let raw_luma = raw
@@ -16835,6 +17138,8 @@ mod export_name_tests {
 #[cfg(test)]
 mod lut_parser_tests {
     use super::*;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
 
     fn write_lut(name: &str, content: &str) -> std::path::PathBuf {
         let path =
@@ -16877,6 +17182,232 @@ mod lut_parser_tests {
         assert!(!parsed.is_1d);
         assert_eq!(parsed.rgba.len(), 2 * 2 * 2 * 4);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn applies_domain_range_without_dividing_hdr_values_by_1023() {
+        let path = write_lut(
+            "domain",
+            "LUT_3D_SIZE 2\n\
+             DOMAIN_MIN -1 -1 -1\n\
+             DOMAIN_MAX 1 1 1\n\
+             0 0 0\n1 0 0\n0 1 0\n1 1 0\n\
+             0 0 1\n1 0 1\n0 1 1\n1.5 1.5 1.5\n",
+        );
+        let parsed = parse_lut(path.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(parsed.domain_min, [-1.0; 3]);
+        assert_eq!(parsed.domain_max, [1.0; 3]);
+        assert_eq!(parsed.rgba[28], 1.5);
+        assert_eq!(parsed.sample([0.0; 3]), [0.75; 3]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_zero_width_domain_ranges() {
+        let path = write_lut(
+            "zero-domain",
+            "LUT_3D_SIZE 2\n\
+             DOMAIN_MIN 0 0 0\n\
+             DOMAIN_MAX 0 1 1\n\
+             0 0 0\n1 0 0\n0 1 0\n1 1 0\n\
+             0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+        );
+        let error = parse_lut(path.to_string_lossy().as_ref()).unwrap_err();
+        assert!(error.contains("domain range"), "{error}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_mixed_shaper_and_3d_lut_declarations() {
+        let path = write_lut(
+            "mixed",
+            "LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n\
+             0 0 0\n1 0 0\n0 1 0\n1 1 0\n\
+             0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+        );
+        let error = parse_lut(path.to_string_lossy().as_ref()).unwrap_err();
+        assert!(error.contains("Mixed Shaper+3D"), "{error}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reads_a_gzipped_cube_file() {
+        let path = std::env::temp_dir().join(format!(
+            "nexfilm-lut-{}-compressed.cube.gz",
+            std::process::id()
+        ));
+        let mut encoder = GzEncoder::new(
+            std::fs::File::create(&path).unwrap(),
+            Compression::default(),
+        );
+        encoder
+            .write_all(
+                b"LUT_3D_SIZE 2\n\
+                  0 0 0\n1 0 0\n0 1 0\n1 1 0\n\
+                  0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+            )
+            .unwrap();
+        encoder.finish().unwrap();
+        let parsed = parse_lut(path.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(parsed.size, 2);
+        assert_eq!(parsed.sample([0.25, 0.5, 0.75]), [0.25, 0.5, 0.75]);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod lut_asset_tests {
+    use super::parse_lut;
+    use std::collections::HashMap;
+
+    fn luma(rgb: [f32; 3]) -> f32 {
+        rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722
+    }
+
+    #[test]
+    fn bundled_lut_catalog_is_complete_and_endpoint_safe() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("luts");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        let licenses = std::fs::read_to_string(root.join("LICENSES.md")).unwrap();
+        let entries = manifest["luts"].as_array().unwrap();
+        assert_eq!(entries.len(), 23);
+        assert_eq!(manifest["categories"].as_array().unwrap().len(), 4);
+        assert!(manifest["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|category| category["id"] != "scanner"));
+        crate::lut_catalog::initialize(root.clone());
+        let catalog = crate::lut_catalog::builtin_lut_entries(&root).unwrap();
+        assert_eq!(catalog.len(), 23);
+        let resolved =
+            crate::lut_catalog::resolve_lut_reference("builtin:cinema-print/kodak-2383-d60")
+                .unwrap();
+        assert!(resolved.is_file());
+        let mut ids = std::collections::HashSet::new();
+        let mut style_samples = HashMap::new();
+        let mut bw_grades = Vec::new();
+        for entry in entries {
+            let id = entry["id"].as_str().unwrap();
+            let file = entry["file"].as_str().unwrap();
+            assert!(ids.insert(id.to_string()), "duplicate LUT id {id}");
+            assert!(id.starts_with("builtin:"));
+            assert!(matches!(
+                entry["license"].as_str(),
+                Some("CC BY-SA 4.0" | "GPL-3.0-only")
+            ));
+            assert!(file.ends_with(".cube.gz"), "{file} is not compressed");
+            assert!(licenses.contains(id), "{id} is missing from LICENSES.md");
+            assert!(
+                licenses.contains(file),
+                "{file} is missing from LICENSES.md"
+            );
+
+            let path = root.join(file);
+            let lut = parse_lut(path.to_string_lossy().as_ref()).unwrap();
+            assert_eq!(lut.size, 33, "{file} is not 33^3");
+            assert!(!lut.is_1d, "{file} is still a 1D LUT");
+            let black = lut.sample([0.0; 3]);
+            let white = lut.sample([1.0; 3]);
+            assert!(
+                black.iter().all(|value| *value <= 0.10),
+                "{file} lifts black too far: {black:?}"
+            );
+            assert!(
+                white.iter().all(|value| (0.65..=1.02).contains(value)),
+                "{file} has an unreasonable white point: {white:?}"
+            );
+            let mut previous = [f32::NEG_INFINITY; 3];
+            for step in 0..=64 {
+                let value = step as f32 / 64.0;
+                let output = lut.sample([value; 3]);
+                for channel in 0..3 {
+                    assert!(
+                        output[channel] + 1.0e-6 >= previous[channel],
+                        "{file} has a non-monotonic gray axis at {value}: {output:?}"
+                    );
+                }
+                previous = output;
+            }
+            let middle = lut.sample([0.5; 3]);
+            assert!(
+                (0.42..=0.86).contains(&luma(middle)),
+                "{file} shifts perceptual mid-grey to {}",
+                luma(middle)
+            );
+            if entry["category"].as_str() == Some("bw-paper") {
+                bw_grades.push((lut.sample([0.25; 3]), lut.sample([0.75; 3])));
+            }
+            if entry["category"].as_str() == Some("bw-paper") {
+                for (label, input) in [
+                    ("red", [1.0, 0.0, 0.0]),
+                    ("green", [0.0, 1.0, 0.0]),
+                    ("blue", [0.0, 0.0, 1.0]),
+                    ("sky", [0.35, 0.58, 0.86]),
+                ] {
+                    let output = lut.sample(input);
+                    let spread = output.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+                        - output.iter().copied().fold(f32::INFINITY, f32::min);
+                    assert!(
+                        spread <= 0.025,
+                        "{file} retains {label} chroma ({spread}): {output:?}"
+                    );
+                }
+            }
+            if matches!(
+                id,
+                "builtin:color-print/kodak-portra-endura"
+                    | "builtin:cinema-print/kodak-2383-d60"
+                    | "builtin:stylized/kodak-portra-400"
+                    | "builtin:stylized/fujifilm-fp-100c"
+            ) {
+                style_samples.insert(
+                    id.to_string(),
+                    [
+                        lut.sample([0.86, 0.66, 0.56]),
+                        lut.sample([0.36, 0.62, 0.86]),
+                        lut.sample([0.16, 0.14, 0.17]),
+                    ],
+                );
+            }
+        }
+        let distinguished = [
+            "builtin:color-print/kodak-portra-endura",
+            "builtin:cinema-print/kodak-2383-d60",
+            "builtin:stylized/kodak-portra-400",
+            "builtin:stylized/fujifilm-fp-100c",
+        ];
+        for left in 0..distinguished.len() {
+            for right in left + 1..distinguished.len() {
+                let a = style_samples[distinguished[left]];
+                let b = style_samples[distinguished[right]];
+                let mut maximum = 0.0f32;
+                for patch in 0..3 {
+                    for channel in 0..3 {
+                        maximum = maximum.max((a[patch][channel] - b[patch][channel]).abs());
+                    }
+                }
+                assert!(
+                    maximum > 0.02,
+                    "{} and {} are too similar ({maximum})",
+                    distinguished[left],
+                    distinguished[right]
+                );
+            }
+        }
+        for pair in bw_grades.windows(2) {
+            assert!(
+                luma(pair[0].0) > luma(pair[1].0),
+                "MGFB contrast grades are not monotonically increasing at the low end"
+            );
+            assert!(
+                luma(pair[0].1) < luma(pair[1].1),
+                "MGFB contrast grades are not monotonically increasing at the high end"
+            );
+        }
     }
 }
 
@@ -18078,19 +18609,12 @@ pub async fn render_contact_sheet_frame(
             })
             .map(|view| view.profile.clone());
     }
-    let lut_path = snapshot
-        .params
-        .lut
-        .lut_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .map(str::to_owned);
+    let lut_path = lut_reference(&snapshot.params.lut).map(str::to_owned);
 
     tokio::task::spawn_blocking(move || {
         let parsed_lut = lut_path
             .as_deref()
-            .map(parse_lut)
+            .map(parse_lut_reference)
             .transpose()
             .map_err(|error| format!("Cannot load contact sheet LUT: {error}"))?;
         let frame =
@@ -18369,14 +18893,8 @@ pub async fn batch_export_images(
         export_snapshots
             .iter()
             .filter_map(|snapshot| {
-                snapshot
-                    .params
-                    .lut
-                    .lut_path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|path| !path.is_empty())
-                    .map(|path| (path.to_owned(), snapshot.file_path.clone()))
+                lut_reference(&snapshot.params.lut)
+                    .map(|reference| (reference.to_owned(), snapshot.file_path.clone()))
             })
             .collect::<Vec<_>>()
     };
@@ -18386,7 +18904,7 @@ pub async fn batch_export_images(
             if parsed.contains_key(&path) {
                 continue;
             }
-            let lut = parse_lut(&path)
+            let lut = parse_lut_reference(&path)
                 .map_err(|error| format!("Cannot load LUT for {file_path}: {error}"))?;
             parsed.insert(path, lut);
         }
@@ -18592,13 +19110,8 @@ pub async fn batch_export_images(
                             &geom_owned,
                             &base_color,
                             &render_pipeline_state,
-                            params
-                                .lut
-                                .lut_path
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|path| !path.is_empty())
-                                .and_then(|path| parsed_luts.get(path)),
+                            lut_reference(&params.lut)
+                                .and_then(|reference| parsed_luts.get(reference)),
                         );
                         let mut out_buffer = rendered_display;
                         let (width, height) = out_buffer.dimensions();
@@ -18703,13 +19216,8 @@ pub async fn batch_export_images(
                         transformed = image::imageops::flip_vertical(&transformed);
                     }
 
-                    let export_lut = params
-                        .lut
-                        .lut_path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|path| !path.is_empty())
-                        .and_then(|path| parsed_luts.get(path));
+                    let export_lut = lut_reference(&params.lut)
+                        .and_then(|reference| parsed_luts.get(reference));
                     let rendered_display = render_shader_equivalent(
                         &transformed,
                         params,
@@ -23580,19 +24088,14 @@ fn render_processed_thumbnail_image(item: &FilmItem) -> Option<ImageBuffer<Rgb<u
     clear_retired_legacy_domain(&mut effective_pipeline);
     let geom = sanitize_thumbnail_geometry(item.geom.clone());
     let params = &item.params;
-    let lut_path = params
-        .lut
-        .lut_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty());
-    let lut = lut_path.and_then(|path| match parse_lut(path) {
-        Ok(parsed) => Some(parsed),
-        Err(error) => {
-            eprintln!("[Thumbnail] LUT ignored for {path}: {error}");
-            None
-        }
-    });
+    let lut =
+        lut_reference(&params.lut).and_then(|reference| match parse_lut_reference(reference) {
+            Ok(parsed) => Some(parsed),
+            Err(error) => {
+                eprintln!("[Thumbnail] LUT ignored for {reference}: {error}");
+                None
+            }
+        });
 
     // A loose Smart Auto frame whose retained proxy is the historical
     // linear-sRGB u16 source has no f32 estimate to render. Every other modern

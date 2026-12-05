@@ -71,6 +71,14 @@ fs.copyFileSync(shimSourcePath, path.join(targetDemoDir, 'tauri-web-shim.js'));
 // If repository assets/luts exist, copy them to targetDemoDir/assets/luts
 if (fs.existsSync(repoLutsDir)) {
   const destLuts = path.join(targetDemoDir, 'assets/luts');
+  if (fs.existsSync(destLuts)) {
+    for (const child of fs.readdirSync(destLuts)) {
+      if (!/\.cube(?:\.gz)?$/i.test(child)) continue;
+      if (!fs.existsSync(path.join(repoLutsDir, child))) {
+        fs.rmSync(path.join(destLuts, child), { force: true });
+      }
+    }
+  }
   copyRecursive(repoLutsDir, destLuts);
 }
 

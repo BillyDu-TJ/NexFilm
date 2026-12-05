@@ -279,22 +279,38 @@
     }
   ];
 
-  const builtinLutList = [
-    'assets/luts/Kodak 2383.cube',
-    'assets/luts/Kodak 2393.cube',
-    'assets/luts/Kodak Ektacolor Edge.cube',
-    'assets/luts/Kodak Endura Premier.cube',
-    'assets/luts/Kodak Portra Endura.cube',
-    'assets/luts/Kodak Supra Endura.cube',
-    'assets/luts/Kodak Ultra Endura.cube',
-    'assets/luts/Ilford MGFB 00.cube',
-    'assets/luts/Ilford MGFB 0.cube',
-    'assets/luts/Ilford MGFB 1.cube',
-    'assets/luts/Ilford MGFB 2.cube',
-    'assets/luts/Ilford MGFB 3.cube',
-    'assets/luts/Ilford MGFB 4.cube',
-    'assets/luts/Ilford MGFB 5.cube'
-  ];
+  let builtinLutCatalogPromise = null;
+
+  async function loadBuiltinLutCatalog() {
+    if (!builtinLutCatalogPromise) {
+      builtinLutCatalogPromise = fetch('assets/luts/manifest.json')
+        .then(response => {
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          return response.json();
+        })
+        .then(manifest => {
+          const categories = new Map(
+            (manifest.categories || []).map(category => [category.id, category])
+          );
+          return (manifest.luts || []).map(entry => {
+            const category = categories.get(entry.category) || {};
+            return {
+              id: entry.id,
+              category: entry.category,
+              category_name_en: category.name_en || entry.category,
+              category_name_zh: category.name_zh || category.name_en || entry.category,
+              name_en: entry.name_en,
+              name_zh: entry.name_zh || entry.name_en,
+              path: `assets/luts/${entry.file}`,
+              default_domain: entry.default_domain || 'display_srgb',
+              license: entry.license || 'GPL-3.0-only',
+              source: entry.source || ''
+            };
+          });
+        });
+    }
+    return builtinLutCatalogPromise;
+  }
 
   // 4. Photographic Proxy Buffer Generation (28-byte Header + RGBA16UI)
   // Maps sample images to physical optical transmission T_c = 10^(-D_c), where D_c = D_base + L_c * span
@@ -477,7 +493,7 @@
     d_min_offset: 0.0,
     d_max_offset: 0.0,
     film_mode: 'Color',
-    lut_path: 'assets/luts/Kodak Portra Endura.cube',
+    lut_path: 'assets/luts/Kodak Portra Endura.cube.gz',
     lut_opacity: 0.75,
     working_colorspace: 'linear-srgb',
     curve_rgb: [[0, 0], [1, 1]],
@@ -546,17 +562,45 @@
         return JSON.parse(JSON.stringify(demoScannerProfiles));
 
       case 'get_builtin_luts':
-        return builtinLutList.slice();
+        return loadBuiltinLutCatalog();
 
       case 'load_3d_lut': {
-        const lutPath = args.path;
+        const reference = String(args.path || '');
+        const catalog = await loadBuiltinLutCatalog();
+        const fileKey = value => String(value || '')
+          .replace(/\\/g, '/')
+          .toLowerCase()
+          .replace(/\.gz$/, '')
+          .split('/')
+          .pop();
+        let lutPath = reference;
+        if (reference.startsWith('builtin:')) {
+          const entry = catalog.find(candidate => candidate.id === reference);
+          if (!entry) throw new Error(`Unknown built-in LUT id: ${reference}`);
+          lutPath = entry.path;
+        } else {
+          const entry = catalog.find(candidate => fileKey(candidate.path) === fileKey(reference));
+          if (entry) lutPath = entry.path;
+        }
         try {
           const res = await fetch(lutPath);
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const content = await res.text();
+          let content;
+          if (lutPath.toLowerCase().endsWith('.gz')) {
+            if (typeof DecompressionStream === 'undefined') {
+              throw new Error('This browser cannot decompress .cube.gz LUTs');
+            }
+            const compressed = await res.blob();
+            const stream = compressed.stream().pipeThrough(new DecompressionStream('gzip'));
+            content = await new Response(stream).text();
+          } else {
+            content = await res.text();
+          }
 
           let size3d = 0;
           let size1d = 0;
+          let domainMin = [0, 0, 0];
+          let domainMax = [1, 1, 1];
           const dataFloats = [];
 
           const lines = content.split('\n');
@@ -569,7 +613,13 @@
             } else if (line.startsWith('LUT_1D_SIZE')) {
               const parts = line.split(/\s+/);
               if (parts.length >= 2) size1d = parseInt(parts[1], 10);
-            } else if (line.startsWith('DOMAIN_MIN') || line.startsWith('DOMAIN_MAX') || line.startsWith('TITLE')) {
+            } else if (line.startsWith('DOMAIN_MIN') || line.startsWith('DOMAIN_MAX')) {
+              const parts = line.split(/\s+/).map(Number);
+              if (parts.length >= 4 && parts.slice(1, 4).every(Number.isFinite)) {
+                if (line.startsWith('DOMAIN_MIN')) domainMin = parts.slice(1, 4);
+                else domainMax = parts.slice(1, 4);
+              }
+            } else if (line.startsWith('TITLE')) {
               continue;
             } else {
               const parts = line.split(/\s+/);
@@ -581,16 +631,6 @@
                   dataFloats.push(r, g, b);
                 }
               }
-            }
-          }
-
-          let maxVal = 0;
-          for (let i = 0; i < dataFloats.length; i++) {
-            if (dataFloats[i] > maxVal) maxVal = dataFloats[i];
-          }
-          if (maxVal > 1.0) {
-            for (let i = 0; i < dataFloats.length; i++) {
-              dataFloats[i] /= 1023.0;
             }
           }
 
@@ -613,7 +653,9 @@
           return {
             size: finalSize,
             is_1d: is1d,
-            data: Array.from(new Uint8Array(rgbaFloats.buffer))
+            data: Array.from(new Uint8Array(rgbaFloats.buffer)),
+            domain_min: domainMin,
+            domain_max: domainMax
           };
         } catch (err) {
           console.debug('[Tauri Shim load_3d_lut fallback]', err);
@@ -633,7 +675,9 @@
           return {
             size,
             is_1d: false,
-            data: Array.from(new Uint8Array(floatData.buffer))
+            data: Array.from(new Uint8Array(floatData.buffer)),
+            domain_min: [0, 0, 0],
+            domain_max: [1, 1, 1]
           };
         }
       }
@@ -689,6 +733,13 @@
 
       case 'apply_film_base':
         return true;
+
+      case 'set_frame_inversion': {
+        activeParamsState.inversion_enabled = Boolean(args.inversionEnabled);
+        const item = demoItems.find(candidate => candidate.id === args.id);
+        if (item) item.inversion_enabled = activeParamsState.inversion_enabled;
+        return item ? JSON.parse(JSON.stringify(item)) : null;
+      }
 
       case 'update_tuning_parameters':
         if (args.params) Object.assign(activeParamsState, args.params);

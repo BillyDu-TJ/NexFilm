@@ -31,7 +31,12 @@
         texture: { params: ['texture'] },
         clarity: { params: ['clarity'] },
         dehaze: { params: ['dehaze'] },
-        lut: { params: ['lut_path'] },
+        lut: {
+            params: [
+                'lut_path', 'lut_id', 'lut_domain',
+                'print_paper_tint', 'print_contrast'
+            ]
+        },
         lutOpacity: { params: ['lut_opacity'] },
         sprocketPoint: {
             params: ['sprocket_uv', 'sprocket_target_color', 'sprocket_target_color_version']

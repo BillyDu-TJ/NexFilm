@@ -26,6 +26,9 @@ window.__mockState = {
     lutDelay: 0,
     applyFilmBaseCalls: 0,
     restoreImageEditStateCalls: 0,
+    lutLoadPaths: [],
+    lutFailPaths: [],
+    openLutPath: null,
     rollFilmstrip: null,
     holdGeometryUpdate: null,
     ipcTrace: null
@@ -153,6 +156,10 @@ window.__TAURI__ = {
                     await new Promise(resolve => setTimeout(resolve, window.__mockState.lutDelay));
                 }
                 const path = String(args.path || '');
+                if (window.__mockState.lutFailPaths.includes(path)) {
+                    throw new Error('mock LUT failure');
+                }
+                window.__mockState.lutLoadPaths.push(path);
                 const sample = path.includes('lut-x') ? 0.1 : path.includes('lut-y') ? 0.9 : 0.5;
                 const floats = new Float32Array(32).fill(sample);
                 return {
@@ -160,6 +167,9 @@ window.__TAURI__ = {
                     is_1d: false,
                     data: Array.from(new Uint8Array(floats.buffer)),
                 };
+            }
+            if (command === 'open_lut_dialog') {
+                return window.__mockState.openLutPath;
             }
             if (command === 'update_tuning_parameters') {
                 if (window.__mockState.updateDelay) {
@@ -669,6 +679,9 @@ setTimeout(async () => {
         if (savedDisplayEntry) proxyDisplayPromises.set(savedActiveId, savedDisplayEntry);
 
         const savedLutPath = currentLutPath;
+        const savedLutId = currentLutId;
+        const savedLoadedLutReference = loadedLutReference;
+        const savedLutDomain = currentLutDomain;
         const savedHasLut = hasLUT;
         const savedIs1DLut = is1DLUT;
         const savedAutoInvert = autoInvertAppliedActiveImage;
@@ -701,6 +714,105 @@ setTimeout(async () => {
         activeId = savedActiveId;
         currentImageRequestToken = savedToken;
         currentLutPath = savedLutPath;
+        currentLutId = savedLutId;
+        currentLutDomain = savedLutDomain;
+        loadedLutReference = savedLoadedLutReference;
+        hasLUT = savedHasLut;
+        is1DLUT = savedIs1DLut;
+
+        window.__mockState.lutLoadPaths.length = 0;
+        const lutSwitchToken = savedToken + 50;
+        activeId = 'lut-frame-a';
+        currentImageRequestToken = lutSwitchToken;
+        await restoreLutForImage(
+            { lut_id: 'builtin:test/lut-a', lut_opacity: 1 },
+            { targetId: 'lut-frame-a', token: lutSwitchToken }
+        );
+        activeId = 'lut-frame-b';
+        currentImageRequestToken = lutSwitchToken + 1;
+        await restoreLutForImage(
+            { lut_id: 'builtin:test/lut-b', lut_opacity: 1 },
+            { targetId: 'lut-frame-b', token: lutSwitchToken + 1 }
+        );
+        results.lutSwitchReloaded = window.__mockState.lutLoadPaths.length === 2
+            && window.__mockState.lutLoadPaths[1] === 'builtin:test/lut-b'
+            && loadedLutReference === 'builtin:test/lut-b';
+
+        activeId = 'lut-frame-a';
+        currentImageRequestToken = lutSwitchToken + 2;
+        await restoreLutForImage(
+            { lut_id: 'builtin:test/lut-a', lut_opacity: 1 },
+            { targetId: 'lut-frame-a', token: lutSwitchToken + 2 }
+        );
+        results.lutUndoReloaded = window.__mockState.lutLoadPaths.length === 3
+            && window.__mockState.lutLoadPaths[2] === 'builtin:test/lut-a'
+            && loadedLutReference === 'builtin:test/lut-a';
+
+        activeId = 'lut-frame-b';
+        currentImageRequestToken = lutSwitchToken + 3;
+        await restoreLutForImage(
+            { lut_id: 'builtin:test/lut-b', lut_opacity: 1 },
+            { targetId: 'lut-frame-b', token: lutSwitchToken + 3 }
+        );
+        results.lutPasteReloaded = window.__mockState.lutLoadPaths.length === 4
+            && window.__mockState.lutLoadPaths[3] === 'builtin:test/lut-b'
+            && loadedLutReference === 'builtin:test/lut-b';
+
+        const oldLutOption = document.createElement('option');
+        oldLutOption.value = 'builtin:test/existing';
+        oldLutOption.textContent = 'Existing';
+        const failingLutOption = document.createElement('option');
+        failingLutOption.value = 'builtin:test/failing';
+        failingLutOption.textContent = 'Failing';
+        selectBuiltinLut.append(oldLutOption, failingLutOption);
+        currentLutId = 'builtin:test/existing';
+        currentLutPath = null;
+        currentLutDomain = 'cineon_log';
+        selectLutDomain.value = currentLutDomain;
+        selectBuiltinLut.value = 'builtin:test/failing';
+        window.__mockState.lutFailPaths = ['builtin:test/failing', 'bad-custom.cube'];
+        selectBuiltinLut.dispatchEvent(new Event('change'));
+        await wait(30);
+        results.lutBuiltinFailurePreserved = currentLutId === 'builtin:test/existing'
+            && currentLutPath === null
+            && currentLutDomain === 'cineon_log'
+            && selectBuiltinLut.value === 'builtin:test/existing'
+            && selectLutDomain.value === 'cineon_log';
+
+        selectBuiltinLut.value = 'builtin:test/existing';
+        window.__mockState.openLutPath = 'bad-custom.cube';
+        document.getElementById('btn-load-lut').click();
+        await wait(30);
+        results.lutCustomFailurePreserved = currentLutId === 'builtin:test/existing'
+            && currentLutPath === null
+            && currentLutDomain === 'cineon_log'
+            && selectBuiltinLut.value === 'builtin:test/existing'
+            && selectLutDomain.value === 'cineon_log';
+        window.__mockState.lutFailPaths = [];
+        window.__mockState.openLutPath = null;
+        oldLutOption.remove();
+        failingLutOption.remove();
+
+        const savedBuiltinLutCatalog = builtinLutCatalog;
+        builtinLutCatalog = [{
+            id: 'builtin:test/case-match',
+            path: 'C:/Program Files/NexFilm/assets/luts/Kodak Test.cube',
+        }];
+        const backslash = String.fromCharCode(92);
+        results.lutPathCaseMatch = builtinLutEntryForReference(
+            'c:/program files/nexfilm/assets/luts/kodak test.cube'
+        )?.id === 'builtin:test/case-match';
+        results.lutPathFileNameFallback = builtinLutEntryForReference(
+            ['D:', 'Old Install', 'assets', 'luts', 'Kodak Test.cube'].join(backslash)
+        )?.id === 'builtin:test/case-match';
+        builtinLutCatalog = savedBuiltinLutCatalog;
+
+        activeId = savedActiveId;
+        currentImageRequestToken = savedToken;
+        currentLutPath = savedLutPath;
+        currentLutId = savedLutId;
+        currentLutDomain = savedLutDomain;
+        loadedLutReference = savedLoadedLutReference;
         hasLUT = savedHasLut;
         is1DLUT = savedIs1DLut;
 
@@ -967,6 +1079,20 @@ async function runPreviewRegressionProbe() {
     }
     const results = window.__probeResults || (window.__probeResults = {});
     try {
+        const restoredBwState = captureEditState();
+        if (restoredBwState) {
+            updateUIFromParams(
+                { ...restoredBwState.params, film_mode: 'BW' },
+                restoredBwState.geom,
+            );
+            results.bwRestore = {
+                active: document.getElementById('btn-mode-bw')
+                    ?.classList.contains('is-active'),
+                saturationDisabled: document.getElementById('saturation')?.disabled,
+            };
+            updateUIFromParams(restoredBwState.params, restoredBwState.geom);
+        }
+
         // P1-1: navigation owns a clean selection, but a double-click into
         // Develop owns exactly the frame that is about to be edited.
         switchView('library');
@@ -1350,6 +1476,11 @@ try {
 
 assert.deepEqual(results.errors, [], 'the UI reported uncaught errors');
 assert.equal(results.probeError, undefined, `the inspector probe failed: ${results.probeError}`);
+assert.deepEqual(
+    results.bwRestore,
+    { active: true, saturationDisabled: true },
+    'restoring a BW frame must keep B&W active instead of falling back to Color',
+);
 assert.equal(results.group, true, 'the Tone Curve section is missing');
 assert.equal(results.expandedBefore, true, 'sections must start expanded');
 assert.equal(results.collapsedAfter, true, 'the toggle did not collapse the section');
@@ -1569,6 +1700,41 @@ assert.equal(
     'a stale LUT must not install a texture on the current frame'
 );
 assert.equal(
+    results.lutSwitchReloaded,
+    true,
+    'switching from frame A (LUT 1) to frame B (LUT 2) must reload the GPU texture'
+);
+assert.equal(
+    results.lutUndoReloaded,
+    true,
+    'Undo back to a previous LUT must reload its GPU texture'
+);
+assert.equal(
+    results.lutPasteReloaded,
+    true,
+    'Paste Settings with a different LUT must reload its GPU texture'
+);
+assert.equal(
+    results.lutBuiltinFailurePreserved,
+    true,
+    'a failed built-in LUT load must preserve the previously selected LUT and domain'
+);
+assert.equal(
+    results.lutCustomFailurePreserved,
+    true,
+    'a failed custom LUT load must preserve the previously selected LUT and domain'
+);
+assert.equal(
+    results.lutPathCaseMatch,
+    true,
+    'built-in LUT path matching must normalize separators and case'
+);
+assert.equal(
+    results.lutPathFileNameFallback,
+    true,
+    'an old absolute built-in LUT path must fall back by file name'
+);
+assert.equal(
     results.lutPathNotCommittedBeforeUpload,
     true,
     'restoreLutForImage must not publish the path before the texture upload succeeds'
@@ -1681,8 +1847,18 @@ assert.match(
 );
 assert.match(
     mainSource,
-    /await invoke\('load_3d_lut', \{ path \}\);[\s\S]{0,220}?if \(!lutRequestIsCurrent\(request\)\) return false;/,
+    /await invoke\('load_3d_lut', \{ path: reference \}\);[\s\S]{0,220}?if \(!lutRequestIsCurrent\(request\)\) return false;/,
     'an asynchronously loaded LUT must be discarded after the active frame changes'
+);
+assert.match(
+    mainSource,
+    /const alreadyLoaded = hasLUT && loadedLutReference === reference;/,
+    'LUT reuse must compare the reference actually uploaded to the GPU texture'
+);
+assert.match(
+    mainSource,
+    /if \(params\?\.lut_id \|\| params\?\.lut_path\) \{/,
+    'WebGL context recovery must reload built-in as well as custom LUTs'
 );
 assert.match(
     mainSource,

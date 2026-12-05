@@ -1,0 +1,257 @@
+{
+  "version": 1,
+  "categories": [
+    {
+      "id": "color-print",
+      "name_en": "Color Print Paper",
+      "name_zh": "彩色相纸"
+    },
+    {
+      "id": "cinema-print",
+      "name_en": "Cinema Print Film",
+      "name_zh": "电影印片"
+    },
+    {
+      "id": "bw-paper",
+      "name_en": "B&W Multigrade Paper",
+      "name_zh": "黑白多反差相纸"
+    },
+    {
+      "id": "stylized",
+      "name_en": "Stylized / Creative Looks",
+      "name_zh": "风格化创意 LUT"
+    }
+  ],
+  "luts": [
+    {
+      "id": "builtin:color-print/kodak-portra-endura",
+      "category": "color-print",
+      "name_en": "Kodak Portra Endura",
+      "name_zh": "柯达 Portra Endura",
+      "file": "Kodak Portra Endura.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "spektrafilm 3bb2c2d: Kodak Portra 400 × Kodak Portra Endura, sRGB→sRGB, 33³"
+    },
+    {
+      "id": "builtin:color-print/kodak-endura-premier",
+      "category": "color-print",
+      "name_en": "Kodak Endura Premier",
+      "name_zh": "柯达 Endura Premier",
+      "file": "Kodak Endura Premier.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "spektrafilm 3bb2c2d: Kodak Portra 400 × Kodak Endura Premier, sRGB→sRGB, 33³"
+    },
+    {
+      "id": "builtin:color-print/kodak-supra-endura",
+      "category": "color-print",
+      "name_en": "Kodak Supra Endura",
+      "name_zh": "柯达 Supra Endura",
+      "file": "Kodak Supra Endura.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "spektrafilm 3bb2c2d: Kodak Portra 400 × Kodak Supra Endura, sRGB→sRGB, 33³"
+    },
+    {
+      "id": "builtin:color-print/kodak-ultra-endura",
+      "category": "color-print",
+      "name_en": "Kodak Ultra Endura",
+      "name_zh": "柯达 Ultra Endura",
+      "file": "Kodak Ultra Endura.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "spektrafilm 3bb2c2d: Kodak Portra 400 × Kodak Ultra Endura, sRGB→sRGB, 33³"
+    },
+    {
+      "id": "builtin:color-print/kodak-ektacolor-edge",
+      "category": "color-print",
+      "name_en": "Kodak Ektacolor Edge",
+      "name_zh": "柯达 Ektacolor Edge",
+      "file": "Kodak Ektacolor Edge.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "spektrafilm 3bb2c2d: Kodak Portra 400 × Kodak Ektacolor Edge, sRGB→sRGB, 33³"
+    },
+    {
+      "id": "builtin:color-print/fujifilm-crystal-archive",
+      "category": "color-print",
+      "name_en": "Fujifilm Crystal Archive",
+      "name_zh": "富士 Crystal Archive",
+      "file": "Fujifilm Crystal Archive.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "spektrafilm 3bb2c2d: Fujifilm PRO 400H × Fujifilm Crystal Archive Type II, sRGB→sRGB, 33³"
+    },
+    {
+      "id": "builtin:cinema-print/kodak-2383-d55",
+      "category": "cinema-print",
+      "name_en": "Kodak 2383 D55",
+      "name_zh": "柯达 2383 D55",
+      "file": "Kodak 2383 D55.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "spektrafilm 3bb2c2d: Kodak Vision3 250D × Kodak Vision 2383, D55 scan/view, sRGB→sRGB, 33³"
+    },
+    {
+      "id": "builtin:cinema-print/kodak-2383-d60",
+      "category": "cinema-print",
+      "name_en": "Kodak 2383 D60",
+      "name_zh": "柯达 2383 D60",
+      "file": "Kodak 2383.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "spektrafilm 3bb2c2d: Kodak Vision3 250D × Kodak Vision 2383, D60 scan/view, sRGB→sRGB, 33³"
+    },
+    {
+      "id": "builtin:cinema-print/kodak-2383-d65",
+      "category": "cinema-print",
+      "name_en": "Kodak 2383 D65",
+      "name_zh": "柯达 2383 D65",
+      "file": "Kodak 2383 D65.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "spektrafilm 3bb2c2d: Kodak Vision3 250D × Kodak Vision 2383, D65 scan/view, sRGB→sRGB, 33³"
+    },
+    {
+      "id": "builtin:cinema-print/kodak-2393",
+      "category": "cinema-print",
+      "name_en": "Kodak 2393",
+      "name_zh": "柯达 2393",
+      "file": "Kodak 2393.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "spektrafilm 3bb2c2d: Kodak Vision3 250D × Kodak Vision 2393, sRGB→sRGB, 33³"
+    },
+    {
+      "id": "builtin:bw-paper/ilford-mgfb-00",
+      "category": "bw-paper",
+      "name_en": "Ilford MGFB Grade 00",
+      "name_zh": "依尔福 MGFB 00 号",
+      "file": "Ilford MGFB 00.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 150–170"
+    },
+    {
+      "id": "builtin:bw-paper/ilford-mgfb-0",
+      "category": "bw-paper",
+      "name_en": "Ilford MGFB Grade 0",
+      "name_zh": "依尔福 MGFB 0 号",
+      "file": "Ilford MGFB 0.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 130–150"
+    },
+    {
+      "id": "builtin:bw-paper/ilford-mgfb-1",
+      "category": "bw-paper",
+      "name_en": "Ilford MGFB Grade 1",
+      "name_zh": "依尔福 MGFB 1 号",
+      "file": "Ilford MGFB 1.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 110–130"
+    },
+    {
+      "id": "builtin:bw-paper/ilford-mgfb-2",
+      "category": "bw-paper",
+      "name_en": "Ilford MGFB Grade 2",
+      "name_zh": "依尔福 MGFB 2 号",
+      "file": "Ilford MGFB 2.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 90–110"
+    },
+    {
+      "id": "builtin:bw-paper/ilford-mgfb-3",
+      "category": "bw-paper",
+      "name_en": "Ilford MGFB Grade 3",
+      "name_zh": "依尔福 MGFB 3 号",
+      "file": "Ilford MGFB 3.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 75–90"
+    },
+    {
+      "id": "builtin:bw-paper/ilford-mgfb-4",
+      "category": "bw-paper",
+      "name_en": "Ilford MGFB Grade 4",
+      "name_zh": "依尔福 MGFB 4 号",
+      "file": "Ilford MGFB 4.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 60–75"
+    },
+    {
+      "id": "builtin:bw-paper/ilford-mgfb-5",
+      "category": "bw-paper",
+      "name_en": "Ilford MGFB Grade 5",
+      "name_zh": "依尔福 MGFB 5 号",
+      "file": "Ilford MGFB 5.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 45–60"
+    },
+    {
+      "id": "builtin:stylized/kodak-portra-400",
+      "category": "stylized",
+      "name_en": "Kodak Portra 400",
+      "name_zh": "柯达 Portra 400",
+      "file": "Kodak Portra 400.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1: negative_new/kodak_portra_400.png"
+    },
+    {
+      "id": "builtin:stylized/kodak-ektar-100",
+      "category": "stylized",
+      "name_en": "Kodak Ektar 100",
+      "name_zh": "柯达 Ektar 100",
+      "file": "Kodak Ektar 100.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1: negative_color/kodak_ektar_100.png"
+    },
+    {
+      "id": "builtin:stylized/fujifilm-velvia-50",
+      "category": "stylized",
+      "name_en": "Fujifilm Velvia 50",
+      "name_zh": "富士 Velvia 50",
+      "file": "Fujifilm Velvia 50.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1: colorslide/fuji_velvia_50.png"
+    },
+    {
+      "id": "builtin:stylized/fujifilm-provia-100f",
+      "category": "stylized",
+      "name_en": "Fujifilm Provia 100F",
+      "name_zh": "富士 Provia 100F",
+      "file": "Fujifilm Provia 100F.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1: colorslide/fuji_provia_100f.png"
+    },
+    {
+      "id": "builtin:stylized/fujifilm-fp-100c",
+      "category": "stylized",
+      "name_en": "Fujifilm FP-100C",
+      "name_zh": "富士 FP-100C",
+      "file": "Fujifilm FP-100C.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1: instant_pro/fuji_fp_100c.png"
+    },
+    {
+      "id": "builtin:stylized/kodak-tri-x-400",
+      "category": "stylized",
+      "name_en": "Kodak Tri-X 400",
+      "name_zh": "柯达 Tri-X 400",
+      "file": "Kodak Tri-X 400.cube.gz",
+      "default_domain": "display_srgb",
+      "license": "CC BY-SA 4.0",
+      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1: bw/kodak_tri_x_400.png"
+    }
+  ]
+}

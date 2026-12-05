@@ -163,6 +163,30 @@ select {
     color: var(--ui-text) !important;
 }
 
+.library-context-menu {
+    border: 1px solid var(--ui-line) !important;
+    border-radius: 8px !important;
+    background: var(--ui-surface) !important;
+    color: var(--ui-text) !important;
+    box-shadow: var(--ui-shadow) !important;
+}
+
+.library-context-menu-heading {
+    color: var(--ui-muted) !important;
+}
+
+.library-context-menu button:hover,
+.library-context-menu button:focus-visible {
+    background: var(--ui-control) !important;
+    color: var(--ui-text) !important;
+}
+
+.library-context-menu button:disabled {
+    opacity: .45;
+    color: var(--ui-muted) !important;
+    cursor: not-allowed;
+}
+
 body > header {
     display: flex !important;
     align-items: flex-end !important;
@@ -1523,6 +1547,52 @@ body[data-theme="dark"] {
     display: none !important;
 }
 
+#inspector-mode {
+    padding-top: 18px !important;
+}
+
+#inspector-mode .inspector-film-segment {
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 4px !important;
+    padding: 3px !important;
+    border-radius: 11px !important;
+    background: var(--ui-control) !important;
+    box-shadow: inset 0 0 0 1px var(--ui-line) !important;
+}
+
+#inspector-mode .inspector-film-segment > button {
+    min-width: 0 !important;
+    min-height: 28px !important;
+    margin: 0 !important;
+    padding: 0 6px !important;
+    border: 0 !important;
+    border-radius: 9px !important;
+    background: transparent !important;
+    color: var(--ui-muted) !important;
+    box-shadow: none !important;
+    font-size: 11px !important;
+    font-weight: 600 !important;
+    letter-spacing: 0 !important;
+    text-transform: none !important;
+}
+
+#inspector-mode .inspector-film-segment > button:hover:not(.is-active) {
+    background: color-mix(in srgb, var(--ui-surface) 36%, transparent) !important;
+    color: var(--ui-text) !important;
+}
+
+#inspector-mode .inspector-film-segment > button.is-active {
+    background: var(--ui-surface) !important;
+    color: var(--ui-text) !important;
+    box-shadow: var(--ui-shadow) !important;
+}
+
+#inspector-mode .inspector-film-segment > button:disabled {
+    opacity: .45 !important;
+    cursor: not-allowed;
+}
+
 #inspector-printer > h3 {
     padding: 0 !important;
     border: 0 !important;
@@ -1573,7 +1643,8 @@ body[data-theme="dark"] {
  * inspector shares one drawn shape, one caret and one typography. */
 #inspector-input #select-colorspace,
 #inspector-input .develop-calibration-profile select,
-#inspector-print #select-builtin-lut {
+#inspector-print #select-builtin-lut,
+#inspector-print #select-lut-domain {
     appearance: none !important;
     -webkit-appearance: none !important;
     width: 100% !important;
@@ -1604,15 +1675,68 @@ body[data-theme="dark"] {
     background-color: var(--inspector-field) !important;
 }
 
-#inspector-print #select-builtin-lut {
+#inspector-print #select-builtin-lut,
+#inspector-print #select-lut-domain {
     background-color: var(--inspector-standalone) !important;
 }
 
 #inspector-input #select-colorspace:disabled,
 #inspector-input .develop-calibration-profile select:disabled,
-#inspector-print #select-builtin-lut:disabled {
+#inspector-print #select-builtin-lut:disabled,
+#inspector-print #select-lut-domain:disabled {
     color: var(--ui-muted) !important;
     cursor: not-allowed;
+}
+
+#inspector-print #lut-domain-field,
+#inspector-print #lut-domain-field[hidden] {
+    margin: 0 !important;
+}
+
+#inspector-print #lut-domain-field[hidden] {
+    display: none !important;
+}
+
+/* Import dialogs keep the same drawn select caret as the inspector. */
+#roll-metadata-content select,
+#continue-roll-content select,
+#import-choice-content select {
+    appearance: none !important;
+    -webkit-appearance: none !important;
+    min-height: 32px !important;
+    padding: 0 32px 0 10px !important;
+    border: 1px solid var(--ui-line) !important;
+    border-radius: 8px !important;
+    background-color: var(--ui-surface) !important;
+    background-image:
+        linear-gradient(45deg, transparent 50%, var(--ui-muted) 50%),
+        linear-gradient(135deg, var(--ui-muted) 50%, transparent 50%) !important;
+    background-position:
+        calc(100% - 17px) calc(50% - 2px),
+        calc(100% - 12px) calc(50% - 2px) !important;
+    background-size: 5px 5px !important;
+    background-repeat: no-repeat !important;
+    color: var(--ui-text) !important;
+}
+
+body[data-theme="dark"] #roll-metadata-content select,
+body[data-theme="dark"] #continue-roll-content select,
+body[data-theme="dark"] #import-choice-content select {
+    background-color: var(--ui-control) !important;
+}
+
+#roll-metadata-content .import-form-row,
+#continue-roll-content .import-form-row {
+    gap: 14px !important;
+}
+
+.strip-workbench-strip > span:nth-child(2) {
+    min-width: 0;
+    overflow: hidden;
+}
+
+.strip-workbench-empty[hidden] {
+    display: none !important;
 }
 
 #inspector-print {

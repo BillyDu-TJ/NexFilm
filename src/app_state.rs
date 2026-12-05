@@ -1189,6 +1189,16 @@ pub enum FilmPolarity {
     Positive,
 }
 
+/// Input domain expected by a LUT file. Display sRGB is the v1.3 default;
+/// Cineon Log is encoded from display sRGB immediately before the lookup.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LutDomain {
+    #[default]
+    DisplaySrgb,
+    CineonLog,
+}
+
 impl FilmPolarity {
     pub fn is_positive(self) -> bool {
         self == Self::Positive
@@ -1418,8 +1428,17 @@ impl Default for SprocketParams {
 pub struct LutParams {
     #[serde(default)]
     pub lut_path: Option<String>,
+    /// Stable catalog id such as `builtin:cinema-print/kodak-2383-d60`.
+    #[serde(default)]
+    pub lut_id: Option<String>,
     #[serde(default = "default_lut_opacity")]
     pub lut_opacity: f32,
+    #[serde(default)]
+    pub lut_domain: LutDomain,
+    #[serde(default)]
+    pub print_paper_tint: f32,
+    #[serde(default)]
+    pub print_contrast: f32,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -1454,7 +1473,11 @@ impl Default for LutParams {
     fn default() -> Self {
         Self {
             lut_path: None,
+            lut_id: None,
             lut_opacity: 1.0,
+            lut_domain: LutDomain::DisplaySrgb,
+            print_paper_tint: 0.0,
+            print_contrast: 0.0,
         }
     }
 }
