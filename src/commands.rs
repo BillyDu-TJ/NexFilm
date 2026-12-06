@@ -38,6 +38,7 @@ use crate::core_math::{
     DETAIL_LOCAL_DOWNSCALE, DETAIL_REFERENCE_LONG_EDGE,
 };
 use crate::dng_opcode;
+use crate::lut_catalog::LutStage;
 use crate::persistence::{self, RAW_DECODE_VERSION};
 use crate::pipeline::FilmPipeline;
 use crate::scanner_profile::{
@@ -10059,6 +10060,10 @@ struct ParsedLut {
     is_1d: bool,
     domain_min: [f32; 3],
     domain_max: [f32; 3],
+    /// Pipeline routing slot. Built-in entries take the catalog's stage;
+    /// external files route from the frame's persisted input domain.
+    stage: LutStage,
+    is_builtin: bool,
 }
 
 impl ParsedLut {
@@ -10258,8 +10263,11 @@ fn lut_reference(lut: &crate::app_state::LutParams) -> Option<&str> {
 }
 
 fn parse_lut_reference(reference: &str) -> Result<ParsedLut, String> {
-    let path = crate::lut_catalog::resolve_lut_reference(reference)?;
-    parse_lut(path.to_string_lossy().as_ref())
+    let resolved = crate::lut_catalog::resolve_lut(reference)?;
+    let mut lut = parse_lut(resolved.path.to_string_lossy().as_ref())?;
+    lut.stage = resolved.stage.unwrap_or(LutStage::Look);
+    lut.is_builtin = resolved.stage.is_some();
+    Ok(lut)
 }
 
 fn parse_lut(path: &str) -> Result<ParsedLut, String> {
@@ -10310,6 +10318,8 @@ fn parse_lut(path: &str) -> Result<ParsedLut, String> {
             is_1d: true,
             domain_min: [0.0; 3],
             domain_max: [1.0; 3],
+            stage: LutStage::Look,
+            is_builtin: false,
         });
     }
 
@@ -10447,6 +10457,8 @@ fn parse_lut(path: &str) -> Result<ParsedLut, String> {
         is_1d,
         domain_min,
         domain_max,
+        stage: LutStage::Look,
+        is_builtin: false,
     })
 }
 
@@ -10675,8 +10687,9 @@ mod lut_tests {
     use crate::app_state::{BaseColor, FilmMode, GeometryState, PipelineState, TuningParams};
 
     use super::{
-        apply_print_finish, encode_display_cineon_log, lut_input_for_domain,
-        render_shader_equivalent_core, sample_color_lut, LutDomain, ParsedLut,
+        apply_print_finish, display_srgb_to_linear_unclamped_component,
+        encode_print_cineon_headroom, form_print_lut_display, lut_stage_for_domain, mix_lut_rgb,
+        render_shader_equivalent_core, LutDomain, LutStage, ParsedLut, DENSITY_LUMA_COEFFICIENTS,
     };
 
     #[test]
@@ -10687,6 +10700,8 @@ mod lut_tests {
             is_1d: true,
             domain_min: [0.0; 3],
             domain_max: [1.0; 3],
+            stage: LutStage::Look,
+            is_builtin: false,
         };
 
         let input = [0.2, 0.5, 0.8];
@@ -10712,6 +10727,8 @@ mod lut_tests {
             is_1d: false,
             domain_min: [0.0; 3],
             domain_max: [1.0; 3],
+            stage: LutStage::Look,
+            is_builtin: false,
         };
 
         let input = [0.2, 0.5, 0.8];
@@ -10742,6 +10759,8 @@ mod lut_tests {
             is_1d: false,
             domain_min: [0.0; 3],
             domain_max: [1.0; 3],
+            stage: LutStage::Look,
+            is_builtin: false,
         };
         let input = [0.17, 0.43, 0.91];
         let output = lut.sample(input);
@@ -10771,6 +10790,8 @@ mod lut_tests {
             is_1d: false,
             domain_min: [0.0; 3],
             domain_max: [2.0; 3],
+            stage: LutStage::Look,
+            is_builtin: false,
         };
         let output = lut.sample([1.0, 1.0, 1.0]);
         for channel in output {
@@ -10783,25 +10804,31 @@ mod lut_tests {
     }
 
     #[test]
-    fn cineon_input_and_print_finish_are_bounded() {
-        let black = lut_input_for_domain([0.0; 3], LutDomain::CineonLog);
-        let white = lut_input_for_domain([1.0; 3], LutDomain::CineonLog);
+    fn print_cineon_headroom_and_finish_are_bounded() {
+        let black = encode_print_cineon_headroom([0.0; 3]);
+        let white = encode_print_cineon_headroom([1.0; 3]);
+        let two_stops = encode_print_cineon_headroom([2.0; 3]);
+        let four_stops = encode_print_cineon_headroom([4.0; 3]);
         for channel in 0..3 {
             assert!((black[channel] - 95.0 / 1023.0).abs() < 1e-6);
             assert!((white[channel] - 685.0 / 1023.0).abs() < 1e-6);
-            assert!(encode_display_cineon_log(0.18) > black[channel]);
-            assert!(encode_display_cineon_log(0.18) < white[channel]);
+            assert!(two_stops[channel] > white[channel]);
+            assert!(four_stops[channel] > two_stops[channel]);
+            assert!(four_stops[channel] <= 1.0);
         }
-        let mut previous = encode_display_cineon_log(0.0);
-        for step in 1..=105 {
-            let encoded = encode_display_cineon_log(step as f32 / 1000.0);
+        let mut previous = black[0];
+        for step in 1..=400 {
+            let encoded = encode_print_cineon_headroom([step as f32 / 100.0; 3])[0];
             assert!(
                 encoded > previous,
                 "Cineon encoding is not monotonic at {step}"
             );
             previous = encoded;
         }
-        assert!(encode_display_cineon_log(0.05) > encode_display_cineon_log(0.0));
+        assert!(
+            display_srgb_to_linear_unclamped_component(1.25) > 1.0,
+            "unrolled highlight headroom was clipped before the paper shoulder"
+        );
         let neutral = apply_print_finish([0.5; 3], 0.0, 0.0);
         assert_eq!(neutral, [0.5; 3]);
         let warm = apply_print_finish([0.5; 3], 1.0, 0.0);
@@ -10814,17 +10841,144 @@ mod lut_tests {
 
     #[test]
     fn lut_opacity_is_a_real_zero_to_one_mix() {
+        let full = mix_lut_rgb([0.5; 3], [0.0; 3], 1.0);
+        assert_eq!(full, [0.0; 3]);
+        let half = mix_lut_rgb([0.5; 3], [0.0; 3], 0.5);
+        assert_eq!(half, [0.25; 3]);
+    }
+
+    #[test]
+    fn external_domain_routes_to_the_declared_stage() {
+        assert_eq!(lut_stage_for_domain(LutDomain::CineonLog), LutStage::Print);
+        assert_eq!(lut_stage_for_domain(LutDomain::DisplaySrgb), LutStage::Look);
+    }
+
+    #[test]
+    fn print_fork_keeps_headroom_and_bw_neutral() {
+        let mut rgba = Vec::with_capacity(2 * 2 * 2 * 4);
+        for blue in 0..=1 {
+            for green in 0..=1 {
+                for red in 0..=1 {
+                    rgba.extend_from_slice(&[red as f32, green as f32, blue as f32, 1.0]);
+                }
+            }
+        }
         let lut = ParsedLut {
             size: 2,
-            rgba: vec![0.0; 2 * 2 * 2 * 4],
+            rgba,
             is_1d: false,
             domain_min: [0.0; 3],
             domain_max: [1.0; 3],
+            stage: LutStage::Print,
+            is_builtin: true,
         };
-        let full = sample_color_lut(&lut, [0.5; 3], LutDomain::DisplaySrgb, 1.0, 0.0, 0.0);
-        assert_eq!(full, [0.0; 3]);
-        let half = sample_color_lut(&lut, [0.5; 3], LutDomain::DisplaySrgb, 0.5, 0.0, 0.0);
-        assert_eq!(half, [0.25; 3]);
+        let headroom_code = encode_print_cineon_headroom([2.0; 3]);
+        for channel in 0..3 {
+            assert!(headroom_code[channel] > 685.0 / 1023.0);
+        }
+        let formed = form_print_lut_display(
+            &lut,
+            [2.0; 3],
+            [0.9; 3],
+            1.0,
+            true,
+            false,
+            false,
+            DENSITY_LUMA_COEFFICIENTS,
+            1.0,
+            0.0,
+            0.0,
+        );
+        // The identity cube returns the Cineon code itself, so a two-stop
+        // highlight must stay above the nominal 685 white code.
+        for channel in 0..3 {
+            assert!(formed[channel] > 685.0 / 1023.0, "{formed:?}");
+        }
+        let bw = form_print_lut_display(
+            &lut,
+            [0.2, 0.3, 0.4],
+            [0.5; 3],
+            1.0,
+            false,
+            false,
+            true,
+            DENSITY_LUMA_COEFFICIENTS,
+            1.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!(bw[0], bw[1]);
+        assert_eq!(bw[1], bw[2]);
+        let clamped = super::apply_camera_display_gamma([1.25; 3], 1.0 / 2.2);
+        let unclamped = super::apply_camera_display_gamma_unclamped([1.25; 3], 1.0 / 2.2);
+        assert!(unclamped[0] > clamped[0]);
+    }
+
+    #[test]
+    fn legacy_absolute_builtin_path_routes_to_the_print_fork() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("luts");
+        crate::lut_catalog::initialize(root.clone());
+        let reference = root
+            .join("Kodak 2383.cube.gz")
+            .to_string_lossy()
+            .to_string();
+        let resolved = crate::lut_catalog::resolve_lut(&reference).unwrap();
+        assert_eq!(resolved.stage, Some(LutStage::Print));
+
+        let lut = super::parse_lut_reference(&reference).unwrap();
+        assert!(
+            lut.is_builtin,
+            "an existing bundled path must stay built-in"
+        );
+        assert_eq!(lut.stage, LutStage::Print);
+
+        let mut params = TuningParams::default();
+        params.film_mode = FilmMode::Color;
+        params.inversion_enabled = true;
+        params.density.gamma = 1.0;
+        params.lut.lut_opacity = 1.0;
+        params.lut.print_paper_tint = 1.0;
+        // The historical archive was rendered before the manifest stage was
+        // introduced, so its persisted domain may still say Display sRGB.
+        params.lut.lut_domain = LutDomain::DisplaySrgb;
+        params.lut.lut_path = Some(reference);
+
+        let render = |lut: Option<&ParsedLut>| {
+            render_shader_equivalent_core(
+                1,
+                1,
+                |_| Some([0.18; 3]),
+                &params,
+                &GeometryState::default(),
+                &BaseColor::default(),
+                &PipelineState::default(),
+                lut,
+            )
+            .get_pixel(0, 0)
+            .0
+        };
+        let without = render(None);
+        let via_builtin = render(Some(&lut));
+        let mut look_lut = lut.clone();
+        look_lut.is_builtin = false;
+        look_lut.stage = LutStage::Look;
+        let via_look = render(Some(&look_lut));
+        assert_ne!(via_builtin, without);
+        // Paper Base Tint is applied only in the print fork. A misrouted
+        // path (look slot) would leave it out, so the red/green ratio must be
+        // warmer through the built-in route.
+        assert!(
+            (via_builtin[0] as f32 / via_builtin[1] as f32)
+                > (via_look[0] as f32 / via_look[1] as f32) + 1e-3,
+            "print tint did not reach the built-in path: builtin={via_builtin:?} look={via_look:?}"
+        );
+        assert!(
+            (via_builtin[2] as f32 / via_builtin[1] as f32)
+                < (via_look[2] as f32 / via_look[1] as f32) - 1e-3,
+            "print tint did not cool the blue channel: builtin={via_builtin:?} look={via_look:?}"
+        );
     }
 
     #[test]
@@ -10843,6 +10997,8 @@ mod lut_tests {
             is_1d: false,
             domain_min: [0.0; 3],
             domain_max: [1.0; 3],
+            stage: LutStage::Print,
+            is_builtin: true,
         };
         let mut params = TuningParams::default();
         params.film_mode = FilmMode::BW;
@@ -10879,6 +11035,139 @@ mod lut_tests {
         let frontend = include_str!("../ui/main.js");
         assert!(frontend.contains("texelFetch(u_lut3d"));
         assert!(frontend.contains("vec3 sampleTetrahedralLut3D"));
+    }
+
+    /// Writes the print-fork/look-slot reference values consumed by
+    /// `scripts/verify-lut-parity.cjs`. The browser harness pushes the same
+    /// analytic cube and case inputs through the real WebGL shader functions
+    /// and both engines must agree within 1e-5.
+    #[test]
+    fn print_fork_parity_fixture() {
+        let size = 5usize;
+        let mut rgba = Vec::with_capacity(size * size * size * 4);
+        for blue in 0..size {
+            for green in 0..size {
+                for red in 0..size {
+                    let r = red as f32 / (size - 1) as f32;
+                    let g = green as f32 / (size - 1) as f32;
+                    let b = blue as f32 / (size - 1) as f32;
+                    rgba.extend_from_slice(&[
+                        0.03 + 0.72 * r * r + 0.18 * g + 0.07 * b,
+                        0.02 + 0.12 * r + 0.76 * g + 0.08 * b * b,
+                        0.04 + 0.08 * r + 0.16 * g + 0.7 * b,
+                        1.0,
+                    ]);
+                }
+            }
+        }
+        let lut = ParsedLut {
+            size,
+            rgba: rgba.clone(),
+            is_1d: false,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+            stage: LutStage::Print,
+            is_builtin: true,
+        };
+
+        let luma_of = |rgb: [f32; 3]| {
+            rgb.iter()
+                .zip(DENSITY_LUMA_COEFFICIENTS)
+                .map(|(value, coefficient)| value * coefficient)
+                .sum::<f32>()
+        };
+        let works = [
+            [0.05, 0.18, 0.40],
+            [0.18, 0.18, 0.18],
+            [1.00, 0.70, 0.50],
+            [2.00, 1.40, 0.90],
+            [4.00, 3.00, 2.00],
+        ];
+        let finishes = [(0.0, 0.0), (0.7, 0.6), (-0.5, -0.3)];
+        let mut cases = Vec::new();
+        for work in works {
+            for is_positive in [false, true] {
+                for camera_native in [false, true] {
+                    for is_bw in [false, true] {
+                        for gamma in [1.0f32, 2.2] {
+                            for &(tint, contrast) in &finishes {
+                                for opacity in [1.0f32, 0.35] {
+                                    let base = if is_bw {
+                                        [luma_of(work); 3]
+                                    } else {
+                                        work.map(|value| value.clamp(0.0, 1.0).powf(1.0 / gamma))
+                                    };
+                                    let output = form_print_lut_display(
+                                        &lut,
+                                        work,
+                                        base,
+                                        1.0 / gamma,
+                                        is_positive,
+                                        camera_native,
+                                        is_bw,
+                                        DENSITY_LUMA_COEFFICIENTS,
+                                        opacity,
+                                        tint,
+                                        contrast,
+                                    );
+                                    cases.push(serde_json::json!({
+                                        "stage": "print",
+                                        "work": work,
+                                        "base_display": base,
+                                        "inv_gamma": 1.0 / gamma,
+                                        "is_positive": is_positive,
+                                        "camera_native": camera_native,
+                                        "is_bw": is_bw,
+                                        "opacity": opacity,
+                                        "tint": tint,
+                                        "contrast": contrast,
+                                        "output": output,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for baseline in [
+            [0.10f32, 0.35, 0.80],
+            [0.45, 0.50, 0.55],
+            [1.20, 0.10, 0.95],
+        ] {
+            for opacity in [1.0f32, 0.4] {
+                let mapped = lut.sample(baseline.map(|value| value.clamp(0.0, 1.0)));
+                let output = mix_lut_rgb(baseline, mapped, opacity);
+                cases.push(serde_json::json!({
+                    "stage": "look",
+                    "baseline": baseline,
+                    "opacity": opacity,
+                    "output": output,
+                }));
+            }
+        }
+
+        let headroom_two = encode_print_cineon_headroom([2.0; 3])[0];
+        let headroom_four = encode_print_cineon_headroom([4.0; 3])[0];
+        assert!((headroom_two - 0.757_188_35).abs() < 2e-6, "{headroom_two}");
+        assert!(
+            (headroom_four - 0.845_120_81).abs() < 2e-6,
+            "{headroom_four}"
+        );
+
+        let fixture = serde_json::json!({
+            "lut": {"size": size, "rgba": rgba},
+            "cases": cases,
+        });
+        let output_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("lut-parity");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::write(
+            output_root.join("rust-print-fork.json"),
+            serde_json::to_string(&fixture).unwrap(),
+        )
+        .unwrap();
     }
 }
 
@@ -16164,8 +16453,9 @@ fn encode_linear_display_srgb(linear: [f32; 3], gamma: f32) -> [f32; 3] {
     crate::color_science::encode_linear_rgb(gamma_adjusted, ColorSpaceId::SRgb)
 }
 
-fn display_srgb_to_linear_component(value: f32) -> f32 {
-    let value = value.clamp(0.0, 1.0);
+/// Continuous inverse sRGB. The extension above 1.0 lets unrolled negative
+/// highlights carry real headroom into the Cineon print encoder.
+fn display_srgb_to_linear_unclamped_component(value: f32) -> f32 {
     if value <= 0.04045 {
         value / 12.92
     } else {
@@ -16173,21 +16463,31 @@ fn display_srgb_to_linear_component(value: f32) -> f32 {
     }
 }
 
-/// Standard 10-bit Cineon-style log code normalized to 0..1. The 95..685 code
-/// range is exposed as the declared LUT input domain and clipped at both ends.
-fn encode_display_cineon_log(value: f32) -> f32 {
-    let linear = display_srgb_to_linear_component(value);
+/// Standard 10-bit Cineon-style log code normalized to 0..1, with the upper
+/// clamp at 1.0: linear light above nominal white belongs in the 685..1023
+/// print shoulder instead of being clipped before the paper can roll it off.
+fn encode_print_cineon_headroom(linear: [f32; 3]) -> [f32; 3] {
     let offset = 10.0f32.powf((95.0 - 685.0) / 300.0);
-    let scaled = linear * (1.0 - offset) + offset;
-    let code = 685.0 + 300.0 * scaled.log10();
-    (code / 1023.0).clamp(95.0 / 1023.0, 685.0 / 1023.0)
+    linear.map(|value| {
+        let scaled = value.max(0.0) * (1.0 - offset) + offset;
+        let code = 685.0 + 300.0 * scaled.log10();
+        (code / 1023.0).clamp(95.0 / 1023.0, 1.0)
+    })
 }
 
-fn lut_input_for_domain(rgb: [f32; 3], domain: LutDomain) -> [f32; 3] {
+/// External custom LUTs have no catalog stage, so their declared input domain
+/// decides the routing slot: industrial Cineon print LUTs join the front print
+/// fork, display-sRGB looks join the end-of-pipeline slot.
+fn lut_stage_for_domain(domain: LutDomain) -> LutStage {
     match domain {
-        LutDomain::DisplaySrgb => rgb.map(|value| value.clamp(0.0, 1.0)),
-        LutDomain::CineonLog => rgb.map(encode_display_cineon_log),
+        LutDomain::CineonLog => LutStage::Print,
+        LutDomain::DisplaySrgb => LutStage::Look,
     }
+}
+
+fn mix_lut_rgb(baseline: [f32; 3], mapped: [f32; 3], opacity: f32) -> [f32; 3] {
+    let opacity = opacity.clamp(0.0, 1.0);
+    [0, 1, 2].map(|channel| baseline[channel] + (mapped[channel] - baseline[channel]) * opacity)
 }
 
 fn smoothstep_display(value: f32) -> f32 {
@@ -16213,19 +16513,59 @@ fn apply_print_finish(rgb: [f32; 3], paper_tint: f32, print_contrast: f32) -> [f
     ]
 }
 
-fn sample_color_lut(
+/// The print fork feeds the paper's Cineon code and returns the formed display
+/// signal before Tone Curves. `work` is the linear display-light signal after
+/// exposure, highlight shaping and the positive-to-display matrix.
+#[allow(clippy::too_many_arguments)]
+fn form_print_lut_display(
     lut: &ParsedLut,
-    baseline: [f32; 3],
-    domain: LutDomain,
+    work: [f32; 3],
+    base_display: [f32; 3],
+    inv_gamma: f32,
+    is_positive: bool,
+    camera_native_display: bool,
+    is_bw: bool,
+    luma_coefficients: [f32; 3],
     opacity: f32,
     paper_tint: f32,
     print_contrast: f32,
 ) -> [f32; 3] {
-    let mapped = lut.sample(lut_input_for_domain(baseline, domain));
-    let mixed = [0, 1, 2].map(|channel| {
-        baseline[channel] + (mapped[channel] - baseline[channel]) * opacity.clamp(0.0, 1.0)
-    });
-    apply_print_finish(mixed, paper_tint, print_contrast)
+    let print_linear = if is_positive {
+        let gamma_adjusted = work.map(|value| value.max(0.0).powf(inv_gamma));
+        if is_bw {
+            let luma = gamma_adjusted
+                .iter()
+                .zip(luma_coefficients)
+                .map(|(value, coefficient)| value * coefficient)
+                .sum::<f32>();
+            [luma; 3]
+        } else {
+            gamma_adjusted
+        }
+    } else {
+        let unrolled = if camera_native_display {
+            apply_camera_display_gamma_unclamped(work, inv_gamma)
+        } else {
+            work.map(|value| value.max(0.0).powf(inv_gamma))
+        };
+        let unrolled = if is_bw {
+            let luma = unrolled
+                .iter()
+                .zip(luma_coefficients)
+                .map(|(value, coefficient)| value * coefficient)
+                .sum::<f32>();
+            [luma; 3]
+        } else {
+            unrolled
+        };
+        unrolled.map(display_srgb_to_linear_unclamped_component)
+    };
+    let print_display = lut.sample(encode_print_cineon_headroom(print_linear));
+    apply_print_finish(
+        mix_lut_rgb(base_display, print_display, opacity),
+        paper_tint,
+        print_contrast,
+    )
 }
 
 /// Keep the normalized positive's channel ratio through the camera matrix's
@@ -16256,6 +16596,23 @@ fn apply_camera_display_gamma(rgb: [f32; 3], inv_gamma: f32) -> [f32; 3] {
         let y0 = CAMERA_DISPLAY_GAMMA_TOE.powf(inv_gamma);
         // The cubic's bracket satisfies F(1) = 1 and F'(1) = inv_gamma - 1,
         // so the toe meets pow(x, inv_gamma) with value and slope at the knee.
+        y0 * t * (0.25 * (1.0 - t) * (1.0 - t) + t * (3.0 - 2.0 * t) + inv_gamma * t * (t - 1.0))
+    })
+}
+
+/// The print fork's camera-native gamma. It matches
+/// `apply_camera_display_gamma` below the knee, but never clamps the input at
+/// 1.0: a >1.0 linear highlight must survive into the Cineon print shoulder.
+fn apply_camera_display_gamma_unclamped(rgb: [f32; 3], inv_gamma: f32) -> [f32; 3] {
+    rgb.map(|value| {
+        if value >= CAMERA_DISPLAY_GAMMA_TOE {
+            return value.max(0.0).powf(inv_gamma);
+        }
+        if value <= 0.0 {
+            return 0.0;
+        }
+        let t = value / CAMERA_DISPLAY_GAMMA_TOE;
+        let y0 = CAMERA_DISPLAY_GAMMA_TOE.powf(inv_gamma);
         y0 * t * (0.25 * (1.0 - t) * (1.0 - t) + t * (3.0 - 2.0 * t) + inv_gamma * t * (t - 1.0))
     })
 }
@@ -16583,12 +16940,21 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 && params.film_mode == FilmMode::Color
                 && camera_native_matrix.is_some()
                 && apply_camera_rolloff;
+            let lut_stage = lut.map(|parsed| {
+                if parsed.is_builtin {
+                    parsed.stage
+                } else {
+                    lut_stage_for_domain(params.lut.lut_domain)
+                }
+            });
+            let has_print_lut = lut_stage == Some(LutStage::Print);
+            let is_bw = params.film_mode == FilmMode::BW;
             let display_linear = if camera_native_display {
                 rolloff_camera_display_rgb(positive_linear)
             } else {
                 positive_linear.map(|value| value.clamp(0.0, 1.0))
             };
-            let normalized = if positive_frame {
+            let base_display = if positive_frame {
                 encode_linear_display_srgb(display_linear, params.density.gamma)
             } else if legacy_compatibility {
                 positive_linear
@@ -16600,6 +16966,37 @@ fn render_shader_equivalent_core_with_camera_rolloff(
             } else {
                 display_linear.map(|value| value.powf(inv_gamma))
             };
+            // B&W joins the print fork as a neutral grey base. Without a
+            // print LUT the original post-gamma neutralization below keeps the
+            // no-LUT render bit-compatible; with a print LUT the paper base
+            // tint must survive, so the extra neutralization is skipped.
+            let base_display = if is_bw {
+                let luma = base_display
+                    .iter()
+                    .zip(luma_coefficients)
+                    .map(|(value, coefficient)| value * coefficient)
+                    .sum();
+                [luma; 3]
+            } else {
+                base_display
+            };
+            let formed = if has_print_lut {
+                form_print_lut_display(
+                    lut.expect("print stage implies a parsed LUT"),
+                    positive_linear,
+                    base_display,
+                    inv_gamma,
+                    positive_frame,
+                    camera_native_display,
+                    is_bw,
+                    luma_coefficients,
+                    lut_opacity,
+                    params.lut.print_paper_tint,
+                    params.lut.print_contrast,
+                )
+            } else {
+                base_display
+            };
             let (saturation, temperature, tint) = if params.film_mode == FilmMode::Color {
                 (
                     params.tone.saturation,
@@ -16609,14 +17006,14 @@ fn render_shader_equivalent_core_with_camera_rolloff(
             } else {
                 (0.0, 0.0, 0.0)
             };
-            let normalized = tone_curves.apply(normalized);
+            let curved = tone_curves.apply(formed);
             let post_gamma_highlights = if modern_pipeline {
                 0.0
             } else {
                 params.tone.highlights
             };
             let baseline = apply_post_gamma_adjustments_with_luma(
-                normalized,
+                curved,
                 post_gamma_highlights,
                 params.tone.shadows,
                 params.tone.contrast,
@@ -16625,7 +17022,7 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 tint,
                 luma_coefficients,
             );
-            let baseline = if params.film_mode == FilmMode::BW {
+            let baseline = if is_bw && !has_print_lut {
                 let luma = baseline
                     .iter()
                     .zip(luma_coefficients)
@@ -16635,15 +17032,11 @@ fn render_shader_equivalent_core_with_camera_rolloff(
             } else {
                 baseline
             };
-            let mut rendered = if let Some(lut) = lut {
-                sample_color_lut(
-                    lut,
-                    baseline,
-                    params.lut.lut_domain,
-                    lut_opacity,
-                    params.lut.print_paper_tint,
-                    params.lut.print_contrast,
-                )
+            let mut rendered = if lut_stage == Some(LutStage::Look) {
+                let mapped = lut
+                    .expect("look stage implies a parsed LUT")
+                    .sample(baseline.map(|value| value.clamp(0.0, 1.0)));
+                mix_lut_rgb(baseline, mapped, lut_opacity)
             } else {
                 baseline
             };
@@ -17264,6 +17657,25 @@ mod lut_asset_tests {
         rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722
     }
 
+    fn linear_cineon_code(linear: f32) -> f32 {
+        let offset = 10.0f32.powf((95.0 - 685.0) / 300.0);
+        let scaled = linear * (1.0 - offset) + offset;
+        ((685.0 + 300.0 * scaled.log10()) / 1023.0).clamp(95.0 / 1023.0, 1.0)
+    }
+
+    fn display_cineon_code(value: f32) -> f32 {
+        let linear = if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        };
+        linear_cineon_code(linear)
+    }
+
+    fn print_lut_sample(lut: &super::ParsedLut, rgb: [f32; 3]) -> [f32; 3] {
+        lut.sample(rgb.map(display_cineon_code))
+    }
+
     #[test]
     fn bundled_lut_catalog_is_complete_and_endpoint_safe() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -17293,6 +17705,21 @@ mod lut_asset_tests {
         for entry in entries {
             let id = entry["id"].as_str().unwrap();
             let file = entry["file"].as_str().unwrap();
+            let category = entry["category"].as_str().unwrap();
+            let expected_stage = match category {
+                "color-print" | "cinema-print" | "bw-paper" => "print",
+                _ => "look",
+            };
+            assert_eq!(entry["stage"].as_str().unwrap(), expected_stage, "{id}");
+            assert_eq!(
+                entry["default_domain"].as_str().unwrap(),
+                if expected_stage == "print" {
+                    "cineon_log"
+                } else {
+                    "display_srgb"
+                },
+                "{id} has a wrong default domain"
+            );
             assert!(ids.insert(id.to_string()), "duplicate LUT id {id}");
             assert!(id.starts_with("builtin:"));
             assert!(matches!(
@@ -17310,45 +17737,84 @@ mod lut_asset_tests {
             let lut = parse_lut(path.to_string_lossy().as_ref()).unwrap();
             assert_eq!(lut.size, 33, "{file} is not 33^3");
             assert!(!lut.is_1d, "{file} is still a 1D LUT");
-            let black = lut.sample([0.0; 3]);
-            let white = lut.sample([1.0; 3]);
-            assert!(
-                black.iter().all(|value| *value <= 0.10),
-                "{file} lifts black too far: {black:?}"
-            );
-            assert!(
-                white.iter().all(|value| (0.65..=1.02).contains(value)),
-                "{file} has an unreasonable white point: {white:?}"
-            );
-            let mut previous = [f32::NEG_INFINITY; 3];
-            for step in 0..=64 {
-                let value = step as f32 / 64.0;
-                let output = lut.sample([value; 3]);
-                for channel in 0..3 {
+            if expected_stage == "print" {
+                let black = lut.sample([95.0 / 1023.0; 3]);
+                let white = lut.sample([685.0 / 1023.0; 3]);
+                assert!(
+                    luma(black) <= 0.06,
+                    "{file} lifts the paper black too far: {black:?}"
+                );
+                assert!(
+                    luma(white) >= 0.90,
+                    "{file} never reaches a printable white: {white:?}"
+                );
+                let mut previous = [f32::NEG_INFINITY; 3];
+                for step in 0..=64 {
+                    let value = 95.0 / 1023.0 + (step as f32 / 64.0) * ((685.0 - 95.0) / 1023.0);
+                    let output = lut.sample([value; 3]);
+                    for channel in 0..3 {
+                        assert!(
+                            output[channel] + 1.0e-6 >= previous[channel],
+                            "{file} has a non-monotonic print gray axis at {value}: {output:?}"
+                        );
+                    }
+                    previous = output;
+                }
+                for linear in [2.0f32, 4.0] {
+                    let output = lut.sample([linear_cineon_code(linear); 3]);
                     assert!(
-                        output[channel] + 1.0e-6 >= previous[channel],
-                        "{file} has a non-monotonic gray axis at {value}: {output:?}"
+                        output.iter().all(|value| *value < 0.999999),
+                        "{file} hard-clips the {linear}x highlight shoulder: {output:?}"
                     );
                 }
-                previous = output;
+                let middle = print_lut_sample(&lut, [0.4614; 3]);
+                assert!(
+                    (0.42..=0.52).contains(&luma(middle)),
+                    "{file} moves the Cineon mid grey to {}",
+                    luma(middle)
+                );
+            } else {
+                let black = lut.sample([0.0; 3]);
+                let white = lut.sample([1.0; 3]);
+                assert!(
+                    black.iter().all(|value| *value <= 0.10),
+                    "{file} lifts black too far: {black:?}"
+                );
+                assert!(
+                    white.iter().all(|value| (0.65..=1.02).contains(value)),
+                    "{file} has an unreasonable white point: {white:?}"
+                );
+                let mut previous = [f32::NEG_INFINITY; 3];
+                for step in 0..=64 {
+                    let value = step as f32 / 64.0;
+                    let output = lut.sample([value; 3]);
+                    for channel in 0..3 {
+                        assert!(
+                            output[channel] + 1.0e-6 >= previous[channel],
+                            "{file} has a non-monotonic gray axis at {value}: {output:?}"
+                        );
+                    }
+                    previous = output;
+                }
+                let middle = lut.sample([0.5; 3]);
+                assert!(
+                    (0.42..=0.86).contains(&luma(middle)),
+                    "{file} shifts perceptual mid-grey to {}",
+                    luma(middle)
+                );
             }
-            let middle = lut.sample([0.5; 3]);
-            assert!(
-                (0.42..=0.86).contains(&luma(middle)),
-                "{file} shifts perceptual mid-grey to {}",
-                luma(middle)
-            );
-            if entry["category"].as_str() == Some("bw-paper") {
-                bw_grades.push((lut.sample([0.25; 3]), lut.sample([0.75; 3])));
-            }
-            if entry["category"].as_str() == Some("bw-paper") {
+            if expected_stage == "print" && category == "bw-paper" {
+                bw_grades.push((
+                    lut.sample([300.0 / 1023.0; 3]),
+                    lut.sample([600.0 / 1023.0; 3]),
+                ));
                 for (label, input) in [
                     ("red", [1.0, 0.0, 0.0]),
                     ("green", [0.0, 1.0, 0.0]),
                     ("blue", [0.0, 0.0, 1.0]),
                     ("sky", [0.35, 0.58, 0.86]),
                 ] {
-                    let output = lut.sample(input);
+                    let output = print_lut_sample(&lut, input);
                     let spread = output.iter().copied().fold(f32::NEG_INFINITY, f32::max)
                         - output.iter().copied().fold(f32::INFINITY, f32::min);
                     assert!(
@@ -17364,12 +17830,19 @@ mod lut_asset_tests {
                     | "builtin:stylized/kodak-portra-400"
                     | "builtin:stylized/fujifilm-fp-100c"
             ) {
+                let sample = |rgb: [f32; 3]| {
+                    if expected_stage == "print" {
+                        print_lut_sample(&lut, rgb)
+                    } else {
+                        lut.sample(rgb)
+                    }
+                };
                 style_samples.insert(
                     id.to_string(),
                     [
-                        lut.sample([0.86, 0.66, 0.56]),
-                        lut.sample([0.36, 0.62, 0.86]),
-                        lut.sample([0.16, 0.14, 0.17]),
+                        sample([0.86, 0.66, 0.56]),
+                        sample([0.36, 0.62, 0.86]),
+                        sample([0.16, 0.14, 0.17]),
                     ],
                 );
             }

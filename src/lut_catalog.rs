@@ -35,9 +35,33 @@ struct LutManifestEntry {
     file: String,
     #[serde(default)]
     default_domain: LutDomain,
+    /// Pipeline routing slot. `print` LUTs run in the front Cineon fork before
+    /// Tone Curves; `look` LUTs run at the display-sRGB end of the pipeline.
+    #[serde(default)]
+    stage: LutStage,
     license: String,
     #[serde(default)]
     source: String,
+}
+
+/// Where a LUT participates in the rendering pipeline.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LutStage {
+    /// Print paper / cinema print film, fed by the Cineon Log front fork.
+    Print,
+    /// Creative display-sRGB look, applied at the end of the pipeline.
+    #[default]
+    Look,
+}
+
+impl LutStage {
+    pub fn from_category(category: &str) -> Self {
+        match category {
+            "color-print" | "cinema-print" | "bw-paper" => Self::Print,
+            _ => Self::Look,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -49,6 +73,7 @@ pub struct BuiltinLutEntry {
     pub name_en: String,
     pub name_zh: String,
     pub path: String,
+    pub stage: LutStage,
     pub default_domain: LutDomain,
     pub license: String,
     pub source: String,
@@ -156,6 +181,24 @@ pub fn builtin_lut_entries(root: &Path) -> Result<Vec<BuiltinLutEntry>, String> 
         if lut.license.trim().is_empty() {
             return Err(format!("LUT {} has no license record", lut.id));
         }
+        let stage = lut.stage;
+        let default_stage = LutStage::from_category(&lut.category);
+        if stage != default_stage {
+            return Err(format!(
+                "LUT {} declares stage {:?} but category {} routes to {:?}",
+                lut.id, stage, lut.category, default_stage
+            ));
+        }
+        let expected_domain = match stage {
+            LutStage::Print => LutDomain::CineonLog,
+            LutStage::Look => LutDomain::DisplaySrgb,
+        };
+        if lut.default_domain != expected_domain {
+            return Err(format!(
+                "LUT {} stage {:?} requires input domain {:?}, found {:?}",
+                lut.id, stage, expected_domain, lut.default_domain
+            ));
+        }
         let path = safe_bundled_file(root, &lut.file)?;
         entries.push(BuiltinLutEntry {
             id: lut.id,
@@ -165,6 +208,7 @@ pub fn builtin_lut_entries(root: &Path) -> Result<Vec<BuiltinLutEntry>, String> 
             name_en: lut.name_en,
             name_zh: lut.name_zh,
             path: path.to_string_lossy().to_string(),
+            stage,
             default_domain: lut.default_domain,
             license: lut.license,
             source: lut.source,
@@ -173,7 +217,15 @@ pub fn builtin_lut_entries(root: &Path) -> Result<Vec<BuiltinLutEntry>, String> 
     Ok(entries)
 }
 
-fn resolve_lut_reference_in_root(root: &Path, reference: &str) -> Result<PathBuf, String> {
+/// A resolved LUT plus its catalog-declared pipeline stage when the reference
+/// is a built-in entry (directly or through an old installation file path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLut {
+    pub path: PathBuf,
+    pub stage: Option<LutStage>,
+}
+
+fn resolve_lut_reference_in_root(root: &Path, reference: &str) -> Result<ResolvedLut, String> {
     let reference = reference.trim();
     if reference.is_empty() {
         return Err("LUT path is empty".to_string());
@@ -183,12 +235,16 @@ fn resolve_lut_reference_in_root(root: &Path, reference: &str) -> Result<PathBuf
         return entries
             .into_iter()
             .find(|entry| entry.id == reference)
-            .map(|entry| PathBuf::from(entry.path))
+            .map(|entry| ResolvedLut {
+                path: PathBuf::from(entry.path),
+                stage: Some(entry.stage),
+            })
             .ok_or_else(|| format!("Unknown built-in LUT id: {reference}"));
     }
     let path = PathBuf::from(reference);
     if path.is_file() {
-        return Ok(path);
+        let stage = stage_for_existing_builtin_path(root, &path)?;
+        return Ok(ResolvedLut { path, stage });
     }
     let file_name = reference.replace('\\', "/");
     let file_name = file_name.rsplit('/').next().unwrap_or_default();
@@ -207,7 +263,10 @@ fn resolve_lut_reference_in_root(root: &Path, reference: &str) -> Result<PathBuf
         })
         .collect::<Vec<_>>();
     match matches.as_slice() {
-        [entry] => Ok(PathBuf::from(&entry.path)),
+        [entry] => Ok(ResolvedLut {
+            path: PathBuf::from(&entry.path),
+            stage: Some(entry.stage),
+        }),
         [] => Err(format!("LUT file was not found: {reference}")),
         _ => Err(format!(
             "LUT path {reference} matches more than one built-in file"
@@ -215,18 +274,72 @@ fn resolve_lut_reference_in_root(root: &Path, reference: &str) -> Result<PathBuf
     }
 }
 
-pub fn resolve_lut_reference(reference: &str) -> Result<PathBuf, String> {
+fn normalized_path_key(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+/// A historical archive may store the absolute path of a file that is also a
+/// bundled catalog entry (for example `C:\App\assets\luts\Kodak 2383.cube.gz`).
+/// Those references must keep their catalog stage even though they are not
+/// written as `builtin:` ids; only genuinely external files fall back to the
+/// persisted input domain.
+fn stage_for_existing_builtin_path(root: &Path, path: &Path) -> Result<Option<LutStage>, String> {
+    let entries = builtin_lut_entries(root)?;
+    if let Ok(canonical) = path.canonicalize() {
+        for entry in &entries {
+            if let Ok(entry_path) = Path::new(&entry.path).canonicalize() {
+                if entry_path == canonical {
+                    return Ok(Some(entry.stage));
+                }
+            }
+        }
+    }
+    let key = normalized_path_key(path);
+    let root_key = format!("{}/", normalized_path_key(root).trim_end_matches('/'));
+    if key.starts_with(&root_key) {
+        if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            let wanted = comparable_lut_filename(name);
+            let matches = entries
+                .iter()
+                .filter(|entry| {
+                    Path::new(&entry.path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| comparable_lut_filename(name) == wanted)
+                })
+                .collect::<Vec<_>>();
+            if let [entry] = matches.as_slice() {
+                return Ok(Some(entry.stage));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn resolve_lut(reference: &str) -> Result<ResolvedLut, String> {
     let reference = reference.trim();
     if reference.is_empty() {
         return Err("LUT path is empty".to_string());
     }
-    if !reference.starts_with("builtin:") && Path::new(reference).is_file() {
-        return Ok(PathBuf::from(reference));
-    }
-    let root = manifest_root().ok_or_else(|| {
-        "The built-in LUT catalog is unavailable (manifest.json was not found)".to_string()
-    })?;
+    let root = match manifest_root() {
+        Some(root) => root,
+        None if !reference.starts_with("builtin:") && Path::new(reference).is_file() => {
+            return Ok(ResolvedLut {
+                path: PathBuf::from(reference),
+                stage: None,
+            });
+        }
+        None => {
+            return Err(
+                "The built-in LUT catalog is unavailable (manifest.json was not found)".to_string(),
+            );
+        }
+    };
     resolve_lut_reference_in_root(&root, reference)
+}
+
+pub fn resolve_lut_reference(reference: &str) -> Result<PathBuf, String> {
+    resolve_lut(reference).map(|resolved| resolved.path)
 }
 
 #[cfg(test)]
@@ -275,7 +388,67 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, "builtin:test/identity");
         assert_eq!(entries[0].category_name_en, "Test");
+        assert_eq!(entries[0].stage, LutStage::Look);
         assert!(entries[0].path.ends_with("identity.cube"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn catalog_routes_print_categories_to_the_cineon_print_stage() {
+        let root = temp_catalog("stage-print", "Print.cube");
+        let manifest = std::fs::read_to_string(root.join("manifest.json"))
+            .unwrap()
+            .replace("builtin:test/identity", "builtin:cinema-print/test-print")
+            .replace("\"id\":\"test\"", "\"id\":\"cinema-print\"")
+            .replace("\"category\":\"test\"", "\"category\":\"cinema-print\"")
+            .replace(
+                "\"default_domain\":\"display_srgb\"",
+                "\"stage\":\"print\",\"default_domain\":\"cineon_log\"",
+            );
+        std::fs::write(root.join("manifest.json"), manifest).unwrap();
+        let entries = builtin_lut_entries(&root).unwrap();
+        assert_eq!(entries[0].stage, LutStage::Print);
+        assert_eq!(entries[0].default_domain, LutDomain::CineonLog);
+        let resolved =
+            resolve_lut_reference_in_root(&root, "builtin:cinema-print/test-print").unwrap();
+        assert_eq!(resolved.stage, Some(LutStage::Print));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn catalog_rejects_a_stage_that_contradicts_its_category() {
+        let root = temp_catalog("stage-mismatch", "Print.cube");
+        let manifest = std::fs::read_to_string(root.join("manifest.json"))
+            .unwrap()
+            .replace("builtin:test/identity", "builtin:cinema-print/test-print")
+            .replace("\"id\":\"test\"", "\"id\":\"cinema-print\"")
+            .replace("\"category\":\"test\"", "\"category\":\"cinema-print\"");
+        std::fs::write(root.join("manifest.json"), manifest).unwrap();
+        let error = builtin_lut_entries(&root).unwrap_err();
+        assert!(error.contains("routes to"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn existing_builtin_absolute_path_keeps_its_catalog_stage() {
+        let root = temp_catalog("stage-existing", "Kodak 2383.cube.gz");
+        let manifest = std::fs::read_to_string(root.join("manifest.json"))
+            .unwrap()
+            .replace(
+                "builtin:test/identity",
+                "builtin:cinema-print/kodak-2383-d60",
+            )
+            .replace("\"id\":\"test\"", "\"id\":\"cinema-print\"")
+            .replace("\"category\":\"test\"", "\"category\":\"cinema-print\"")
+            .replace(
+                "\"default_domain\":\"display_srgb\"",
+                "\"stage\":\"print\",\"default_domain\":\"cineon_log\"",
+            );
+        std::fs::write(root.join("manifest.json"), manifest).unwrap();
+        let existing = root.join("Kodak 2383.cube.gz");
+        let resolved = resolve_lut_reference_in_root(&root, &existing.to_string_lossy()).unwrap();
+        assert_eq!(resolved.stage, Some(LutStage::Print));
+        assert_eq!(resolved.path, existing);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -298,7 +471,7 @@ mod tests {
             resolve_lut_reference_in_root(&root, r"C:\OldInstall\assets\luts\kodak test.cube")
                 .unwrap();
         assert_eq!(
-            resolved.file_name().and_then(|name| name.to_str()),
+            resolved.path.file_name().and_then(|name| name.to_str()),
             Some("Kodak Test.cube")
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -311,7 +484,7 @@ mod tests {
             resolve_lut_reference_in_root(&root, r"C:\OldInstall\assets\luts\Kodak 2383.cube")
                 .unwrap();
         assert_eq!(
-            resolved.file_name().and_then(|name| name.to_str()),
+            resolved.path.file_name().and_then(|name| name.to_str()),
             Some("Kodak 2383.cube.gz")
         );
         std::fs::remove_dir_all(root).unwrap();

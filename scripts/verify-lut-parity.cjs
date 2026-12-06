@@ -1,5 +1,8 @@
-// Compare the real WebGL tetrahedral sampler extracted from ui/main.js with a
-// CPU implementation of the same interpolation over a non-trivial 3D LUT.
+// Compare the real WebGL print-fork functions extracted from ui/main.js with
+// the Rust CPU reference produced by `print_fork_parity_fixture`.
+// The fixture covers negatives, positives, camera-native rolloff, >1.0
+// highlight headroom, B&W neutralization, paper tint, print contrast, the
+// print opacity mix, and the look-stage display-sRGB end slot.
 const assert = require('node:assert/strict');
 const childProcess = require('node:child_process');
 const fs = require('node:fs');
@@ -8,6 +11,8 @@ const { pathToFileURL } = require('node:url');
 
 const root = path.resolve(__dirname, '..');
 const frontend = fs.readFileSync(path.join(root, 'ui', 'main.js'), 'utf8');
+const fixtureRoot = path.join(root, 'target', 'lut-parity');
+const fixturePath = path.join(fixtureRoot, 'rust-print-fork.json');
 
 function extractTemplate(name) {
     const marker = `const ${name} = \``;
@@ -39,156 +44,51 @@ function extractFunction(source, name) {
 }
 
 const fragment = extractTemplate('fsSource');
-const srgbToLinear = extractFunction(fragment, 'srgbToLinearChannel');
-const lutDomainInput = extractFunction(fragment, 'lutDomainInput');
+const srgbUnclamped = extractFunction(fragment, 'srgbToLinearChannelUnclamped');
+const cineonHeadroom = extractFunction(fragment, 'encodePrintCineonHeadroom');
+const cameraChannelUnclamped = extractFunction(fragment, 'applyCameraDisplayGammaChannelUnclamped');
+const cameraUnclamped = extractFunction(fragment, 'applyCameraDisplayGammaUnclamped');
 const printFinish = extractFunction(fragment, 'applyPrintFinish');
 const normalizeDomain = extractFunction(fragment, 'normalizeLutDomain');
 const tetrahedral = extractFunction(fragment, 'sampleTetrahedralLut3D');
 
-const size = 5;
-const domainMin = [-0.25, 0.0, 0.1];
-const domainMax = [1.25, 1.0, 1.1];
-const lut = [];
-for (let blue = 0; blue < size; blue += 1) {
-    for (let green = 0; green < size; green += 1) {
-        for (let red = 0; red < size; red += 1) {
-            const r = red / (size - 1);
-            const g = green / (size - 1);
-            const b = blue / (size - 1);
-            lut.push(
-                0.03 + 0.72 * r * r + 0.18 * g + 0.07 * b,
-                0.02 + 0.12 * r + 0.76 * g + 0.08 * b * b,
-                0.04 + 0.08 * r + 0.16 * g + 0.7 * b
-            );
-        }
-    }
-}
-
-function normalizeInput(value) {
-    return value.map((channel, index) => Math.min(
-        1,
-        Math.max(0, (channel - domainMin[index]) / (domainMax[index] - domainMin[index]))
-    ));
-}
-
-function cpuSample(input) {
-    const normalized = normalizeInput(input);
-    const position = normalized.map(value => value * (size - 1));
-    const low = position.map(value => Math.floor(value));
-    const high = low.map(value => Math.min(value + 1, size - 1));
-    const fraction = position.map((value, index) => value - low[index]);
-    const texel = (r, g, b) => {
-        const index = ((b * size + g) * size + r) * 3;
-        return [lut[index], lut[index + 1], lut[index + 2]];
-    };
-    const c000 = texel(low[0], low[1], low[2]);
-    const c111 = texel(high[0], high[1], high[2]);
-    const c100 = texel(high[0], low[1], low[2]);
-    const c010 = texel(low[0], high[1], low[2]);
-    const c001 = texel(low[0], low[1], high[2]);
-    const c110 = texel(high[0], high[1], low[2]);
-    const c101 = texel(high[0], low[1], high[2]);
-    const c011 = texel(low[0], high[1], high[2]);
-    const [r, g, b] = fraction;
-    let weights;
-    let colors;
-    if (r > g) {
-        if (g > b) {
-            weights = [1 - r, r - g, g - b, b];
-            colors = [c000, c100, c110, c111];
-        } else if (r > b) {
-            weights = [1 - r, r - b, b - g, g];
-            colors = [c000, c100, c101, c111];
-        } else {
-            weights = [1 - b, b - r, r - g, g];
-            colors = [c000, c001, c101, c111];
-        }
-    } else if (b > g) {
-        weights = [1 - b, b - g, g - r, r];
-        colors = [c000, c001, c011, c111];
-    } else if (b > r) {
-        weights = [1 - g, g - b, b - r, r];
-        colors = [c000, c010, c011, c111];
-    } else {
-        weights = [1 - g, g - r, r - b, b];
-        colors = [c000, c010, c110, c111];
-    }
-    return [0, 1, 2].map(channel =>
-        weights.reduce((sum, weight, index) => sum + weight * colors[index][channel], 0)
+// Regenerate the Rust reference whenever the engine or shader changes.
+const stale = !fs.existsSync(fixturePath)
+    || fs.statSync(fixturePath).mtimeMs < fs.statSync(path.join(root, 'src', 'commands.rs')).mtimeMs
+    || fs.statSync(fixturePath).mtimeMs < fs.statSync(path.join(root, 'ui', 'main.js')).mtimeMs;
+if (stale) {
+    const run = childProcess.spawnSync(
+        'cargo',
+        ['test', '--locked', '--lib', 'print_fork_parity_fixture', '--', '--nocapture'],
+        { cwd: root, encoding: 'utf8', timeout: 180000 },
     );
+    if (run.error) throw run.error;
+    if (run.status !== 0) {
+        throw new Error(`Rust print-fork fixture failed:\n${run.stdout}\n${run.stderr}`);
+    }
 }
+const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+assert.ok(fixture.cases.length >= 400, 'fixture does not cover the fork matrix');
 
-function cpuSrgbToLinear(value) {
-    const v = Math.min(1, Math.max(0, value));
-    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-}
-
-function cpuLutDomainInput(rgb, cineonLog) {
-    if (!cineonLog) return rgb.map(value => Math.min(1, Math.max(0, value)));
+function cpuCineonCode(linear) {
     const offset = 10 ** ((95 - 685) / 300);
-    return rgb.map(value => {
-        const linear = cpuSrgbToLinear(value);
-        const scaled = linear * (1 - offset) + offset;
-        const code = (685 + 300 * Math.log10(scaled)) / 1023;
-        return Math.min(685 / 1023, Math.max(95 / 1023, code));
-    });
+    const scaled = Math.max(linear, 0) * (1 - offset) + offset;
+    const code = (685 + 300 * Math.log10(scaled)) / 1023;
+    return Math.min(1, Math.max(95 / 1023, code));
 }
 
-function cpuPrintFinish(rgb, paperTint, printContrast) {
-    const smoothstep = value => {
-        const x = Math.min(1, Math.max(0, value));
-        return x * x * (3 - 2 * x);
-    };
-    const contrast = Math.min(1, Math.max(-1, printContrast));
-    const contrasted = rgb.map(value => contrast >= 0
-        ? value + (smoothstep(value) - value) * contrast
-        : value + ((0.5 + (value - 0.5) * 0.65) - value) * -contrast
-    );
-    const tint = Math.min(1, Math.max(-1, paperTint));
-    return [
-        contrasted[0] * (1 + 0.04 * tint),
-        contrasted[1],
-        contrasted[2] * (1 - 0.04 * tint),
-    ];
-}
-
-const inputs = [
-    [0.0, 0.0, 0.0],
-    [1.0, 1.0, 1.0],
-    [0.2, 0.4, 0.8],
-    [0.9, 0.1, 0.35],
-    [0.33, 0.66, 0.12],
-    [0.05, 0.95, 0.55],
-    [0.72, 0.18, 0.91],
-    [0.5, 0.5, 0.5],
-    [0.875, 0.25, 0.625],
-    [0.125, 0.75, 0.375],
-];
-const expected = inputs.map(cpuSample);
-const domainInputs = [
-    [0, 0, 0],
-    [0.01, 0.01, 0.01],
-    [0.05, 0.05, 0.05],
-    [0.105, 0.105, 0.105],
-    [0.2, 0.2, 0.2],
-    [0.5, 0.5, 0.5],
-    [1, 1, 1],
-];
-const printInputs = [
-    [0.5, 0.5, 0.5],
-    [0.25, 0.25, 0.25],
-    [0.8, 0.2, 0.4],
-    [0.1, 0.5, 0.9],
-];
-const printParams = [
-    [0.0, 0.0],
-    [0.4, 0.6],
-    [-0.5, -0.3],
-];
-const expectedDomain = domainInputs.map(input => cpuLutDomainInput(input, true));
-const expectedPrint = printParams.flatMap(([tint, contrast]) =>
-    printInputs.map(input => cpuPrintFinish(input, tint, contrast))
+const headroomInputs = [0.0, 0.18, 1.0, 2.0, 4.0];
+const expectedHeadroom = headroomInputs.map(cpuCineonCode);
+assert.ok(
+    Math.abs(expectedHeadroom[3] - 0.75718835) < 1e-7
+        && Math.abs(expectedHeadroom[4] - 0.84512081) < 1e-7,
+    'Cineon headroom constants drifted from the audited print model',
 );
+
+const size = fixture.lut.size;
+const domainMin = [0, 0, 0];
+const domainMax = [1, 1, 1];
+const cases = fixture.cases;
 
 const chromeCandidates = [
     process.env.CHROME_PATH,
@@ -203,18 +103,16 @@ if (!browser) throw new Error('Chrome or Edge was not found');
 
 const payload = JSON.stringify({
     size,
-    lut,
+    lut: fixture.lut.rgba,
     domainMin,
     domainMax,
-    inputs,
-    expected,
-    domainInputs,
-    expectedDomain,
-    printInputs,
-    printParams,
-    expectedPrint,
-    srgbToLinear,
-    lutDomainInput,
+    cases,
+    headroomInputs,
+    expectedHeadroom,
+    srgbUnclamped,
+    cineonHeadroom,
+    cameraChannelUnclamped,
+    cameraUnclamped,
     printFinish,
     normalizeDomain,
     tetrahedral,
@@ -246,37 +144,71 @@ if (!gl) {
         }
         return shader;
     };
+    let fragmentSource = null;
     try {
         const vertexSource = \`#version 300 es
         void main() {
             vec2 position = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0;
             gl_Position = vec4(position, 0.0, 1.0);
         }\`;
-        const fragmentSource = \`#version 300 es
+        fragmentSource = \`#version 300 es
         precision highp float;
         precision highp sampler3D;
         uniform sampler3D u_lut3d;
         uniform vec3 u_lut_domain_min;
         uniform vec3 u_lut_domain_max;
-        uniform int u_lut_domain;
-        uniform vec3 u_input;
-        uniform int u_pass;
+        uniform vec3 u_work;
+        uniform vec3 u_base_display;
+        uniform vec3 u_baseline;
+        uniform float u_inv_gamma;
+        uniform float u_opacity;
         uniform float u_print_paper_tint;
         uniform float u_print_contrast;
+        uniform int u_positive;
+        uniform int u_camera_native;
+        uniform int u_bw;
+        uniform int u_stage;
+        uniform int u_pass;
         out vec4 outColor;
-        \${spec.srgbToLinear}
-        \${spec.lutDomainInput}
+        float getLuma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+        \${spec.srgbUnclamped}
+        \${spec.cineonHeadroom}
+        \${spec.cameraChannelUnclamped}
+        \${spec.cameraUnclamped}
         \${spec.printFinish}
         \${spec.normalizeDomain}
         \${spec.tetrahedral}
         void main() {
             if (u_pass == 0) {
-                outColor = vec4(sampleTetrahedralLut3D(u_input), 1.0);
-            } else if (u_pass == 1) {
-                outColor = vec4(lutDomainInput(u_input), 1.0);
-            } else {
-                outColor = vec4(applyPrintFinish(u_input), 1.0);
+                outColor = vec4(encodePrintCineonHeadroom(u_work), 1.0);
+                return;
             }
+            if (u_stage == 0) {
+                vec3 look_color = sampleTetrahedralLut3D(clamp(u_baseline, 0.0, 1.0));
+                outColor = vec4(mix(u_baseline, look_color, u_opacity), 1.0);
+                return;
+            }
+            vec3 print_linear;
+            if (u_positive == 1) {
+                print_linear = pow(max(u_work, vec3(0.0)), vec3(u_inv_gamma));
+                if (u_bw == 1) print_linear = vec3(getLuma(print_linear));
+            } else {
+                vec3 unrolled = u_camera_native == 1
+                    ? applyCameraDisplayGammaUnclamped(max(u_work, vec3(0.0)), u_inv_gamma)
+                    : pow(max(u_work, vec3(0.0)), vec3(u_inv_gamma));
+                if (u_bw == 1) unrolled = vec3(getLuma(unrolled));
+                print_linear = vec3(
+                    srgbToLinearChannelUnclamped(unrolled.r),
+                    srgbToLinearChannelUnclamped(unrolled.g),
+                    srgbToLinearChannelUnclamped(unrolled.b)
+                );
+            }
+            vec3 lut_in = encodePrintCineonHeadroom(print_linear);
+            vec3 print_display = sampleTetrahedralLut3D(lut_in);
+            outColor = vec4(
+                applyPrintFinish(mix(u_base_display, print_display, u_opacity)),
+                1.0
+            );
         }\`;
         const program = gl.createProgram();
         gl.attachShader(program, compile(gl.VERTEX_SHADER, vertexSource));
@@ -288,15 +220,8 @@ if (!gl) {
         gl.useProgram(program);
         gl.uniform3fv(gl.getUniformLocation(program, 'u_lut_domain_min'), spec.domainMin);
         gl.uniform3fv(gl.getUniformLocation(program, 'u_lut_domain_max'), spec.domainMax);
-        gl.uniform3fv(gl.getUniformLocation(program, 'u_input'), spec.inputs[0]);
 
-        const rgba = new Float32Array(spec.lut.length / 3 * 4);
-        for (let index = 0; index < spec.lut.length / 3; index += 1) {
-            rgba[index * 4] = spec.lut[index * 3];
-            rgba[index * 4 + 1] = spec.lut[index * 3 + 1];
-            rgba[index * 4 + 2] = spec.lut[index * 3 + 2];
-            rgba[index * 4 + 3] = 1;
-        }
+        const rgba = new Float32Array(spec.lut);
         const lutTexture = gl.createTexture();
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_3D, lutTexture);
@@ -317,42 +242,75 @@ if (!gl) {
         if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
             throw new Error('float framebuffer incomplete');
         }
-        const values = [];
-        const domainValues = [];
-        const printValues = [];
-        const inputLocation = gl.getUniformLocation(program, 'u_input');
-        const domainLocation = gl.getUniformLocation(program, 'u_lut_domain');
-        gl.uniform1i(domainLocation, 1);
-        const passLocation = gl.getUniformLocation(program, 'u_pass');
-        const printTintLocation = gl.getUniformLocation(program, 'u_print_paper_tint');
-        const printContrastLocation = gl.getUniformLocation(program, 'u_print_contrast');
-        const readPass = (pass, input, tint = 0, contrast = 0) => {
-            gl.uniform1i(passLocation, pass);
-            gl.uniform1f(printTintLocation, tint);
-            gl.uniform1f(printContrastLocation, contrast);
-            gl.uniform3fv(inputLocation, input);
+        const readPass = (uniforms, label) => {
+            gl.getError();
+            for (const [name, value] of Object.entries(uniforms)) {
+                if (value === undefined || value === null) continue;
+                const location = gl.getUniformLocation(program, name);
+                if (location === null) {
+                    throw new Error('missing uniform ' + name);
+                }
+                const intUniforms = new Set([
+                    'u_pass', 'u_stage', 'u_positive', 'u_camera_native', 'u_bw',
+                ]);
+                if (Array.isArray(value)) {
+                    gl.uniform3fv(location, value);
+                } else if (intUniforms.has(name)) {
+                    gl.uniform1i(location, value);
+                } else {
+                    gl.uniform1f(location, value);
+                }
+                const setError = gl.getError();
+                if (setError !== gl.NO_ERROR) {
+                    throw new Error('WebGL error ' + setError + ' while setting ' + name + ' in ' + label);
+                }
+            }
             gl.viewport(0, 0, 1, 1);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
+            const drawError = gl.getError();
+            if (drawError !== gl.NO_ERROR) {
+                throw new Error('WebGL error ' + drawError + ' while drawing ' + label);
+            }
             const readback = new Float32Array(4);
             gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, readback);
             const error = gl.getError();
             if (error !== gl.NO_ERROR) throw new Error('WebGL error ' + error);
             return [readback[0], readback[1], readback[2]];
         };
-        for (const input of spec.inputs) {
-            values.push(readPass(0, input));
+
+        const headroom = [];
+        for (const input of spec.headroomInputs) {
+            headroom.push(readPass({
+                u_pass: 0,
+                u_work: [input, input, input],
+            }, 'headroom ' + input));
         }
-        for (const input of spec.domainInputs) {
-            domainValues.push(readPass(1, input));
+        const values = [];
+        for (let caseIndex = 0; caseIndex < spec.cases.length; caseIndex += 1) {
+            const item = spec.cases[caseIndex];
+            const isLook = item.stage === 'look';
+            values.push(readPass({
+                u_pass: 1,
+                u_stage: isLook ? 0 : 1,
+                u_work: item.work,
+                u_base_display: item.base_display,
+                u_baseline: item.baseline,
+                u_inv_gamma: item.inv_gamma,
+                u_opacity: item.opacity,
+                u_print_paper_tint: item.tint,
+                u_print_contrast: item.contrast,
+                u_positive: item.is_positive ? 1 : 0,
+                u_camera_native: item.camera_native ? 1 : 0,
+                u_bw: item.is_bw ? 1 : 0,
+            }, 'case ' + caseIndex + ' stage ' + item.stage));
         }
-        for (const [tint, contrast] of spec.printParams) {
-            for (const input of spec.printInputs) {
-                printValues.push(readPass(2, input, tint, contrast));
-            }
-        }
-        finish({ ok: true, values, domainValues, printValues });
+        finish({ ok: true, headroom, values });
     } catch (error) {
-        finish({ ok: false, error: String(error && error.message || error) });
+        finish({
+            ok: false,
+            error: String(error && error.message || error),
+            fragment: typeof fragmentSource === 'string' ? fragmentSource : null,
+        });
     }
 }
 </script>`;
@@ -368,52 +326,74 @@ try {
         '--use-angle=swiftshader',
         '--dump-dom',
         pathToFileURL(htmlPath).href,
-    ], { encoding: 'utf8', timeout: 30000 });
+    ], { encoding: 'utf8', timeout: 60000 });
     if (run.error) throw run.error;
     const match = run.stdout.match(/<pre id="result">([^<]+)<\/pre>/);
     if (!match) throw new Error(`Browser did not return parity data: ${run.stderr.trim()}`);
     const result = JSON.parse(
-        match[1].replaceAll('&quot;', '"').replaceAll('&amp;', '&').replaceAll('&lt;', '<')
+        match[1]
+            .replaceAll('&lt;', '<')
+            .replaceAll('&gt;', '>')
+            .replaceAll('&quot;', '"')
+            .replaceAll('&amp;', '&')
     );
+    if (process.env.NEXFILM_DUMP_PARITY === '1' && result.fragment) {
+        fs.writeFileSync(path.join(root, 'target', 'lut-parity', 'webgl-fragment.glsl'), result.fragment);
+    }
     if (!result.ok) throw new Error(result.error);
-    const maximumDelta = (actual, reference) => {
+
+    const maximumDelta = (actual, expected) => {
         let maximum = 0;
-        actual.forEach((value, patchIndex) => {
-            value.forEach((channelValue, channel) => {
-                maximum = Math.max(
-                    maximum,
-                    Math.abs(channelValue - reference[patchIndex][channel])
-                );
-            });
+        actual.forEach((value, index) => {
+            for (let channel = 0; channel < 3; channel += 1) {
+                maximum = Math.max(maximum, Math.abs(value[channel] - expected[index][channel]));
+            }
         });
         return maximum;
     };
-    const tetrahedralDelta = maximumDelta(result.values, expected);
-    const domainDelta = maximumDelta(result.domainValues, expectedDomain);
-    const printDelta = maximumDelta(result.printValues, expectedPrint);
+
+    let headroomDelta = 0;
+    result.headroom.forEach((value, index) => {
+        const expectedCode = expectedHeadroom[index];
+        value.forEach(channel => {
+            headroomDelta = Math.max(headroomDelta, Math.abs(channel - expectedCode));
+        });
+    });
     assert.ok(
-        tetrahedralDelta < 2e-6,
-        `WebGL/CPU tetrahedral LUT delta ${tetrahedralDelta} exceeds tolerance`
+        headroomDelta < 2e-6,
+        `WebGL/CPU print Cineon headroom delta ${headroomDelta} exceeds tolerance`,
+    );
+
+    const expected = cases.map(item => item.output);
+    const forkDelta = maximumDelta(result.values, expected);
+    assert.ok(
+        forkDelta < 1e-5,
+        `WebGL/Rust print-fork and look-slot delta ${forkDelta} exceeds 1e-5`,
     );
     assert.ok(
-        domainDelta < 2e-6,
-        `WebGL/CPU Cineon-domain delta ${domainDelta} exceeds tolerance`
+        cases.some(item => item.stage === 'print' && item.work[0] > 1.0),
+        'fixture does not exercise >1.0 highlight headroom',
     );
     assert.ok(
-        printDelta < 2e-6,
-        `WebGL/CPU print-finish delta ${printDelta} exceeds tolerance`
+        cases.some(item => item.stage === 'print' && item.is_bw),
+        'fixture does not exercise the B&W print fork',
     );
     assert.ok(
-        Math.abs(expectedDomain[0][0] - 95 / 1023) < 1e-6
-            && Math.abs(expectedDomain[expectedDomain.length - 1][0] - 685 / 1023) < 1e-6,
-        'Cineon domain endpoints do not match the 10-bit 95/685 range'
+        cases.some(item => item.stage === 'look'),
+        'fixture does not exercise the look-stage end slot',
     );
     console.log(
-        `WebGL/CPU LUT parity verified (tetra ${tetrahedralDelta.toExponential(2)}, `
-        + `Cineon ${domainDelta.toExponential(2)}, print ${printDelta.toExponential(2)}).`
+        `WebGL/Rust print-fork parity verified over ${cases.length} cases `
+        + `(fork ${forkDelta.toExponential(2)}, headroom ${headroomDelta.toExponential(2)}).`,
     );
 } finally {
-    if (tempDir.startsWith(`${targetRoot}${path.sep}`) && !tempDir.includes('test_picture')) {
+    if (
+        tempDir.startsWith(`${targetRoot}${path.sep}`)
+        && !tempDir.includes('test_picture')
+        && process.env.NEXFILM_KEEP_PARITY !== '1'
+    ) {
         fs.rmSync(tempDir, { recursive: true, force: true });
+    } else if (process.env.NEXFILM_KEEP_PARITY === '1') {
+        console.error(`[parity] kept harness at ${htmlPath}`);
     }
 }

@@ -1697,6 +1697,12 @@ body[data-theme="dark"] {
     display: none !important;
 }
 
+#inspector-print #paper-tint-field[hidden],
+#inspector-print #print-contrast-field[hidden] {
+    display: none !important;
+    margin: 0 !important;
+}
+
 /* Import dialogs keep the same drawn select caret as the inspector. */
 #roll-metadata-content select,
 #continue-roll-content select,
@@ -1806,9 +1812,7 @@ body[data-theme="dark"] #develop-inspector input.slider {
 }
 
 body[data-theme] #develop-inspector input.custom-range:not(.temperature-track):not(.tint-track)::-webkit-slider-runnable-track,
-body[data-theme] #develop-inspector input.slider::-webkit-slider-runnable-track,
-body[data-theme] #develop-inspector input.custom-range:not(.temperature-track):not(.tint-track):disabled::-webkit-slider-runnable-track,
-body[data-theme] #develop-inspector input.slider:disabled::-webkit-slider-runnable-track {
+body[data-theme] #develop-inspector input.slider::-webkit-slider-runnable-track {
     height: 4px !important;
     border: 0 !important;
     border-radius: 999px !important;
@@ -1819,6 +1823,33 @@ body[data-theme] #develop-inspector input.slider:disabled::-webkit-slider-runnab
         color-mix(in srgb, var(--ui-muted) 38%, transparent) var(--val),
         color-mix(in srgb, var(--ui-muted) 38%, transparent) 100%
     ) !important;
+}
+
+/* Disabled rows must read as inert in both themes: no brand-blue fill, a
+ * low-contrast grey track, and a dimmed row instead of only a dimmed thumb. */
+body[data-theme] #develop-inspector input.custom-range:not(.temperature-track):not(.tint-track):disabled::-webkit-slider-runnable-track,
+body[data-theme] #develop-inspector input.slider:disabled::-webkit-slider-runnable-track {
+    height: 4px !important;
+    border: 0 !important;
+    border-radius: 999px !important;
+    background: linear-gradient(
+        to right,
+        color-mix(in srgb, var(--ui-muted) 30%, transparent) 0%,
+        color-mix(in srgb, var(--ui-muted) 30%, transparent) var(--val),
+        color-mix(in srgb, var(--ui-muted) 12%, transparent) var(--val),
+        color-mix(in srgb, var(--ui-muted) 12%, transparent) 100%
+    ) !important;
+}
+
+body[data-theme] #develop-inspector input.custom-range:disabled::-webkit-slider-thumb,
+body[data-theme] #develop-inspector input.slider:disabled::-webkit-slider-thumb {
+    background: color-mix(in srgb, var(--ui-muted) 46%, transparent) !important;
+    border-color: color-mix(in srgb, var(--ui-muted) 28%, transparent) !important;
+    box-shadow: none !important;
+}
+
+#develop-inspector .slider-container:has(input:disabled) {
+    opacity: .55;
 }
 
 

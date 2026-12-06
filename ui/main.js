@@ -2698,7 +2698,7 @@ let u_lut3d_loc;
 let u_lut_opacity_loc;
 let u_has_lut_loc;
 let u_lut1d_loc;
-let u_lut_domain_loc;
+let u_lut_stage_loc;
 let u_lut_domain_min_loc;
 let u_lut_domain_max_loc;
 let u_print_paper_tint_loc;
@@ -3012,7 +3012,7 @@ function initWebGL({ quiet = false } = {}) {
     uniform float u_lut_opacity;
     uniform int u_has_lut;
     uniform int u_lut_is_1d;
-    uniform int u_lut_domain;
+    uniform int u_lut_stage;
     uniform vec3 u_lut_domain_min;
     uniform vec3 u_lut_domain_max;
     uniform float u_print_paper_tint;
@@ -3239,6 +3239,26 @@ function initWebGL({ quiet = false } = {}) {
         );
     }
 
+    float applyCameraDisplayGammaChannelUnclamped(float value, float inv_gamma) {
+        if (value >= 0.018) return pow(max(value, 0.0), inv_gamma);
+        if (value <= 0.0) return 0.0;
+        float t = value / 0.018;
+        float y0 = pow(0.018, inv_gamma);
+        return y0 * t * (
+            0.25 * (1.0 - t) * (1.0 - t)
+            + t * (3.0 - 2.0 * t)
+            + inv_gamma * t * (t - 1.0)
+        );
+    }
+
+    vec3 applyCameraDisplayGammaUnclamped(vec3 rgb, float inv_gamma) {
+        return vec3(
+            applyCameraDisplayGammaChannelUnclamped(rgb.r, inv_gamma),
+            applyCameraDisplayGammaChannelUnclamped(rgb.g, inv_gamma),
+            applyCameraDisplayGammaChannelUnclamped(rgb.b, inv_gamma)
+        );
+    }
+
     float curveLutCoord(float value, float size) {
         return (clamp(value, 0.0, 1.0) * (size - 1.0) + 0.5) / size;
     }
@@ -3364,22 +3384,17 @@ function initWebGL({ quiet = false } = {}) {
         return (clamp(value, 0.0, 1.0) * (size - 1.0) + 0.5) / size;
     }
 
-    float srgbToLinearChannel(float value) {
-        float v = clamp(value, 0.0, 1.0);
-        return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+    float srgbToLinearChannelUnclamped(float value) {
+        return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4);
     }
 
-    vec3 lutDomainInput(vec3 displayRgb) {
-        if (u_lut_domain == 0) return clamp(displayRgb, 0.0, 1.0);
-        vec3 linear = vec3(
-            srgbToLinearChannel(displayRgb.r),
-            srgbToLinearChannel(displayRgb.g),
-            srgbToLinearChannel(displayRgb.b)
-        );
+    // Print papers read Cineon Log. The upper clamp is 1.0 rather than 685/1023
+    // so linear light above nominal white rolls off in the physical shoulder.
+    vec3 encodePrintCineonHeadroom(vec3 printLinear) {
         float offset = pow(10.0, (95.0 - 685.0) / 300.0);
-        vec3 scaled = linear * (1.0 - offset) + vec3(offset);
+        vec3 scaled = max(printLinear, vec3(0.0)) * (1.0 - offset) + vec3(offset);
         vec3 code = (vec3(685.0) + 300.0 * log(scaled) / log(10.0)) / 1023.0;
-        return clamp(code, vec3(95.0 / 1023.0), vec3(685.0 / 1023.0));
+        return clamp(code, vec3(95.0 / 1023.0), vec3(1.0));
     }
 
     vec3 normalizeLutDomain(vec3 value) {
@@ -3601,33 +3616,74 @@ function initWebGL({ quiet = false } = {}) {
         vec3 display_linear = cameraNativeDisplay
             ? rolloffHighlights(work, 0.85, 0.990)
             : clamp(work, 0.0, 1.0);
-        vec3 final_rgb = u_film_polarity != 0
+        bool hasPrintLut = u_has_lut == 1 && u_lut_stage == 1;
+        vec3 base_display = u_film_polarity != 0
             ? linearSrgbToDisplay(pow(display_linear, vec3(1.0 / safe_gamma)))
             : cameraNativeDisplay
                 ? applyCameraDisplayGamma(display_linear, 1.0 / safe_gamma)
                 : pow(display_linear, vec3(1.0 / safe_gamma));
+        // B&W joins the print fork as a neutral grey base. Without a print LUT
+        // the post-gamma neutralization below keeps the no-LUT render bit for
+        // bit; with a print LUT the paper base tint must survive.
+        if (u_mode != 0) {
+            base_display = vec3(getLuma(base_display));
+        }
+        vec3 final_rgb = base_display;
+        if (hasPrintLut) {
+            vec3 print_linear;
+            if (u_film_polarity != 0) {
+                print_linear = pow(max(work, vec3(0.0)), vec3(1.0 / safe_gamma));
+                if (u_mode != 0) {
+                    print_linear = vec3(getLuma(print_linear));
+                }
+            } else {
+                vec3 unrolled = cameraNativeDisplay
+                    ? applyCameraDisplayGammaUnclamped(max(work, vec3(0.0)), 1.0 / safe_gamma)
+                    : pow(max(work, vec3(0.0)), vec3(1.0 / safe_gamma));
+                if (u_mode != 0) {
+                    unrolled = vec3(getLuma(unrolled));
+                }
+                print_linear = vec3(
+                    srgbToLinearChannelUnclamped(unrolled.r),
+                    srgbToLinearChannelUnclamped(unrolled.g),
+                    srgbToLinearChannelUnclamped(unrolled.b)
+                );
+            }
+            vec3 lut_in = encodePrintCineonHeadroom(print_linear);
+            vec3 print_display;
+            if (u_lut_is_1d == 1) {
+                vec3 domain_value = normalizeLutDomain(lut_in);
+                float lut_size = float(textureSize(u_lut1d, 0).x);
+                print_display.r = texture(u_lut1d, vec2(lutTextureCoord(domain_value.r, lut_size), 0.5)).r;
+                print_display.g = texture(u_lut1d, vec2(lutTextureCoord(domain_value.g, lut_size), 0.5)).g;
+                print_display.b = texture(u_lut1d, vec2(lutTextureCoord(domain_value.b, lut_size), 0.5)).b;
+            } else {
+                print_display = sampleTetrahedralLut3D(lut_in);
+            }
+            final_rgb = applyPrintFinish(mix(base_display, print_display, u_lut_opacity));
+        }
         // The Tone Curve sits between the Printer Lights and the Aesthetics
         // stage, exactly where the panel puts it.
         final_rgb = applyToneCurves(final_rgb);
         final_rgb = applyPostGammaAdjustments(final_rgb);
-        // B&W is a pre-print neutralization. The paper LUT and its warm/cool
-        // base tint must still be able to add silver/paper colour afterwards.
-        if (u_mode != 0) {
+        // Without a print LUT, B&W stays strictly R == G == B after every
+        // channel-wise adjustment. An active print LUT keeps its paper tint.
+        if (u_mode != 0 && !hasPrintLut) {
             final_rgb = vec3(getLuma(final_rgb));
         }
-        if (u_has_lut == 1) {
-            vec3 lut_in = lutDomainInput(final_rgb);
-            vec3 lut_color;
+        if (u_has_lut == 1 && u_lut_stage == 0) {
+            vec3 lut_in = clamp(final_rgb, 0.0, 1.0);
+            vec3 look_color;
             if (u_lut_is_1d == 1) {
                 vec3 domain_value = normalizeLutDomain(lut_in);
                 float lut_size = float(textureSize(u_lut1d, 0).x);
-                lut_color.r = texture(u_lut1d, vec2(lutTextureCoord(domain_value.r, lut_size), 0.5)).r;
-                lut_color.g = texture(u_lut1d, vec2(lutTextureCoord(domain_value.g, lut_size), 0.5)).g;
-                lut_color.b = texture(u_lut1d, vec2(lutTextureCoord(domain_value.b, lut_size), 0.5)).b;
+                look_color.r = texture(u_lut1d, vec2(lutTextureCoord(domain_value.r, lut_size), 0.5)).r;
+                look_color.g = texture(u_lut1d, vec2(lutTextureCoord(domain_value.g, lut_size), 0.5)).g;
+                look_color.b = texture(u_lut1d, vec2(lutTextureCoord(domain_value.b, lut_size), 0.5)).b;
             } else {
-                lut_color = sampleTetrahedralLut3D(lut_in);
+                look_color = sampleTetrahedralLut3D(lut_in);
             }
-            final_rgb = applyPrintFinish(mix(final_rgb, lut_color, u_lut_opacity));
+            final_rgb = mix(final_rgb, look_color, u_lut_opacity);
         }
 
         // The Film Area selection changes analysis only: pixels inside and
@@ -3753,7 +3809,7 @@ function initWebGL({ quiet = false } = {}) {
     u_lut_opacity_loc = gl.getUniformLocation(shaderProgram, "u_lut_opacity");
     u_has_lut_loc = gl.getUniformLocation(shaderProgram, "u_has_lut");
     u_lut_is_1d_loc = gl.getUniformLocation(shaderProgram, "u_lut_is_1d");
-    u_lut_domain_loc = gl.getUniformLocation(shaderProgram, "u_lut_domain");
+    u_lut_stage_loc = gl.getUniformLocation(shaderProgram, "u_lut_stage");
     u_lut_domain_min_loc = gl.getUniformLocation(shaderProgram, "u_lut_domain_min");
     u_lut_domain_max_loc = gl.getUniformLocation(shaderProgram, "u_lut_domain_max");
     u_print_paper_tint_loc = gl.getUniformLocation(shaderProgram, "u_print_paper_tint");
@@ -4820,6 +4876,9 @@ let loadedLutReference = null;
 let currentLutPath = null;
 let currentLutId = null;
 let currentLutDomain = 'display_srgb';
+// Single-slot routing: built-in entries take the catalog's stage, external
+// files take the stage implied by their selected input domain.
+let currentLutStage = 'look';
 let currentLutDomainMin = [0, 0, 0];
 let currentLutDomainMax = [1, 1, 1];
 let builtinLutCatalog = [];
@@ -4834,6 +4893,7 @@ function releaseLutTexture() {
     is1DLUT = false;
     currentLutDomainMin = [0, 0, 0];
     currentLutDomainMax = [1, 1, 1];
+    currentLutStage = 'look';
 }
 
 const WORKING_COLORSPACE_ALIASES = {
@@ -4880,6 +4940,8 @@ selectColorspace.addEventListener('change', async (e) => {
 const selectBuiltinLut = document.getElementById('select-builtin-lut');
 const selectLutDomain = document.getElementById('select-lut-domain');
 const lutDomainField = document.getElementById('lut-domain-field');
+const paperTintField = document.getElementById('paper-tint-field');
+const printContrastField = document.getElementById('print-contrast-field');
 
 function localizedBuiltinName(entry, languageKey) {
     const locale = i18n?.getLocale?.() || 'en';
@@ -4911,6 +4973,7 @@ function renderBuiltinLutOptions() {
         const option = document.createElement('option');
         option.value = entry.id;
         option.textContent = localizedBuiltinName(entry, 'name') || entry.id;
+        option.dataset.stage = entry.stage === 'print' ? 'print' : 'look';
         option.dataset.defaultDomain = entry.default_domain || 'display_srgb';
         option.dataset.path = entry.path || '';
         option.dataset.license = entry.license || '';
@@ -4999,20 +5062,33 @@ function syncBuiltinLutSelection(reference) {
         : "";
 }
 
+function lutStageForDomain(domain) {
+    return domain === 'cineon_log' ? 'print' : 'look';
+}
+
+function lutStageForReference(reference, domain) {
+    const value = String(reference || '');
+    if (value.startsWith('builtin:')) {
+        const entry = Array.isArray(builtinLutCatalog)
+            && builtinLutCatalog.find(candidate => candidate.id === value);
+        if (entry) return entry.stage === 'print' ? 'print' : 'look';
+    }
+    return lutStageForDomain(domain);
+}
+
 function updateLutControlAvailability() {
-    const selectedBuiltin = currentLutId
-        ? builtinLutCatalog.find(entry => entry.id === currentLutId)
-        : null;
-    const showDomain = Boolean(activeId) && hasLUT && (
-        Boolean(currentLutPath)
-        || currentLutDomain === 'cineon_log'
-        || selectedBuiltin?.default_domain === 'cineon_log'
-    );
+    // The input domain is a technical escape hatch for external custom cubes.
+    // Built-in print papers already declare their Cineon routing in the
+    // manifest, so the selector stays hidden for them.
+    const showDomain = Boolean(activeId) && hasLUT && Boolean(currentLutPath);
     if (lutDomainField) lutDomainField.hidden = !showDomain;
-    selectLutDomain.disabled = !hasLUT;
+    selectLutDomain.disabled = !hasLUT || !currentLutPath;
     sliders.lutOpacity.el.disabled = !hasLUT;
-    sliders.paperBaseTint.el.disabled = !hasLUT;
-    sliders.printContrast.el.disabled = !hasLUT;
+    const printStageActive = hasLUT && currentLutStage === 'print';
+    if (paperTintField) paperTintField.hidden = !printStageActive;
+    if (printContrastField) printContrastField.hidden = !printStageActive;
+    sliders.paperBaseTint.el.disabled = !printStageActive;
+    sliders.printContrast.el.disabled = !printStageActive;
 }
 
 async function applyLUT(lutData, sourcePath = null, quiet = false, options = {}) {
@@ -5032,6 +5108,9 @@ async function applyLUT(lutData, sourcePath = null, quiet = false, options = {})
         : options.lutDomain === 'display_srgb'
             ? 'display_srgb'
             : currentLutDomain;
+    const nextStage = options.lutStage === 'print' || options.lutStage === 'look'
+        ? options.lutStage
+        : lutStageForReference(sourcePath, nextDomain);
 
     // A WebGL texture object cannot change its binding target after first use.
     // Recreate it so switching between 1D (2D texture) and 3D LUTs is valid,
@@ -5064,6 +5143,7 @@ async function applyLUT(lutData, sourcePath = null, quiet = false, options = {})
     hasLUT = true;
     loadedLutReference = sourcePath;
     currentLutDomain = nextDomain;
+    currentLutStage = nextStage;
     selectLutDomain.value = currentLutDomain;
     const builtinId = sourcePath && sourcePath.startsWith('builtin:') ? sourcePath : null;
     currentLutId = builtinId;
@@ -5087,7 +5167,16 @@ async function restoreLutForImage(params, options = {}) {
     const requested = params?.lut_id || params?.lut_path || null;
     const catalogEntry = requested ? builtinLutEntryForReference(requested) : null;
     const reference = params?.lut_id || catalogEntry?.id || requested;
-    const nextDomain = params?.lut_domain === 'cineon_log' ? 'cineon_log' : 'display_srgb';
+    // Old archives may predate manifest routing. A built-in id always takes
+    // the catalog's declared stage and domain again; an external path keeps
+    // routing from its persisted input domain.
+    const builtinReference = Boolean(reference && reference.startsWith('builtin:'));
+    const nextDomain = builtinReference
+        ? (catalogEntry?.default_domain === 'cineon_log' ? 'cineon_log' : 'display_srgb')
+        : (params?.lut_domain === 'cineon_log' ? 'cineon_log' : 'display_srgb');
+    const nextStage = builtinReference
+        ? (catalogEntry?.stage === 'print' ? 'print' : 'look')
+        : lutStageForDomain(nextDomain);
     sliders.lutOpacity.el.value = params?.lut_opacity ?? 1.0;
     sliders.paperBaseTint.el.value = params?.print_paper_tint ?? 0.0;
     sliders.printContrast.el.value = params?.print_contrast ?? 0.0;
@@ -5111,6 +5200,7 @@ async function restoreLutForImage(params, options = {}) {
         currentLutId = builtinId;
         currentLutPath = builtinId ? null : reference;
         currentLutDomain = nextDomain;
+        currentLutStage = nextStage;
         selectLutDomain.value = currentLutDomain;
         syncBuiltinLutSelection(currentLutId);
         updateLutControlAvailability();
@@ -5122,6 +5212,7 @@ async function restoreLutForImage(params, options = {}) {
         return await applyLUT(lutData, reference, true, {
             ...request,
             lutDomain: nextDomain,
+            lutStage: nextStage,
         });
     } catch (error) {
         if (!lutRequestIsCurrent(request)) return false;
@@ -5154,12 +5245,14 @@ selectBuiltinLut.addEventListener('change', async (e) => {
     try {
         const entry = builtinLutCatalog.find(candidate => candidate.id === e.target.value);
         const nextDomain = entry?.default_domain === 'cineon_log' ? 'cineon_log' : 'display_srgb';
+        const nextStage = entry?.stage === 'print' ? 'print' : 'look';
         const lutData = await invoke('load_3d_lut', { path: e.target.value });
         if (!lutRequestIsCurrent(request)) return;
         if (activeId) pushUndoState();
         await applyLUT(lutData, e.target.value, false, {
             ...request,
             lutDomain: nextDomain,
+            lutStage: nextStage,
         });
     } catch(err) {
         if (!lutRequestIsCurrent(request)) return;
@@ -5183,6 +5276,7 @@ btnLoadLUT.addEventListener('click', async () => {
             await applyLUT(lutData, path, false, {
                 ...request,
                 lutDomain: 'display_srgb',
+                lutStage: 'look',
             });
         }
     } catch(e) {
@@ -5196,9 +5290,17 @@ btnLoadLUT.addEventListener('click', async () => {
 
 selectLutDomain.addEventListener('change', async event => {
     if (!hasLUT) return;
+    // Built-in entries route from the manifest; the domain switch belongs to
+    // external custom cubes only.
+    if (!currentLutPath) {
+        event.target.value = currentLutDomain;
+        return;
+    }
     if (activeId) pushUndoState();
     currentLutDomain = event.target.value === 'cineon_log' ? 'cineon_log' : 'display_srgb';
+    currentLutStage = lutStageForDomain(currentLutDomain);
     event.target.value = currentLutDomain;
+    updateLutControlAvailability();
     requestRender();
     requestThumbnailSync();
     try {
@@ -5729,7 +5831,7 @@ function applyDevelopUniforms({
     baseUniform1f(u_lut_opacity_loc, parseFloat(sliders.lutOpacity.el.value));
     baseUniform1i(u_has_lut_loc, hasLUT ? 1 : 0);
     baseUniform1i(u_lut_is_1d_loc, is1DLUT ? 1 : 0);
-    baseUniform1i(u_lut_domain_loc, currentLutDomain === 'cineon_log' ? 1 : 0);
+    baseUniform1i(u_lut_stage_loc, currentLutStage === 'print' ? 1 : 0);
     baseUniform3fv(u_lut_domain_min_loc, currentLutDomainMin);
     baseUniform3fv(u_lut_domain_max_loc, currentLutDomainMax);
     baseUniform1f(u_print_paper_tint_loc, parseFloat(sliders.paperBaseTint.el.value));

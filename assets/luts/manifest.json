@@ -26,232 +26,255 @@
     {
       "id": "builtin:color-print/kodak-portra-endura",
       "category": "color-print",
+      "stage": "print",
       "name_en": "Kodak Portra Endura",
       "name_zh": "柯达 Portra Endura",
       "file": "Kodak Portra Endura.cube.gz",
-      "default_domain": "display_srgb",
-      "license": "CC BY-SA 4.0",
-      "source": "spektrafilm 3bb2c2d: Kodak Portra 400 × Kodak Portra Endura, sRGB→sRGB, 33³"
-    },
-    {
-      "id": "builtin:color-print/kodak-endura-premier",
-      "category": "color-print",
-      "name_en": "Kodak Endura Premier",
-      "name_zh": "柯达 Endura Premier",
-      "file": "Kodak Endura Premier.cube.gz",
-      "default_domain": "display_srgb",
-      "license": "CC BY-SA 4.0",
-      "source": "spektrafilm 3bb2c2d: Kodak Portra 400 × Kodak Endura Premier, sRGB→sRGB, 33³"
+      "default_domain": "cineon_log",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm spectral print model: Kodak E-4021 public RA-4 dye density + soft portrait H&D, D50 viewing, Cineon Log input, 33^3"
     },
     {
       "id": "builtin:color-print/kodak-supra-endura",
       "category": "color-print",
+      "stage": "print",
       "name_en": "Kodak Supra Endura",
       "name_zh": "柯达 Supra Endura",
       "file": "Kodak Supra Endura.cube.gz",
-      "default_domain": "display_srgb",
-      "license": "CC BY-SA 4.0",
-      "source": "spektrafilm 3bb2c2d: Kodak Portra 400 × Kodak Supra Endura, sRGB→sRGB, 33³"
+      "default_domain": "cineon_log",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm spectral print model: Kodak E-4021 public RA-4 dye density + standard H&D, D50 viewing, Cineon Log input, 33^3"
     },
     {
       "id": "builtin:color-print/kodak-ultra-endura",
       "category": "color-print",
+      "stage": "print",
       "name_en": "Kodak Ultra Endura",
       "name_zh": "柯达 Ultra Endura",
       "file": "Kodak Ultra Endura.cube.gz",
-      "default_domain": "display_srgb",
-      "license": "CC BY-SA 4.0",
-      "source": "spektrafilm 3bb2c2d: Kodak Portra 400 × Kodak Ultra Endura, sRGB→sRGB, 33³"
+      "default_domain": "cineon_log",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm spectral print model: Kodak E-4021 public RA-4 dye density + high-contrast H&D, D50 viewing, Cineon Log input, 33^3"
+    },
+    {
+      "id": "builtin:color-print/kodak-endura-premier",
+      "category": "color-print",
+      "stage": "print",
+      "name_en": "Kodak Endura Premier",
+      "name_zh": "柯达 Endura Premier",
+      "file": "Kodak Endura Premier.cube.gz",
+      "default_domain": "cineon_log",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm spectral print model: Kodak E-4070 public dye density + digitized E-4070 H&D, D50 viewing, Cineon Log input, 33^3"
     },
     {
       "id": "builtin:color-print/kodak-ektacolor-edge",
       "category": "color-print",
+      "stage": "print",
       "name_en": "Kodak Ektacolor Edge",
       "name_zh": "柯达 Ektacolor Edge",
       "file": "Kodak Ektacolor Edge.cube.gz",
-      "default_domain": "display_srgb",
-      "license": "CC BY-SA 4.0",
-      "source": "spektrafilm 3bb2c2d: Kodak Portra 400 × Kodak Ektacolor Edge, sRGB→sRGB, 33³"
+      "default_domain": "cineon_log",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm spectral print model: Kodak E-4021/E-4070 public RA-4 dye density + Ektacolor Edge public H&D, D50 viewing, Cineon Log input, 33^3"
     },
     {
       "id": "builtin:color-print/fujifilm-crystal-archive",
       "category": "color-print",
+      "stage": "print",
       "name_en": "Fujifilm Crystal Archive",
       "name_zh": "富士 Crystal Archive",
       "file": "Fujifilm Crystal Archive.cube.gz",
-      "default_domain": "display_srgb",
-      "license": "CC BY-SA 4.0",
-      "source": "spektrafilm 3bb2c2d: Fujifilm PRO 400H × Fujifilm Crystal Archive Type II, sRGB→sRGB, 33³"
+      "default_domain": "cineon_log",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm spectral print model: Fujifilm AF3-198E public dye density + independent monotone RA-4 H&D fit, D50 viewing, Cineon Log input, 33^3"
     },
     {
       "id": "builtin:cinema-print/kodak-2383-d55",
       "category": "cinema-print",
+      "stage": "print",
       "name_en": "Kodak 2383 D55",
       "name_zh": "柯达 2383 D55",
       "file": "Kodak 2383 D55.cube.gz",
-      "default_domain": "display_srgb",
-      "license": "CC BY-SA 4.0",
-      "source": "spektrafilm 3bb2c2d: Kodak Vision3 250D × Kodak Vision 2383, D55 scan/view, sRGB→sRGB, 33³"
+      "default_domain": "cineon_log",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm spectral print model: Kodak H-1-2383 public dye density + digitized H-1-2383 H&D, D60-balanced dyes rendered under D55 with partial chromatic adaptation (warm 2383 D55 viewing), Cineon Log input, 33^3"
     },
     {
       "id": "builtin:cinema-print/kodak-2383-d60",
       "category": "cinema-print",
+      "stage": "print",
       "name_en": "Kodak 2383 D60",
       "name_zh": "柯达 2383 D60",
       "file": "Kodak 2383.cube.gz",
-      "default_domain": "display_srgb",
-      "license": "CC BY-SA 4.0",
-      "source": "spektrafilm 3bb2c2d: Kodak Vision3 250D × Kodak Vision 2383, D60 scan/view, sRGB→sRGB, 33³"
+      "default_domain": "cineon_log",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm spectral print model: Kodak H-1-2383 public dye density + digitized H-1-2383 H&D, D60-balanced dyes rendered under D60 with partial chromatic adaptation (neutral-warm 2383 D60 viewing), Cineon Log input, 33^3"
     },
     {
       "id": "builtin:cinema-print/kodak-2383-d65",
       "category": "cinema-print",
+      "stage": "print",
       "name_en": "Kodak 2383 D65",
       "name_zh": "柯达 2383 D65",
       "file": "Kodak 2383 D65.cube.gz",
-      "default_domain": "display_srgb",
-      "license": "CC BY-SA 4.0",
-      "source": "spektrafilm 3bb2c2d: Kodak Vision3 250D × Kodak Vision 2383, D65 scan/view, sRGB→sRGB, 33³"
+      "default_domain": "cineon_log",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm spectral print model: Kodak H-1-2383 public dye density + digitized H-1-2383 H&D, D60-balanced dyes rendered under D65 with full chromatic adaptation (cool-neutral 2383 D65 viewing), Cineon Log input, 33^3"
     },
     {
       "id": "builtin:cinema-print/kodak-2393",
       "category": "cinema-print",
+      "stage": "print",
       "name_en": "Kodak 2393",
       "name_zh": "柯达 2393",
       "file": "Kodak 2393.cube.gz",
-      "default_domain": "display_srgb",
-      "license": "CC BY-SA 4.0",
-      "source": "spektrafilm 3bb2c2d: Kodak Vision3 250D × Kodak Vision 2393, sRGB→sRGB, 33³"
+      "default_domain": "cineon_log",
+      "license": "GPL-3.0-only",
+      "source": "NexFilm spectral print model: Kodak H-1-2393 public dye density + independent higher-black/contrast monotone H&D fit, D60 projection, Cineon Log input, 33^3"
     },
     {
       "id": "builtin:bw-paper/ilford-mgfb-00",
       "category": "bw-paper",
+      "stage": "print",
       "name_en": "Ilford MGFB Grade 00",
       "name_zh": "依尔福 MGFB 00 号",
       "file": "Ilford MGFB 00.cube.gz",
-      "default_domain": "display_srgb",
+      "default_domain": "cineon_log",
       "license": "GPL-3.0-only",
-      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 150–170"
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 150-170, neutral Cineon Log print response, 33^3"
     },
     {
       "id": "builtin:bw-paper/ilford-mgfb-0",
       "category": "bw-paper",
+      "stage": "print",
       "name_en": "Ilford MGFB Grade 0",
       "name_zh": "依尔福 MGFB 0 号",
       "file": "Ilford MGFB 0.cube.gz",
-      "default_domain": "display_srgb",
+      "default_domain": "cineon_log",
       "license": "GPL-3.0-only",
-      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 130–150"
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 130-150, neutral Cineon Log print response, 33^3"
     },
     {
       "id": "builtin:bw-paper/ilford-mgfb-1",
       "category": "bw-paper",
+      "stage": "print",
       "name_en": "Ilford MGFB Grade 1",
       "name_zh": "依尔福 MGFB 1 号",
       "file": "Ilford MGFB 1.cube.gz",
-      "default_domain": "display_srgb",
+      "default_domain": "cineon_log",
       "license": "GPL-3.0-only",
-      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 110–130"
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 110-130, neutral Cineon Log print response, 33^3"
     },
     {
       "id": "builtin:bw-paper/ilford-mgfb-2",
       "category": "bw-paper",
+      "stage": "print",
       "name_en": "Ilford MGFB Grade 2",
       "name_zh": "依尔福 MGFB 2 号",
       "file": "Ilford MGFB 2.cube.gz",
-      "default_domain": "display_srgb",
+      "default_domain": "cineon_log",
       "license": "GPL-3.0-only",
-      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 90–110"
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 90-110, neutral Cineon Log print response, 33^3"
     },
     {
       "id": "builtin:bw-paper/ilford-mgfb-3",
       "category": "bw-paper",
+      "stage": "print",
       "name_en": "Ilford MGFB Grade 3",
       "name_zh": "依尔福 MGFB 3 号",
       "file": "Ilford MGFB 3.cube.gz",
-      "default_domain": "display_srgb",
+      "default_domain": "cineon_log",
       "license": "GPL-3.0-only",
-      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 75–90"
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 75-90, neutral Cineon Log print response, 33^3"
     },
     {
       "id": "builtin:bw-paper/ilford-mgfb-4",
       "category": "bw-paper",
+      "stage": "print",
       "name_en": "Ilford MGFB Grade 4",
       "name_zh": "依尔福 MGFB 4 号",
       "file": "Ilford MGFB 4.cube.gz",
-      "default_domain": "display_srgb",
+      "default_domain": "cineon_log",
       "license": "GPL-3.0-only",
-      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 60–75"
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 60-75, neutral Cineon Log print response, 33^3"
     },
     {
       "id": "builtin:bw-paper/ilford-mgfb-5",
       "category": "bw-paper",
+      "stage": "print",
       "name_en": "Ilford MGFB Grade 5",
       "name_zh": "依尔福 MGFB 5 号",
       "file": "Ilford MGFB 5.cube.gz",
-      "default_domain": "display_srgb",
+      "default_domain": "cineon_log",
       "license": "GPL-3.0-only",
-      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 45–60"
+      "source": "NexFilm datasheet model: Ilford Multigrade FB Classic ISO R 45-60, neutral Cineon Log print response, 33^3"
     },
     {
       "id": "builtin:stylized/kodak-portra-400",
       "category": "stylized",
+      "stage": "look",
       "name_en": "Kodak Portra 400",
       "name_zh": "柯达 Portra 400",
       "file": "Kodak Portra 400.cube.gz",
       "default_domain": "display_srgb",
       "license": "CC BY-SA 4.0",
-      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1: negative_new/kodak_portra_400.png"
+      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1 HaldCLUT, resampled to Display sRGB 33^3"
     },
     {
       "id": "builtin:stylized/kodak-ektar-100",
       "category": "stylized",
+      "stage": "look",
       "name_en": "Kodak Ektar 100",
       "name_zh": "柯达 Ektar 100",
       "file": "Kodak Ektar 100.cube.gz",
       "default_domain": "display_srgb",
       "license": "CC BY-SA 4.0",
-      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1: negative_color/kodak_ektar_100.png"
+      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1 HaldCLUT, resampled to Display sRGB 33^3"
     },
     {
       "id": "builtin:stylized/fujifilm-velvia-50",
       "category": "stylized",
+      "stage": "look",
       "name_en": "Fujifilm Velvia 50",
       "name_zh": "富士 Velvia 50",
       "file": "Fujifilm Velvia 50.cube.gz",
       "default_domain": "display_srgb",
       "license": "CC BY-SA 4.0",
-      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1: colorslide/fuji_velvia_50.png"
+      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1 HaldCLUT, resampled to Display sRGB 33^3"
     },
     {
       "id": "builtin:stylized/fujifilm-provia-100f",
       "category": "stylized",
+      "stage": "look",
       "name_en": "Fujifilm Provia 100F",
       "name_zh": "富士 Provia 100F",
       "file": "Fujifilm Provia 100F.cube.gz",
       "default_domain": "display_srgb",
       "license": "CC BY-SA 4.0",
-      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1: colorslide/fuji_provia_100f.png"
+      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1 HaldCLUT, resampled to Display sRGB 33^3"
     },
     {
       "id": "builtin:stylized/fujifilm-fp-100c",
       "category": "stylized",
+      "stage": "look",
       "name_en": "Fujifilm FP-100C",
       "name_zh": "富士 FP-100C",
       "file": "Fujifilm FP-100C.cube.gz",
       "default_domain": "display_srgb",
       "license": "CC BY-SA 4.0",
-      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1: instant_pro/fuji_fp_100c.png"
+      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1 HaldCLUT, resampled to Display sRGB 33^3"
     },
     {
       "id": "builtin:stylized/kodak-tri-x-400",
       "category": "stylized",
+      "stage": "look",
       "name_en": "Kodak Tri-X 400",
       "name_zh": "柯达 Tri-X 400",
       "file": "Kodak Tri-X 400.cube.gz",
       "default_domain": "display_srgb",
       "license": "CC BY-SA 4.0",
-      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1: bw/kodak_tri_x_400.png"
+      "source": "RawTherapee Film Simulation Collection via Retro-Film-LUTs luts-v1 HaldCLUT, resampled to Display sRGB 33^3"
     }
   ]
 }

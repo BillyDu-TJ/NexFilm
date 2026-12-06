@@ -302,6 +302,7 @@
               name_en: entry.name_en,
               name_zh: entry.name_zh || entry.name_en,
               path: `assets/luts/${entry.file}`,
+              stage: entry.stage || 'look',
               default_domain: entry.default_domain || 'display_srgb',
               license: entry.license || 'GPL-3.0-only',
               source: entry.source || ''

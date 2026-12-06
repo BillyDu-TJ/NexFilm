@@ -69,7 +69,7 @@ The inspector situated on the right side of the Develop view serves as the contr
 7. **Look**: Broad aesthetic grading controls including Exposure, Gamma, Contrast, Highlights, Shadows, Saturation, Temperature, and Tint.
 8. **Detail**: Spatial frequency sharpening (Amount, Radius, Detail, Masking) and local contrast adjustments (Texture, Clarity, Dehaze).
 9. **Sprocket**: Interactive sprocket hole color sampling, detection tolerance bounds, and transition edge feathering.
-10. **Print Emulation**: 23 compressed 33³ 3D LUTs grouped into color paper, cinema print, B&W paper, and creative looks, with an on-demand input-domain control plus paper-base tint, print-contrast, and opacity.
+10. **Print Emulation**: 23 compressed 33³ 3D LUTs grouped into color paper, cinema print, B&W paper, and creative looks. Single-slot automatic routing sends paper LUTs into the Cineon front fork before Tone Curves and keeps stylized looks at the Display sRGB end; the input-domain selector appears only for external custom LUTs, and paper-base tint / print contrast are active only in paper mode.
 
 To keep adjustments precise and reduce accidental changes, the inspector follows four interaction rules:
 - **Section Navigation Dots**: A vertical rail of small dots sits on the left edge of the inspector. Click any dot to scroll to that module.
