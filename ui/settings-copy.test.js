@@ -297,5 +297,28 @@ const samePolarityTarget = mergeCopyPayload(
 assert.equal(samePolarityTarget.params.inversion_enabled, true);
 assert.equal(samePolarityTarget.warnings, undefined);
 
+const targetDust = [{ id: 'target-dust', points: [[0.4, 0.5]], radius: 0.01 }];
+const sourceDust = [{ id: 'source-dust', points: [[0.2, 0.2]], radius: 0.02 }];
+const allSettingsCopy = createCopyPayload(
+    { ...sourceParams, dust_spots: sourceDust },
+    sourceGeom,
+    ['filmBase', 'densityLimits', 'exposure', 'tint', 'crop', 'rotateFlip', 'perspective']
+);
+assert.equal(
+    Object.prototype.hasOwnProperty.call(allSettingsCopy.params, 'dust_spots'),
+    false,
+    'dust spots must never be part of Copy Settings'
+);
+const mergedDustTarget = mergeCopyPayload(
+    { ...currentParams, dust_spots: targetDust },
+    currentGeom,
+    allSettingsCopy
+);
+assert.deepEqual(
+    mergedDustTarget.params.dust_spots,
+    targetDust,
+    'pasting other settings must preserve the target frame dust'
+);
+
 assert.throws(() => createCopyPayload(sourceParams, sourceGeom, []), /At least one/);
 console.log('Settings copy module tests passed.');

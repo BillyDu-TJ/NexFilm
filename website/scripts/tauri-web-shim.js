@@ -511,6 +511,7 @@
     sprocket_uv: [-1.0, -1.0],
     sprocket_tolerance: 0.10,
     sprocket_feather: 0.05
+    ,dust_spots: []
   };
 
   const activeGeomState = {
@@ -745,6 +746,18 @@
       case 'update_tuning_parameters':
         if (args.params) Object.assign(activeParamsState, args.params);
         return true;
+
+      case 'set_dust_spots':
+        activeParamsState.dust_spots = Array.isArray(args.spots) ? args.spots : [];
+        return {
+          rect: { x: 0, y: 0, width: 0, height: 0 },
+          pixelsBase64: '',
+          cleanPixelsBase64: '',
+          spots: activeParamsState.dust_spots
+        };
+
+      case 'suggest_dust_source':
+        return [0.08, 0.02];
 
       case 'update_geometry':
         if (args.geom) Object.assign(activeGeomState, args.geom);

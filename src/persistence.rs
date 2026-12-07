@@ -132,6 +132,7 @@ pub fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
             film_polarity TEXT NOT NULL DEFAULT 'negative',
             inversion_enabled INTEGER NOT NULL DEFAULT 0,
             source_region TEXT,
+            dust_spots TEXT NOT NULL DEFAULT '[]',
             thumbnail_base64 TEXT,
             embedded_thumb_base64 TEXT,
             rendered_thumb_base64 TEXT,
@@ -269,6 +270,9 @@ pub fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
     migrate_density_contract(connection)?;
     migrate_retired_density_recipe(connection)?;
     migrate_p11_calibration_contract(connection)?;
+    // Added after the table rebuilds above so a pre-Phase-4 database keeps the
+    // column when frame identity or virtual-frame constraints are migrated.
+    add_column_if_missing(connection, "dust_spots", "TEXT NOT NULL DEFAULT '[]'")?;
     Ok(())
 }
 
@@ -438,6 +442,7 @@ fn migrate_frame_identity_schema(connection: &Connection) -> rusqlite::Result<()
             film_polarity TEXT NOT NULL DEFAULT 'negative',
             inversion_enabled INTEGER NOT NULL DEFAULT 0,
             source_region TEXT,
+            dust_spots TEXT NOT NULL DEFAULT '[]',
             thumbnail_base64 TEXT,
             embedded_thumb_base64 TEXT,
             rendered_thumb_base64 TEXT,
@@ -476,7 +481,7 @@ fn migrate_frame_identity_schema(connection: &Connection) -> rusqlite::Result<()
                     row.get::<_, Option<String>>(10)?,
                     row.get::<_, Option<String>>(11)?,
                     row.get::<_, Option<String>>(12)?,
-                    row.get::<_, String>(13)?,
+                    row.get::<_, Option<String>>(13)?,
                     row.get::<_, i64>(14)?,
                     row.get::<_, i64>(15)?,
                     row.get::<_, i64>(16)?,
@@ -607,6 +612,7 @@ fn migrate_virtual_frame_uniqueness(connection: &Connection) -> rusqlite::Result
             film_polarity TEXT NOT NULL DEFAULT 'negative',
             inversion_enabled INTEGER NOT NULL DEFAULT 0,
             source_region TEXT,
+            dust_spots TEXT NOT NULL DEFAULT '[]',
             thumbnail_base64 TEXT,
             embedded_thumb_base64 TEXT,
             rendered_thumb_base64 TEXT,
@@ -1776,14 +1782,16 @@ pub fn save_virtual_frames_and_rolls(
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let dust_spots = serde_json::to_string(&item.params.dust_spots)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         transaction.execute(
             "INSERT INTO image_states (
                 frame_id, roll_id, file_path, source_path, film_polarity,
-                inversion_enabled, source_region, thumbnail_base64,
+                inversion_enabled, source_region, dust_spots, thumbnail_base64,
                 embedded_thumb_base64, rendered_thumb_base64, params, geom,
                 base_color, pipeline_state, math_version, raw_decode_version,
                 updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(frame_id) DO UPDATE SET
                 roll_id=excluded.roll_id,
                 file_path=excluded.file_path,
@@ -1791,6 +1799,7 @@ pub fn save_virtual_frames_and_rolls(
                 film_polarity=excluded.film_polarity,
                 inversion_enabled=excluded.inversion_enabled,
                 source_region=excluded.source_region,
+                dust_spots=excluded.dust_spots,
                 thumbnail_base64=excluded.thumbnail_base64,
                 embedded_thumb_base64=excluded.embedded_thumb_base64,
                 rendered_thumb_base64=excluded.rendered_thumb_base64,
@@ -1809,6 +1818,7 @@ pub fn save_virtual_frames_and_rolls(
                 item.params.film_polarity.as_str(),
                 i64::from(item.params.inversion_enabled),
                 source_region,
+                dust_spots,
                 item.preferred_thumbnail(),
                 item.embedded_thumbnail_base64,
                 item.rendered_thumbnail_base64,
@@ -1855,14 +1865,16 @@ pub fn replace_virtual_frames_and_rolls(
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let dust_spots = serde_json::to_string(&item.params.dust_spots)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         transaction.execute(
             "INSERT INTO image_states (
                 frame_id, roll_id, file_path, source_path, film_polarity,
-                inversion_enabled, source_region, thumbnail_base64,
+                inversion_enabled, source_region, dust_spots, thumbnail_base64,
                 embedded_thumb_base64, rendered_thumb_base64, params, geom,
                 base_color, pipeline_state, math_version, raw_decode_version,
                 updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(frame_id) DO UPDATE SET
                 roll_id=excluded.roll_id,
                 file_path=excluded.file_path,
@@ -1870,6 +1882,7 @@ pub fn replace_virtual_frames_and_rolls(
                 film_polarity=excluded.film_polarity,
                 inversion_enabled=excluded.inversion_enabled,
                 source_region=excluded.source_region,
+                dust_spots=excluded.dust_spots,
                 thumbnail_base64=excluded.thumbnail_base64,
                 embedded_thumb_base64=excluded.embedded_thumb_base64,
                 rendered_thumb_base64=excluded.rendered_thumb_base64,
@@ -1888,6 +1901,7 @@ pub fn replace_virtual_frames_and_rolls(
                 item.params.film_polarity.as_str(),
                 i64::from(item.params.inversion_enabled),
                 source_region,
+                dust_spots,
                 item.preferred_thumbnail(),
                 item.embedded_thumbnail_base64,
                 item.rendered_thumbnail_base64,
@@ -3782,5 +3796,49 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn phase4a_migration_adds_dust_spots_without_touching_existing_frames() {
+        let connection = Connection::open_in_memory().unwrap();
+        configure_connection(&connection).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE image_states (
+                    frame_id TEXT NOT NULL PRIMARY KEY,
+                    roll_id TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    source_path TEXT NOT NULL DEFAULT '',
+                    film_polarity TEXT NOT NULL DEFAULT 'negative',
+                    inversion_enabled INTEGER NOT NULL DEFAULT 0,
+                    source_region TEXT,
+                    thumbnail_base64 TEXT,
+                    embedded_thumb_base64 TEXT,
+                    rendered_thumb_base64 TEXT,
+                    params TEXT,
+                    geom TEXT,
+                    base_color TEXT,
+                    pipeline_state TEXT NOT NULL DEFAULT '{}',
+                    math_version INTEGER NOT NULL DEFAULT 3,
+                    raw_decode_version INTEGER NOT NULL DEFAULT 6,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO image_states (frame_id, roll_id, file_path, params)
+                VALUES ('legacy-frame', 'roll-a', 'legacy.dng', '{}');",
+            )
+            .unwrap();
+
+        init_schema(&connection).unwrap();
+
+        let columns = image_state_columns(&connection).unwrap();
+        assert!(columns.contains("dust_spots"));
+        let dust: String = connection
+            .query_row(
+                "SELECT dust_spots FROM image_states WHERE frame_id = 'legacy-frame'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(dust, "[]");
     }
 }

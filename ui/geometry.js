@@ -173,6 +173,42 @@
         return mapped.every(Number.isFinite) ? mapped : null;
     }
 
+    function inversePerspectivePoint(point, geom) {
+        let candidate = [numberOrZero(point[0]), numberOrZero(point[1])];
+        for (let iteration = 0; iteration < 16; iteration++) {
+            const mapped = mapPerspectivePoint(candidate, geom);
+            if (!mapped) return null;
+            const errorX = numberOrZero(point[0]) - mapped[0];
+            const errorY = numberOrZero(point[1]) - mapped[1];
+            candidate[0] += errorX;
+            candidate[1] += errorY;
+            if (Math.abs(errorX) + Math.abs(errorY) < 1e-7) break;
+        }
+        const verify = mapPerspectivePoint(candidate, geom);
+        if (!verify) return null;
+        const residual = Math.abs(verify[0] - numberOrZero(point[0]))
+            + Math.abs(verify[1] - numberOrZero(point[1]));
+        return residual < 1e-4 ? candidate : null;
+    }
+
+    function inverseLensDistortionPoint(point, geom) {
+        let candidate = [numberOrZero(point[0]), numberOrZero(point[1])];
+        for (let iteration = 0; iteration < 16; iteration++) {
+            const mapped = mapLensDistortionPoint(candidate, geom);
+            if (!mapped) return null;
+            const errorX = numberOrZero(point[0]) - mapped[0];
+            const errorY = numberOrZero(point[1]) - mapped[1];
+            candidate[0] += errorX;
+            candidate[1] += errorY;
+            if (Math.abs(errorX) + Math.abs(errorY) < 1e-7) break;
+        }
+        const verify = mapLensDistortionPoint(candidate, geom);
+        if (!verify) return null;
+        const residual = Math.abs(verify[0] - numberOrZero(point[0]))
+            + Math.abs(verify[1] - numberOrZero(point[1]));
+        return residual < 1e-4 ? candidate : null;
+    }
+
     function getConstrainedPerspectiveScale(geom) {
         const state = normalizeGeometryState(geom);
         const crop = state.crop_rect;
@@ -785,6 +821,8 @@
         getFilmAreaCalibrationDraft,
         mapPerspectivePoint,
         mapLensDistortionPoint,
+        inversePerspectivePoint,
+        inverseLensDistortionPoint,
         getConstrainedPerspectiveScale,
         getOrientedDimensions,
         mapOrientedPointToSource,

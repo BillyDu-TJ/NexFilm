@@ -398,4 +398,35 @@ assert.ok(
     'quarter turns adapt the fixed stage scale to the upright portrait dimensions'
 );
 
+// Dust overlay markers walk the same geometry chain in reverse. These
+// round-trips keep a source UV pinned to the same picture point after
+// perspective/distortion edits.
+const dustGeometry = {
+    ...tilted,
+    perspective_vertical: 28,
+    perspective_horizontal: -17,
+    perspective_aspect: 12,
+    lens_distortion: -24,
+    perspective_scale: 1.22,
+};
+for (const sourcePoint of [[0.18, 0.22], [0.5, 0.5], [0.83, 0.71]]) {
+    const oriented = geometry.mapSourcePointToOriented(
+        sourcePoint,
+        3000,
+        2000,
+        dustGeometry
+    );
+    const lensInput = geometry.inverseLensDistortionPoint(oriented, dustGeometry);
+    assert.ok(lensInput, 'lens distortion must have an inverse');
+    const perspectiveInput = geometry.inversePerspectivePoint(lensInput, dustGeometry);
+    assert.ok(perspectiveInput, 'perspective must have an inverse');
+    const perspectiveRoundTrip = geometry.mapPerspectivePoint(perspectiveInput, dustGeometry);
+    const lensRoundTrip = geometry.mapLensDistortionPoint(perspectiveRoundTrip, dustGeometry);
+    assert.ok(
+        Math.abs(lensRoundTrip[0] - oriented[0]) < 1e-5
+            && Math.abs(lensRoundTrip[1] - oriented[1]) < 1e-5,
+        'source-space dust markers must round-trip through perspective and lens distortion'
+    );
+}
+
 console.log('Calibration edge geometry tests passed.');

@@ -469,6 +469,7 @@ mod tests {
                     thumbnail_base64 TEXT,
                     embedded_thumb_base64 TEXT,
                     rendered_thumb_base64 TEXT,
+                    dust_spots TEXT NOT NULL DEFAULT '[]',
                     updated_at INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (roll_id, file_path)
                 );",
@@ -541,6 +542,56 @@ mod tests {
         assert_eq!(thumbnail, "target-render");
         assert_eq!(rendered, None);
         assert_eq!(updated_at, 123);
+    }
+
+    #[test]
+    fn copy_settings_never_touches_target_dust_spots() {
+        let mut connection = connection();
+        let source = ImageKey {
+            frame_id: None,
+            roll_id: "r1".into(),
+            file_path: "source.nef".into(),
+        };
+        let target = ImageKey {
+            frame_id: None,
+            roll_id: "r1".into(),
+            file_path: "target.nef".into(),
+        };
+        insert(&connection, &source, json!({}), "source-render");
+        insert(&connection, &target, json!({}), "target-render");
+        connection
+            .execute(
+                "UPDATE image_states SET dust_spots = ?1
+                 WHERE roll_id = 'r1' AND file_path = 'source.nef'",
+                params![r#"[{"id":"source"}]"#],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE image_states SET dust_spots = ?1
+                 WHERE roll_id = 'r1' AND file_path = 'target.nef'",
+                params![r#"[{"id":"target"}]"#],
+            )
+            .unwrap();
+
+        copy_settings_transaction(
+            &mut connection,
+            &source,
+            std::slice::from_ref(&target),
+            &[GEOMETRY_MODULE.to_string(), FILM_BASE_MODULE.to_string()],
+            456,
+        )
+        .unwrap();
+
+        let dust: String = connection
+            .query_row(
+                "SELECT dust_spots FROM image_states
+                 WHERE roll_id = 'r1' AND file_path = 'target.nef'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(dust, r#"[{"id":"target"}]"#);
     }
 
     #[test]

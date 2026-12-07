@@ -7,6 +7,7 @@ pub mod commands;
 pub mod core_math;
 pub(crate) mod dng_opcode;
 pub(crate) mod dng_writer;
+pub mod dust_removal;
 pub mod film_border;
 pub mod geometry;
 pub mod io_processor;

@@ -113,6 +113,8 @@ fn main() {
             nexfilm_engine::commands::reset_image_development,
             nexfilm_engine::commands::restore_image_edit_state,
             nexfilm_engine::commands::update_tuning_parameters,
+            nexfilm_engine::commands::set_dust_spots,
+            nexfilm_engine::commands::suggest_dust_source,
             nexfilm_engine::commands::set_frames_film_polarity,
             nexfilm_engine::commands::set_frame_inversion,
             nexfilm_engine::commands::set_roll_film_polarity,

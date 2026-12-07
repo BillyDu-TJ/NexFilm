@@ -700,7 +700,7 @@ body > header > div:last-child button:hover { background: var(--control) !import
     transition: transform .14s ease, background .14s ease;
 }
 .perspective-toggle input:checked { background: var(--accent); border-color: var(--accent); }
-.perspective-toggle input:checked::after { background: #17110d; transform: translateX(14px); }
+.perspective-toggle input:checked::after { background: #ffffff; transform: translateX(14px); }
 .perspective-panel-footer { padding: 14px 20px 18px; border-top: 1px solid var(--line); }
 .perspective-panel-footer button {
     width: 100%;
@@ -714,6 +714,92 @@ body > header > div:last-child button:hover { background: var(--control) !import
 }
 .perspective-panel-footer button:hover:not(:disabled) { background: var(--control-hover); }
 .perspective-panel button:disabled, .perspective-panel input:disabled { cursor: not-allowed; opacity: .38; }
+.dust-mode-segment {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 4px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--control);
+}
+.dust-mode-segment button {
+    min-height: 30px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 650;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+}
+.dust-mode-segment button.is-active {
+    color: var(--text);
+    background: var(--panel);
+    box-shadow: 0 1px 3px rgb(0 0 0 / .15);
+}
+.dust-panel-body { gap: 14px; }
+.dust-divider { height: 1px; background: var(--line); }
+.dust-control.is-disabled { opacity: .52; }
+.dust-visualize-toggle, .dust-show-pins { align-items: center; }
+.dust-management { display: grid; gap: 10px; }
+.dust-management-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--muted);
+    font-size: 11px;
+    letter-spacing: .04em;
+}
+.dust-management-row strong { color: var(--text); font-size: 12px; }
+.dust-clear-button {
+    min-height: 32px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--panel);
+    color: var(--text);
+    font-size: 11px;
+    font-weight: 600;
+}
+.dust-clear-button:hover:not(:disabled) { background: var(--control-hover); }
+.dust-shortcuts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    font-size: 9px;
+    color: var(--muted);
+    letter-spacing: .03em;
+}
+.dust-shortcuts kbd {
+    display: inline-flex;
+    min-width: 16px;
+    height: 16px;
+    align-items: center;
+    justify-content: center;
+    padding: 0 4px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--control);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 9px;
+}
+#dust-overlay {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 20;
+    pointer-events: none;
+    touch-action: none;
+}
+#dust-overlay.is-active {
+    pointer-events: auto;
+    cursor: crosshair;
+}
+#dust-overlay.is-panning { cursor: grab; }
+#dust-overlay.is-source-picker { cursor: copy; }
 .crop-aspect-control { display: grid; gap: 8px; }
 .crop-aspect-control label { color: var(--text); font-size: 12px; font-weight: 540; }
 .crop-aspect-control select {
@@ -4262,4 +4348,36 @@ body[data-theme="light"] #webgl-recovery-message { color: #52525b; }
 #btn-auto-color.is-primary-invert {
     border-color: #38bdf8;
     box-shadow: 0 0 0 1px rgba(56, 189, 248, .55), 0 0 18px rgba(14, 165, 233, .18);
+}
+
+/* The late global slider skin above paints disabled tracks with the active
+ * brand fill. Keep the Dust panel's unavailable controls visibly inert. */
+body[data-theme] #dust-panel input.custom-range:disabled::-webkit-slider-runnable-track {
+    background: color-mix(in srgb, var(--muted) 16%, transparent) !important;
+}
+body[data-theme] #dust-panel input.custom-range:disabled::-webkit-slider-thumb {
+    background: color-mix(in srgb, var(--text) 28%, transparent) !important;
+    border-color: color-mix(in srgb, var(--text) 18%, transparent) !important;
+}
+#dust-panel .perspective-control:has(input:disabled),
+#dust-panel .dust-visualize-toggle:has(input:disabled),
+#dust-panel .dust-show-pins:has(input:disabled) {
+    opacity: .55;
+}
+
+/* The Dust entry makes the labelled transform toolbar slightly wider than the
+ * 1440 px preview column. Tighten the shared spacing before dropping labels. */
+@media (min-width: 1101px) and (max-width: 1500px) {
+    #view-develop .transform-tools {
+        gap: 6px !important;
+    }
+
+    #view-develop .toolbar-btn {
+        padding-inline: 5px !important;
+        font-size: 11px !important;
+    }
+
+    #view-develop .crop-tools > .toolbar-btn {
+        padding-inline: 9px !important;
+    }
 }

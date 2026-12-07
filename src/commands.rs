@@ -6,10 +6,11 @@ use crate::app_state::{
     CalibrationReferenceSummary, CalibrationValidRange, CalibrationValidationReport,
     CalibrationValidationStatus, CaptureCalibrationParameters, ContentRange, ContentRangeScope,
     DensityAnchor, DensityAnchorConfidence, DensityAnchorScope, DensityAnchorSource,
-    DensityAnchors, EngineState, FilmItem, FilmMode, FilmPolarity, FilmstripItem, GeometryState,
-    InputDomainConfidence, InputDomainRecord, InputDomainSource, InputPrimaries, InputReference,
-    InputTransferCurve, LutDomain, PipelineProcessingReport, PipelineState, ProcessingContract,
-    RenderMapping, RenderMode, Roll, RollBaseStatus, RollCalibrationFormat, RollCalibrationMode,
+    DensityAnchors, DustPixelRect, DustProxyEncoding, DustSpot, DustWorkingProxy, EngineState,
+    FilmItem, FilmMode, FilmPolarity, FilmstripItem, GeometryState, InputDomainConfidence,
+    InputDomainRecord, InputDomainSource, InputPrimaries, InputReference, InputTransferCurve,
+    LutDomain, PipelineProcessingReport, PipelineState, ProcessingContract, RenderMapping,
+    RenderMode, Roll, RollBaseStatus, RollCalibrationFormat, RollCalibrationMode,
     RollCalibrationStatus, RollDmaxStatus, RollFrameStatus, RollToneStatus, SourceRegion,
     TuningParams, WorkingBasis, CALIBRATION_PROFILE_PAYLOAD_VERSION,
     CALIBRATION_PROFILE_SCHEMA_VERSION,
@@ -131,6 +132,9 @@ fn ensure_current_development_generation(epoch: &AtomicU64, generation: u64) -> 
 
 fn preserve_virtual_source_region(item: &FilmItem, params: &mut TuningParams) {
     params.source_region = item.params.source_region.clone();
+    // Dust is a per-frame physical defect. Ordinary tuning saves (sliders,
+    // geometry, paste Settings) must never overwrite it with a stale snapshot.
+    params.dust_spots = item.params.dust_spots.clone();
 }
 
 fn forward_indexed_results_in_order<T>(
@@ -3943,6 +3947,116 @@ fn relative_transmission_to_transport_proxy(
             }
         });
     transport
+}
+
+fn linear_srgb_u16_to_dust_f32(
+    source: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+) -> ImageBuffer<Rgb<f32>, Vec<f32>> {
+    let mut converted = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(source.width(), source.height());
+    converted
+        .as_mut()
+        .par_chunks_exact_mut(3)
+        .zip(source.as_raw().par_chunks_exact(3))
+        .for_each(|(target, pixel)| {
+            for channel in 0..3 {
+                target[channel] = pixel[channel] as f32 / 65535.0;
+            }
+        });
+    converted
+}
+
+fn dust_transport_sample(encoding: DustProxyEncoding, value: f32) -> u16 {
+    let encoded = match encoding {
+        DustProxyEncoding::LinearSrgbU16 | DustProxyEncoding::RelativeTransmission => {
+            value.clamp(0.0, 1.0)
+        }
+        DustProxyEncoding::ProPhotoLinear => encode_prophoto_transport_sample(value),
+    };
+    (encoded.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+fn encode_dust_patch_pixels(
+    patch: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    encoding: DustProxyEncoding,
+    quality_valid: Option<&[bool]>,
+    proxy_width: u32,
+    rect: DustPixelRect,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(rect.width as usize * rect.height as usize * 8);
+    for y in 0..rect.height {
+        for x in 0..rect.width {
+            let global_x = rect.x + x;
+            let global_y = rect.y + y;
+            let index = global_y as usize * proxy_width as usize + global_x as usize;
+            let pixel = patch.get_pixel(x, y).0;
+            for channel in 0..3 {
+                bytes.extend_from_slice(
+                    &dust_transport_sample(encoding, pixel[channel]).to_le_bytes(),
+                );
+            }
+            let alpha = quality_valid
+                .and_then(|valid| valid.get(index).copied())
+                .unwrap_or(true);
+            bytes.extend_from_slice(&(if alpha { u16::MAX } else { 0 }).to_le_bytes());
+        }
+    }
+    bytes
+}
+
+fn encode_clean_region_pixels(
+    source: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    encoding: DustProxyEncoding,
+    quality_valid: Option<&[bool]>,
+    rect: DustPixelRect,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(rect.width as usize * rect.height as usize * 8);
+    let width = source.width() as usize;
+    for y in rect.y..rect.y + rect.height {
+        for x in rect.x..rect.x + rect.width {
+            let index = y as usize * width + x as usize;
+            let pixel = source.get_pixel(x, y).0;
+            for channel in 0..3 {
+                bytes.extend_from_slice(
+                    &dust_transport_sample(encoding, pixel[channel]).to_le_bytes(),
+                );
+            }
+            let alpha = quality_valid
+                .and_then(|valid| valid.get(index).copied())
+                .unwrap_or(true);
+            bytes.extend_from_slice(&(if alpha { u16::MAX } else { 0 }).to_le_bytes());
+        }
+    }
+    bytes
+}
+
+fn copy_f32_region(
+    patch: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    target: &mut ImageBuffer<Rgb<f32>, Vec<f32>>,
+    rect: DustPixelRect,
+) {
+    for y in 0..rect.height {
+        for x in 0..rect.width {
+            *target.get_pixel_mut(rect.x + x, rect.y + y) = *patch.get_pixel(x, y);
+        }
+    }
+}
+
+fn update_transport_region(
+    transport: &mut ImageBuffer<Rgb<u16>, Vec<u16>>,
+    patch: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    encoding: DustProxyEncoding,
+    rect: DustPixelRect,
+) {
+    for y in 0..rect.height {
+        for x in 0..rect.width {
+            let pixel = patch.get_pixel(x, y).0;
+            *transport.get_pixel_mut(rect.x + x, rect.y + y) = Rgb([
+                dust_transport_sample(encoding, pixel[0]),
+                dust_transport_sample(encoding, pixel[1]),
+                dust_transport_sample(encoding, pixel[2]),
+            ]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -8387,15 +8501,17 @@ fn persist_import_batch(
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| format!("Failed to serialize source region: {error}"))?;
+        let dust_spots = serde_json::to_string(&item.params.dust_spots)
+            .map_err(|error| format!("Failed to serialize dust spots: {error}"))?;
         transaction
             .execute(
                 "INSERT INTO image_states (
                      frame_id, roll_id, file_path, source_path, film_polarity,
-                     inversion_enabled, source_region, thumbnail_base64, embedded_thumb_base64,
+                     inversion_enabled, source_region, dust_spots, thumbnail_base64, embedded_thumb_base64,
                      rendered_thumb_base64, params, geom, base_color, pipeline_state,
                      math_version, raw_decode_version, updated_at
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                  ON CONFLICT(frame_id) DO UPDATE SET
                  roll_id=excluded.roll_id,
                  file_path=excluded.file_path,
@@ -8403,6 +8519,7 @@ fn persist_import_batch(
                  film_polarity=excluded.film_polarity,
                  inversion_enabled=excluded.inversion_enabled,
                  source_region=excluded.source_region,
+                 dust_spots=excluded.dust_spots,
                  thumbnail_base64=excluded.thumbnail_base64,
                  embedded_thumb_base64=excluded.embedded_thumb_base64,
                  rendered_thumb_base64=COALESCE(excluded.rendered_thumb_base64, image_states.rendered_thumb_base64),
@@ -8421,6 +8538,7 @@ fn persist_import_batch(
                     item.params.film_polarity.as_str(),
                     i64::from(item.params.inversion_enabled),
                     source_region,
+                    dust_spots,
                     item.preferred_thumbnail(),
                     item.embedded_thumbnail_base64,
                     item.rendered_thumbnail_base64,
@@ -12052,6 +12170,7 @@ fn evict_proxy_if_needed(state: &EngineState) {
             break;
         };
         if let Some(oldest_id) = order.remove(victim_pos) {
+            state.dust_work_proxies.remove(&oldest_id);
             if let Some(item_arc) = state.items.get(&oldest_id) {
                 let mut item = write_lock(&item_arc);
                 item.original_proxy = None;
@@ -12209,6 +12328,7 @@ pub async fn prepare_proxy(
         file_path,
         roll_id,
         source_region,
+        dust_spots,
         current_long_edge,
         initial_persisted_state,
         cached_resolution_key,
@@ -12233,6 +12353,7 @@ pub async fn prepare_proxy(
             item.file_path.clone(),
             item.roll_id.clone(),
             item.params.source_region.clone(),
+            item.params.dust_spots.clone(),
             current_long_edge,
             item.pipeline_state.clone(),
             item.runtime_pipeline_key.clone(),
@@ -12327,6 +12448,7 @@ pub async fn prepare_proxy(
     if current_long_edge >= target_long_edge
         && cached_resolution_key.as_deref() == Some(initial_resolution_key.as_str())
         && auxiliary_ready
+        && state.dust_work_proxies.contains_key(&id)
     {
         // The proxy is already the one this frame renders: a base inherited
         // from another frame can still be replaced on it right here.
@@ -12572,6 +12694,57 @@ pub async fn prepare_proxy(
             capture.image = crate::source_region::crop_f32(&capture.image, region);
             capture.quality =
                 crate::source_region::crop_quality(&capture.quality, width, height, region);
+        }
+    }
+
+    let dust_encoding = if prepared.capture_corrected.is_some() {
+        DustProxyEncoding::RelativeTransmission
+    } else if use_smart_auto_compatibility_proxy || contract == ProcessingContract::LegacyV1 {
+        DustProxyEncoding::LinearSrgbU16
+    } else {
+        DustProxyEncoding::ProPhotoLinear
+    };
+    let mut dust_clean = if let Some(estimate) = prepared.prophoto_estimate.as_ref() {
+        DustWorkingProxy::new(estimate.clone(), dust_encoding, None)
+    } else if let Some(capture) = prepared.capture_corrected.as_ref() {
+        DustWorkingProxy::new(
+            capture.image.clone(),
+            dust_encoding,
+            Some(capture.quality.valid.clone()),
+        )
+    } else {
+        DustWorkingProxy::new(
+            linear_srgb_u16_to_dust_f32(&prepared.transport),
+            dust_encoding,
+            None,
+        )
+    };
+    // A compatibility proxy carries a ProPhoto estimate for analysis but its
+    // WebGL texture is still the legacy u16 transport. Keep the clean buffer in
+    // the domain the dirty patch is actually uploaded in.
+    if dust_encoding == DustProxyEncoding::LinearSrgbU16 {
+        dust_clean.clean = linear_srgb_u16_to_dust_f32(&prepared.transport);
+    }
+    state
+        .dust_work_proxies
+        .insert(id.clone(), Arc::new(RwLock::new(Some(dust_clean.clone()))));
+    if !dust_spots.is_empty() {
+        match dust_encoding {
+            DustProxyEncoding::ProPhotoLinear => {
+                if let Some(estimate) = prepared.prophoto_estimate.as_mut() {
+                    crate::dust_removal::apply_dust_spots_f32(estimate, &dust_spots);
+                    prepared.transport = prophoto_estimate_to_transport_proxy(estimate);
+                }
+            }
+            DustProxyEncoding::RelativeTransmission => {
+                if let Some(capture) = prepared.capture_corrected.as_mut() {
+                    crate::dust_removal::apply_dust_spots_f32(&mut capture.image, &dust_spots);
+                    prepared.transport = relative_transmission_to_transport_proxy(capture);
+                }
+            }
+            DustProxyEncoding::LinearSrgbU16 => {
+                crate::dust_removal::apply_dust_spots_u16(&mut prepared.transport, &dust_spots);
+            }
         }
     }
 
@@ -14118,14 +14291,16 @@ fn persist_reset_image_state(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|error| format!("Failed to serialize reset source region: {error}"))?;
+    let dust_spots = serde_json::to_string(&params.dust_spots)
+        .map_err(|error| format!("Failed to serialize reset dust spots: {error}"))?;
     let changed = connection
         .execute(
             "UPDATE image_states
              SET params = ?1, base_color = ?2, pipeline_state = ?3,
                  film_polarity = ?4, inversion_enabled = ?5,
-                 source_region = ?6,
-                 rendered_thumb_base64 = NULL, thumbnail_base64 = ?7, updated_at = ?8
-             WHERE frame_id = ?9",
+                 source_region = ?6, dust_spots = ?7,
+                 rendered_thumb_base64 = NULL, thumbnail_base64 = ?8, updated_at = ?9
+             WHERE frame_id = ?10",
             rusqlite::params![
                 params_json,
                 base_json,
@@ -14133,6 +14308,7 @@ fn persist_reset_image_state(
                 params.film_polarity.as_str(),
                 i64::from(params.inversion_enabled),
                 source_region,
+                dust_spots,
                 item.embedded_thumbnail_base64,
                 persistence::now_timestamp(),
                 item.id,
@@ -14303,15 +14479,18 @@ fn persist_restored_image_state(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|error| format!("Failed to serialize restored source region: {error}"))?;
+    let dust_spots = serde_json::to_string(&params.dust_spots)
+        .map_err(|error| format!("Failed to serialize restored dust spots: {error}"))?;
     let changed = connection
         .execute(
             "UPDATE image_states
              SET params = ?1, base_color = ?2, pipeline_state = ?3,
                  math_version = ?4,
                  film_polarity = ?5, inversion_enabled = ?6, source_region = ?7,
+                 dust_spots = ?8,
                  rendered_thumb_base64 = NULL,
-                 thumbnail_base64 = embedded_thumb_base64, updated_at = ?8
-             WHERE frame_id = ?9",
+                 thumbnail_base64 = embedded_thumb_base64, updated_at = ?9
+             WHERE frame_id = ?10",
             rusqlite::params![
                 params_json,
                 base_json,
@@ -14320,6 +14499,7 @@ fn persist_restored_image_state(
                 params.film_polarity.as_str(),
                 i64::from(params.inversion_enabled),
                 source_region,
+                dust_spots,
                 persistence::now_timestamp(),
                 item.id,
             ],
@@ -15361,6 +15541,191 @@ pub fn get_proxy_response_buffer(state: &EngineState, id: &str) -> Result<Vec<u8
     };
     track_proxy_loaded(state, id);
     Ok(out_buffer)
+}
+
+fn persist_dust_spots_for_frame(frame_id: &str, params: &TuningParams) -> Result<(), String> {
+    let connection = persistence::open_connection()
+        .map_err(|error| format!("Failed to open image database: {error}"))?;
+    let params_json = serde_json::to_string(params)
+        .map_err(|error| format!("Failed to serialize tuning parameters: {error}"))?;
+    let source_region = params
+        .source_region
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| format!("Failed to serialize source region: {error}"))?;
+    let dust_spots = serde_json::to_string(&params.dust_spots)
+        .map_err(|error| format!("Failed to serialize dust spots: {error}"))?;
+    let changed = connection
+        .execute(
+            "UPDATE image_states
+             SET params = ?1,
+                 film_polarity = ?2,
+                 inversion_enabled = ?3,
+                 source_region = ?4,
+                 dust_spots = ?5,
+                 rendered_thumb_base64 = NULL,
+                 thumbnail_base64 = COALESCE(embedded_thumb_base64, thumbnail_base64),
+                 updated_at = ?6
+             WHERE frame_id = ?7",
+            rusqlite::params![
+                params_json,
+                params.film_polarity.as_str(),
+                i64::from(params.inversion_enabled),
+                source_region,
+                dust_spots,
+                persistence::now_timestamp(),
+                frame_id,
+            ],
+        )
+        .map_err(|error| format!("Failed to persist dust state: {error}"))?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(format!("Persisted image state was not found: {frame_id}"))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DustPatchResult {
+    pub rect: DustPixelRect,
+    pub pixels_base64: String,
+    pub clean_pixels_base64: String,
+    pub spots: Vec<DustSpot>,
+}
+
+/// Commit the full spot array and return only the union of the affected
+/// rectangles as linearly encoded RGBA16 texels. `ui/main.js` uploads this
+/// patch with `texSubImage2D` and then regenerates mipmaps.
+#[tauri::command]
+pub async fn set_dust_spots(
+    id: String,
+    spots: Vec<DustSpot>,
+    generation: u64,
+    state: State<'_, EngineState>,
+) -> Result<DustPatchResult, String> {
+    let epoch = claim_development_generation(&state, &id, generation)?;
+    let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
+    let proxy_arc = state
+        .dust_work_proxies
+        .get(&id)
+        .map(|entry| entry.value().clone())
+        .ok_or_else(|| "DUST_PROXY_NOT_READY".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let mut item = write_lock(&item_arc);
+        ensure_current_development_generation(&epoch, generation)?;
+        let spots = crate::dust_removal::sanitize_dust_spots(&spots);
+        let previous = item.params.dust_spots.clone();
+        let proxy_guard = read_lock(&proxy_arc);
+        let proxy = proxy_guard
+            .as_ref()
+            .ok_or_else(|| "DUST_PROXY_NOT_READY".to_string())?;
+        let dirty = crate::dust_removal::dust_spots_dirty_rect(
+            proxy.clean.width(),
+            proxy.clean.height(),
+            &previous,
+            &spots,
+        );
+        let (patch, rect) = if dirty.is_empty() {
+            (
+                ImageBuffer::<Rgb<f32>, Vec<f32>>::new(0, 0),
+                DustPixelRect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                },
+            )
+        } else {
+            crate::dust_removal::render_dust_patch(&proxy.clean, &spots, dirty)
+        };
+        let encoding = proxy.encoding;
+        if !rect.is_empty() {
+            if let Some(image) = item.proxy_image.as_mut() {
+                if image.dimensions() == (proxy.clean.width(), proxy.clean.height()) {
+                    update_transport_region(image, &patch, encoding, rect);
+                }
+            }
+            if matches!(
+                encoding,
+                DustProxyEncoding::ProPhotoLinear | DustProxyEncoding::RelativeTransmission
+            ) {
+                if let Some(image) = item.prophoto_estimate_proxy.as_mut() {
+                    if image.dimensions() == (proxy.clean.width(), proxy.clean.height()) {
+                        copy_f32_region(&patch, image, rect);
+                    }
+                }
+                if let Some(image) = item.relative_transmission_proxy.as_mut() {
+                    if image.dimensions() == (proxy.clean.width(), proxy.clean.height()) {
+                        copy_f32_region(&patch, image, rect);
+                    }
+                }
+            }
+        }
+        item.params.dust_spots = spots.clone();
+        item.rendered_thumbnail_base64 = None;
+        persist_dust_spots_for_frame(&item.id, &item.params)?;
+        let (bytes, clean_bytes) = if rect.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                encode_dust_patch_pixels(
+                    &patch,
+                    encoding,
+                    proxy.quality_valid.as_deref(),
+                    proxy.clean.width(),
+                    rect,
+                ),
+                encode_clean_region_pixels(
+                    &proxy.clean,
+                    encoding,
+                    proxy.quality_valid.as_deref(),
+                    rect,
+                ),
+            )
+        };
+        Ok(DustPatchResult {
+            rect,
+            pixels_base64: general_purpose::STANDARD.encode(bytes),
+            clean_pixels_base64: general_purpose::STANDARD.encode(clean_bytes),
+            spots,
+        })
+    })
+    .await
+    .map_err(|error| format!("Dust worker failed: {error}"))?
+}
+
+#[tauri::command]
+pub async fn suggest_dust_source(
+    id: String,
+    spot: DustSpot,
+    state: State<'_, EngineState>,
+) -> Result<[f32; 2], String> {
+    let _ = state.items.get(&id).ok_or("Image ID not found")?;
+    let proxy_arc = state
+        .dust_work_proxies
+        .get(&id)
+        .map(|entry| entry.value().clone())
+        .ok_or_else(|| "DUST_PROXY_NOT_READY".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let proxy_guard = read_lock(&proxy_arc);
+        let proxy = proxy_guard
+            .as_ref()
+            .ok_or_else(|| "DUST_PROXY_NOT_READY".to_string())?;
+        let Some(spot) = crate::dust_removal::sanitize_dust_spots(&[spot])
+            .into_iter()
+            .next()
+        else {
+            return Ok([0.0, 0.0]);
+        };
+        Ok(crate::dust_removal::suggest_dust_source(
+            &proxy.clean,
+            &spot,
+        ))
+    })
+    .await
+    .map_err(|error| format!("Dust source worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -18879,6 +19244,7 @@ fn render_contact_sheet_snapshot(
         if let Some(region) = params.source_region.as_ref() {
             transformed = crate::source_region::crop_u16(&transformed, region);
         }
+        crate::dust_removal::apply_dust_spots_u16(&mut transformed, &params.dust_spots);
         if geom.angle.abs() > 0.01 {
             let angle_rad = geom.angle.to_radians();
             let (width, height) = transformed.dimensions();
@@ -18967,6 +19333,7 @@ fn render_contact_sheet_snapshot(
             quality_mask = quality_mask
                 .map(|quality| crate::source_region::crop_quality(&quality, width, height, region));
         }
+        crate::dust_removal::apply_dust_spots_f32(&mut input, &params.dust_spots);
         render_pipeline_state.processing_report.camera_to_display = camera_to_display;
         render_f32_shader_equivalent(
             &input,
@@ -19564,6 +19931,10 @@ pub async fn batch_export_images(
                                 )
                             });
                         }
+                        crate::dust_removal::apply_dust_spots_f32(
+                            &mut input,
+                            &params.dust_spots,
+                        );
                         // Export is read-only and renders exactly what Develop
                         // shows: the persisted base and render mapping from the
                         // snapshot. Re-measuring the film on this full-resolution
@@ -19643,6 +20014,10 @@ pub async fn batch_export_images(
                     if let Some(region) = params.source_region.as_ref() {
                         transformed = crate::source_region::crop_u16(&transformed, region);
                     }
+                    crate::dust_removal::apply_dust_spots_u16(
+                        &mut transformed,
+                        &params.dust_spots,
+                    );
 
                     if geom_owned.angle.abs() > 0.01 {
                         let angle_rad = geom_owned.angle.to_radians();
@@ -23546,15 +23921,17 @@ pub fn save_image_state_to_db(item: &crate::app_state::FilmItem) -> Result<(), S
         .map(serde_json::to_string)
         .transpose()
         .map_err(|error| format!("Failed to serialize source region: {error}"))?;
+    let dust_spots = serde_json::to_string(&item.params.dust_spots)
+        .map_err(|error| format!("Failed to serialize dust spots: {error}"))?;
 
     conn.execute(
         "INSERT INTO image_states (
              frame_id, roll_id, file_path, source_path, film_polarity,
-             inversion_enabled, source_region, thumbnail_base64, embedded_thumb_base64,
+             inversion_enabled, source_region, dust_spots, thumbnail_base64, embedded_thumb_base64,
              rendered_thumb_base64, params, geom, base_color,
              pipeline_state, math_version, raw_decode_version, updated_at
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(frame_id) DO UPDATE SET
          roll_id=excluded.roll_id,
          file_path=excluded.file_path,
@@ -23562,6 +23939,7 @@ pub fn save_image_state_to_db(item: &crate::app_state::FilmItem) -> Result<(), S
          film_polarity=excluded.film_polarity,
          inversion_enabled=excluded.inversion_enabled,
          source_region=excluded.source_region,
+         dust_spots=excluded.dust_spots,
          thumbnail_base64=excluded.thumbnail_base64,
          embedded_thumb_base64=excluded.embedded_thumb_base64,
          rendered_thumb_base64=excluded.rendered_thumb_base64,
@@ -23580,6 +23958,7 @@ pub fn save_image_state_to_db(item: &crate::app_state::FilmItem) -> Result<(), S
             item.params.film_polarity.as_str(),
             i64::from(item.params.inversion_enabled),
             source_region,
+            dust_spots,
             item.preferred_thumbnail(),
             item.embedded_thumbnail_base64,
             item.rendered_thumbnail_base64,
@@ -23635,6 +24014,8 @@ fn persist_tuning_parameters_on_connection(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|error| format!("Failed to serialize source region: {error}"))?;
+    let dust_spots = serde_json::to_string(&params.dust_spots)
+        .map_err(|error| format!("Failed to serialize dust spots: {error}"))?;
     let changed = connection
         .execute(
             "UPDATE image_states
@@ -23642,13 +24023,15 @@ fn persist_tuning_parameters_on_connection(
                  film_polarity = ?2,
                  inversion_enabled = ?3,
                  source_region = ?4,
-                 updated_at = ?5
-             WHERE frame_id = ?6",
+                 dust_spots = ?5,
+                 updated_at = ?6
+             WHERE frame_id = ?7",
             rusqlite::params![
                 serialized,
                 params.film_polarity.as_str(),
                 i64::from(params.inversion_enabled),
                 source_region,
+                dust_spots,
                 persistence::now_timestamp(),
                 frame_id,
             ],
@@ -23772,7 +24155,8 @@ fn load_image_state_from_connection(
     let mut stmt = connection
         .prepare(
             "SELECT COALESCE(rendered_thumb_base64, embedded_thumb_base64, thumbnail_base64),
-                COALESCE(length(rendered_thumb_base64), 0) > 0, params, geom, base_color, pipeline_state
+                COALESCE(length(rendered_thumb_base64), 0) > 0, params, geom, base_color,
+                pipeline_state, dust_spots
          FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
         )
         .map_err(|error| format!("Failed to prepare image-state read: {error}"))?;
@@ -23791,7 +24175,7 @@ fn load_image_state_from_connection(
         let base_color_str: String = row.get(4).map_err(|error| error.to_string())?;
         let pipeline_state_str: String = row.get(5).map_err(|error| error.to_string())?;
 
-        let params = serde_json::from_str(&params_str)
+        let mut params: TuningParams = serde_json::from_str(&params_str)
             .map_err(|error| format!("Invalid persisted tuning parameters: {error}"))?;
         let geom = serde_json::from_str(&geom_str)
             .map_err(|error| format!("Invalid persisted geometry: {error}"))?;
@@ -23799,6 +24183,9 @@ fn load_image_state_from_connection(
             .map_err(|error| format!("Invalid persisted base color: {error}"))?;
         let pipeline_state = serde_json::from_str(&pipeline_state_str)
             .map_err(|error| format!("Invalid persisted pipeline state: {error}"))?;
+        if let Ok(Some(dust_json)) = row.get::<_, Option<String>>(6) {
+            params.dust_spots = serde_json::from_str(&dust_json).unwrap_or_default();
+        }
 
         return Ok(Some((
             thumb,
@@ -23819,7 +24206,7 @@ fn load_image_state_from_connection_by_frame_id(
         .prepare(
             "SELECT COALESCE(rendered_thumb_base64, embedded_thumb_base64, thumbnail_base64),
                 COALESCE(length(rendered_thumb_base64), 0) > 0, params, geom, base_color,
-                pipeline_state
+                pipeline_state, dust_spots
          FROM image_states WHERE frame_id = ?1",
         )
         .map_err(|error| format!("Failed to prepare image-state read: {error}"))?;
@@ -23836,7 +24223,7 @@ fn load_image_state_from_connection_by_frame_id(
         let geom_str: String = row.get(3).map_err(|error| error.to_string())?;
         let base_color_str: String = row.get(4).map_err(|error| error.to_string())?;
         let pipeline_state_str: String = row.get(5).map_err(|error| error.to_string())?;
-        let params = serde_json::from_str(&params_str)
+        let mut params: TuningParams = serde_json::from_str(&params_str)
             .map_err(|error| format!("Invalid persisted tuning parameters: {error}"))?;
         let geom = serde_json::from_str(&geom_str)
             .map_err(|error| format!("Invalid persisted geometry: {error}"))?;
@@ -23844,6 +24231,9 @@ fn load_image_state_from_connection_by_frame_id(
             .map_err(|error| format!("Invalid persisted base color: {error}"))?;
         let pipeline_state = serde_json::from_str(&pipeline_state_str)
             .map_err(|error| format!("Invalid persisted pipeline state: {error}"))?;
+        if let Ok(Some(dust_json)) = row.get::<_, Option<String>>(6) {
+            params.dust_spots = serde_json::from_str(&dust_json).unwrap_or_default();
+        }
         return Ok(Some((
             thumb,
             params,
@@ -23874,7 +24264,7 @@ fn load_all_image_states_from_connection(
             "SELECT frame_id, roll_id, file_path,
                     COALESCE(embedded_thumb_base64, thumbnail_base64),
                     rendered_thumb_base64,
-                    params, geom, base_color, pipeline_state
+                    params, geom, base_color, pipeline_state, dust_spots
              FROM image_states",
         )
         .map_err(|error| format!("Failed to prepare image-state restore: {error}"))?;
@@ -23890,6 +24280,7 @@ fn load_all_image_states_from_connection(
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(9)?,
             ))
         })
         .map_err(|error| format!("Failed to query image-state restore: {error}"))?;
@@ -23906,9 +24297,10 @@ fn load_all_image_states_from_connection(
             geom,
             base_color,
             pipeline_state_str,
+            dust_spots,
         ) = row;
         let img_id = frame_id;
-        let params = serde_json::from_str(&params)
+        let mut params: TuningParams = serde_json::from_str(&params)
             .map_err(|error| format!("Invalid tuning parameters for {file_path}: {error}"))?;
         let geom = serde_json::from_str(&geom)
             .map(|geom| {
@@ -23924,6 +24316,9 @@ fn load_all_image_states_from_connection(
             .map_err(|error| format!("Invalid base color for {file_path}: {error}"))?;
         let pipeline_state = serde_json::from_str(&pipeline_state_str)
             .map_err(|error| format!("Invalid pipeline state for {file_path}: {error}"))?;
+        if let Some(dust_json) = dust_spots {
+            params.dust_spots = serde_json::from_str(&dust_json).unwrap_or_default();
+        }
         let item = FilmItem {
             id: img_id.clone(),
             is_loose: roll_id == "LOOSE_DEFAULT",
@@ -43440,5 +43835,533 @@ mod phase1_polarity_tests {
         assert!(!frame_is_developed(&params));
         params.inversion_enabled = true;
         assert!(frame_is_developed(&params));
+    }
+}
+
+#[cfg(test)]
+mod dust_persistence_tests {
+    use super::*;
+    use crate::app_state::{BaseColor, DustSpot, DustSpotKind, DustSpotMode, DustSpotSource};
+    use rusqlite::Connection;
+
+    fn sample_spot(id: &str, x: f32) -> DustSpot {
+        DustSpot {
+            id: id.to_string(),
+            kind: DustSpotKind::Spot,
+            mode: DustSpotMode::Heal,
+            source: DustSpotSource::Manual,
+            points: vec![[x, 0.4]],
+            radius: 0.004,
+            feather: 0.35,
+            opacity: 0.9,
+            source_offset: [0.03, -0.01],
+            enabled: true,
+        }
+    }
+
+    fn insert_frame(connection: &Connection, frame_id: &str, params: &TuningParams) {
+        connection
+            .execute(
+                "INSERT INTO image_states (
+                    frame_id, roll_id, file_path, source_path, params, geom,
+                    base_color, pipeline_state, thumbnail_base64,
+                    embedded_thumb_base64, rendered_thumb_base64
+                 ) VALUES (?1, 'roll-a', 'strip.tif', 'strip.tif', ?2, ?3, ?4, ?5, '', '', '')",
+                rusqlite::params![
+                    frame_id,
+                    serde_json::to_string(params).unwrap(),
+                    serde_json::to_string(&GeometryState::default()).unwrap(),
+                    serde_json::to_string(&BaseColor::default()).unwrap(),
+                    serde_json::to_string(&PipelineState::default()).unwrap(),
+                ],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn dust_spots_round_trip_per_virtual_frame_and_survive_tuning_writes() {
+        let connection = Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        let mut first = TuningParams::default();
+        first.dust_spots = vec![sample_spot("first", 0.2)];
+        let mut second = TuningParams::default();
+        second.dust_spots = vec![sample_spot("second", 0.7)];
+        insert_frame(&connection, "frame-1", &TuningParams::default());
+        insert_frame(&connection, "frame-2", &TuningParams::default());
+
+        persist_tuning_parameters_on_connection(&connection, "frame-1", &first).unwrap();
+        persist_tuning_parameters_on_connection(&connection, "frame-2", &second).unwrap();
+
+        let (_, loaded_first, _, _, _) =
+            load_image_state_from_connection_by_frame_id(&connection, "frame-1")
+                .unwrap()
+                .unwrap();
+        let (_, loaded_second, _, _, _) =
+            load_image_state_from_connection_by_frame_id(&connection, "frame-2")
+                .unwrap()
+                .unwrap();
+        assert_eq!(loaded_first.dust_spots, first.dust_spots);
+        assert_eq!(loaded_second.dust_spots, second.dust_spots);
+
+        let column: String = connection
+            .query_row(
+                "SELECT dust_spots FROM image_states WHERE frame_id = 'frame-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let column_spots: Vec<DustSpot> = serde_json::from_str(&column).unwrap();
+        assert_eq!(column_spots, first.dust_spots);
+    }
+}
+
+#[cfg(test)]
+mod phase4a_real_scan_visual_audit_tests {
+    use super::*;
+    use crate::app_state::{DustSpotKind, DustSpotMode, DustSpotSource};
+    use std::path::PathBuf;
+
+    struct AuditSpotSpec {
+        id: &'static str,
+        kind: DustSpotKind,
+        mode: DustSpotMode,
+        points: Vec<[f32; 2]>,
+        radius_pixels: f32,
+        feather: f32,
+        opacity: f32,
+        source_offset: Option<[f32; 2]>,
+    }
+
+    struct AuditCase {
+        name: &'static str,
+        region: SourceRegion,
+        spots: Vec<AuditSpotSpec>,
+    }
+
+    fn audit_dir() -> PathBuf {
+        let path = PathBuf::from("target").join("phase4a-visual-audit");
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn audit_params(
+        estimate: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        base_density: [f32; 3],
+    ) -> TuningParams {
+        let mut params = TuningParams::default();
+        params.film_polarity = FilmPolarity::Negative;
+        params.inversion_enabled = true;
+        params.density.d_min = [0.2; 3];
+        params.density.d_max = [1.8; 3];
+        if let Ok(limits) =
+            compute_content_limits_f32(estimate, None, &GeometryState::default(), base_density)
+        {
+            params.density.d_min = limits.d_min;
+            params.density.d_max = limits.d_max;
+        }
+        params.density.gamma = 1.0;
+        params.detail.sharpening_amount = 55.0;
+        params.detail.sharpening_radius = 1.0;
+        params.detail.sharpening_detail = 25.0;
+        params.detail.sharpening_masking = 20.0;
+        params
+    }
+
+    fn audit_pipeline_state(matrix: Option<[f32; 9]>) -> PipelineState {
+        let mut state = PipelineState::smart_auto();
+        state.contract = ProcessingContract::RollBaseProPhotoV11;
+        state.processing_report.analysis_data_domain = "linear_prophoto_estimate".to_string();
+        // Treat the measured frame base as the same trusted neutral reference a
+        // real opened frame carries. Without this marker the renderer subtracts
+        // zero for the orange mask, which clips red to black in the audit image.
+        state.processing_report.base_source = "audit_film_base".to_string();
+        state.processing_report.camera_to_display = matrix;
+        state
+    }
+
+    fn audit_render(
+        estimate: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        matrix: Option<[f32; 9]>,
+        base_density: [f32; 3],
+        params: &TuningParams,
+    ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+        render_f32_shader_equivalent(
+            estimate,
+            None,
+            params,
+            &GeometryState::default(),
+            &base_color_from_density(base_density),
+            &audit_pipeline_state(matrix),
+            None,
+        )
+    }
+
+    fn audit_luma(pixel: [f32; 3]) -> f32 {
+        pixel[0] * 0.2126 + pixel[1] * 0.7152 + pixel[2] * 0.0722
+    }
+
+    fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
+        if edge1 <= edge0 {
+            return if value >= edge1 { 1.0 } else { 0.0 };
+        }
+        let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// CPU mirror of the shader's multi-scale log-luminance Visualize Spots
+    /// branch. Small, medium and large rings catch pinholes and wide scratches
+    /// while a smooth gradient averages to zero at every radius.
+    fn audit_visualize_spots(
+        source: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        sensitivity: f32,
+    ) -> ImageBuffer<Rgb<u8>, Vec<u8>> {
+        let width = source.width();
+        let height = source.height();
+        let threshold = 0.70 + (0.03 - 0.70) * sensitivity.clamp(0.0, 1.0);
+        let log_luma_at = |x: i64, y: i64| -> f32 {
+            let x = x.clamp(0, width.saturating_sub(1) as i64) as u32;
+            let y = y.clamp(0, height.saturating_sub(1) as i64) as u32;
+            audit_luma(source.get_pixel(x, y).0).max(1.0e-5).log2()
+        };
+        ImageBuffer::from_fn(width, height, |x, y| {
+            let center = audit_luma(source.get_pixel(x, y).0).max(1.0e-5).log2();
+            let mut response = 0.0f32;
+            for (radius, weight) in [(1.0f32, 1.0f32), (3.0, 1.15), (6.0, 1.35)] {
+                let mut ring = 0.0;
+                for direction in 0..8 {
+                    let angle = direction as f32 * std::f32::consts::TAU / 8.0;
+                    let dx = (angle.cos() * radius).round() as i64;
+                    let dy = (angle.sin() * radius).round() as i64;
+                    ring += log_luma_at(x as i64 + dx, y as i64 + dy);
+                }
+                response = response.max((center - ring / 8.0).abs() * weight);
+            }
+            let value = smoothstep(threshold, threshold * 1.8 + 0.002, response);
+            let encoded = (value * 255.0).round() as u8;
+            Rgb([encoded, encoded, encoded])
+        })
+    }
+
+    fn audit_max_spot_edge(source: &ImageBuffer<Rgb<f32>, Vec<f32>>) -> f32 {
+        let width = source.width();
+        let height = source.height();
+        let mut maximum = 0.0f32;
+        for y in 0..height {
+            for x in 0..width {
+                let center = audit_luma(source.get_pixel(x, y).0);
+                let mut neighbours = 0.0;
+                for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1)] {
+                    let nx = (x as i64 + dx).clamp(0, width.saturating_sub(1) as i64) as u32;
+                    let ny = (y as i64 + dy).clamp(0, height.saturating_sub(1) as i64) as u32;
+                    neighbours += audit_luma(source.get_pixel(nx, ny).0);
+                }
+                maximum = maximum.max((center - neighbours / 6.0).abs());
+            }
+        }
+        maximum
+    }
+
+    fn audit_max_relative_spot_edge(source: &ImageBuffer<Rgb<f32>, Vec<f32>>) -> f32 {
+        let width = source.width();
+        let height = source.height();
+        let mut maximum = 0.0f32;
+        for y in 0..height {
+            for x in 0..width {
+                let center = audit_luma(source.get_pixel(x, y).0);
+                let mut neighbours = 0.0;
+                for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1)] {
+                    let nx = (x as i64 + dx).clamp(0, width.saturating_sub(1) as i64) as u32;
+                    let ny = (y as i64 + dy).clamp(0, height.saturating_sub(1) as i64) as u32;
+                    neighbours += audit_luma(source.get_pixel(nx, ny).0);
+                }
+                let local = ((center + neighbours / 6.0) * 0.5).max(1.0e-4);
+                maximum = maximum.max((center - neighbours / 6.0).abs() / local);
+            }
+        }
+        maximum
+    }
+
+    fn save_comparison_sheet(
+        original: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+        healed: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+        visualize_original: &ImageBuffer<Rgb<u8>, Vec<u8>>,
+        visualize_healed: &ImageBuffer<Rgb<u8>, Vec<u8>>,
+        path: &Path,
+    ) {
+        let original = image::DynamicImage::ImageRgb16(original.clone()).to_rgb8();
+        let healed = image::DynamicImage::ImageRgb16(healed.clone()).to_rgb8();
+        let gap = 12u32;
+        let column_width = original
+            .width()
+            .max(healed.width())
+            .max(visualize_original.width())
+            .max(visualize_healed.width());
+        let row_height = original
+            .height()
+            .max(healed.height())
+            .max(visualize_original.height())
+            .max(visualize_healed.height());
+        let width = column_width * 2 + gap * 3;
+        let height = row_height * 2 + gap * 3;
+        let mut sheet = ImageBuffer::from_pixel(width, height, Rgb([24, 24, 26]));
+        image::imageops::replace(&mut sheet, &original, gap as i64, gap as i64);
+        image::imageops::replace(
+            &mut sheet,
+            &healed,
+            (gap * 2 + column_width) as i64,
+            gap as i64,
+        );
+        image::imageops::replace(
+            &mut sheet,
+            visualize_original,
+            gap as i64,
+            (gap * 2 + row_height) as i64,
+        );
+        image::imageops::replace(
+            &mut sheet,
+            visualize_healed,
+            (gap * 2 + column_width) as i64,
+            (gap * 2 + row_height) as i64,
+        );
+        sheet.save(path).unwrap();
+    }
+
+    fn build_spots(
+        name: &str,
+        specs: &[AuditSpotSpec],
+        clean: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    ) -> Vec<DustSpot> {
+        let short_edge = clean.width().min(clean.height()).max(1) as f32;
+        let mut spots = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let mut spot = DustSpot {
+                id: format!("audit-{name}-{}", spec.id),
+                kind: spec.kind,
+                mode: spec.mode,
+                source: DustSpotSource::Manual,
+                points: spec.points.clone(),
+                radius: spec.radius_pixels / short_edge,
+                feather: spec.feather,
+                opacity: spec.opacity,
+                source_offset: [0.0, 0.0],
+                enabled: true,
+            };
+            spot.source_offset = spec
+                .source_offset
+                .unwrap_or_else(|| crate::dust_removal::suggest_dust_source(clean, &spot));
+            eprintln!(
+                "[Phase 4A audit] {name} {} offset={:?}",
+                spec.id, spot.source_offset
+            );
+            spots.push(spot);
+        }
+        spots
+    }
+
+    #[test]
+    #[ignore = "reads the large real DNG scans and renders a 2000 px audit preview"]
+    fn dump_developed_real_scan_previews() {
+        let output = audit_dir();
+        for name in ["raw0005.dng", "raw0007.dng"] {
+            let source = format!("test_picture/扫描件/{name}");
+            let (estimate, matrix) = decode_scanner_profiled_estimate_with_matrix(
+                &source,
+                DecodeMode::DevelopProxy,
+                None,
+                2200,
+            )
+            .unwrap();
+            let base_density = compute_frame_base_density_f32(&estimate)
+                .map(|value| value.0)
+                .unwrap_or([0.2; 3]);
+            let params = audit_params(&estimate, base_density);
+            let rendered = audit_render(&estimate, matrix, base_density, &params);
+            let target = output.join(name.replace(".dng", "-developed-preview.png"));
+            image::DynamicImage::ImageRgb16(rendered)
+                .save(&target)
+                .unwrap();
+            eprintln!("[Phase 4A audit] developed preview {}", target.display());
+        }
+    }
+
+    #[test]
+    #[ignore = "reads the large real DNG scans and writes 100% inspection crops"]
+    fn dump_real_scan_100_percent_crops() {
+        let output = audit_dir();
+        let cases = [
+            (
+                "raw0005",
+                SourceRegion {
+                    x: 0.30,
+                    y: 0.27,
+                    width: 0.22,
+                    height: 0.20,
+                    angle_degrees: 0.0,
+                    parent_frame_id: None,
+                    frame_index: None,
+                },
+            ),
+            (
+                "raw0007",
+                SourceRegion {
+                    x: 0.68,
+                    y: 0.09,
+                    width: 0.22,
+                    height: 0.20,
+                    angle_degrees: 0.0,
+                    parent_frame_id: None,
+                    frame_index: None,
+                },
+            ),
+        ];
+        for (name, region) in cases {
+            let source = format!("test_picture/扫描件/{name}.dng");
+            let (estimate, matrix) = decode_scanner_profiled_estimate_with_matrix(
+                &source,
+                DecodeMode::ExportFull,
+                None,
+                u32::MAX,
+            )
+            .unwrap();
+            let base_density = compute_frame_base_density_f32(&estimate)
+                .map(|value| value.0)
+                .unwrap_or([0.2; 3]);
+            let full = (estimate.width(), estimate.height());
+            let crop = crate::source_region::crop_f32(&estimate, &region);
+            let params = audit_params(&crop, base_density);
+            let rendered = audit_render(&crop, matrix, base_density, &params);
+            let target = output.join(format!("{name}-100pct-source-crop.png"));
+            image::DynamicImage::ImageRgb16(rendered)
+                .save(&target)
+                .unwrap();
+            eprintln!(
+                "[Phase 4A audit] {name} full={full:?} crop={:?} -> {}",
+                crop.dimensions(),
+                target.display()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "reads raw0005/raw0007, applies real Heal repairs and writes the 100% visual audit"]
+    fn phase4a_real_scan_dust_comparison() {
+        let output = audit_dir();
+        let cases = [
+            AuditCase {
+                name: "raw0005",
+                region: SourceRegion {
+                    x: 0.347,
+                    y: 0.279,
+                    width: 0.03,
+                    height: 0.025,
+                    angle_degrees: 0.0,
+                    parent_frame_id: None,
+                    frame_index: None,
+                },
+                spots: vec![AuditSpotSpec {
+                    id: "hair",
+                    kind: DustSpotKind::Stroke,
+                    mode: DustSpotMode::Heal,
+                    points: vec![
+                        [87.0 / 218.0, 102.0 / 176.0],
+                        [95.0 / 218.0, 96.0 / 176.0],
+                        [104.0 / 218.0, 91.0 / 176.0],
+                    ],
+                    radius_pixels: 7.0,
+                    feather: 0.6,
+                    opacity: 1.0,
+                    source_offset: Some([-0.25, -0.38]),
+                }],
+            },
+            AuditCase {
+                name: "raw0007",
+                region: SourceRegion {
+                    x: 0.725,
+                    y: 0.105,
+                    width: 0.04,
+                    height: 0.04,
+                    angle_degrees: 0.0,
+                    parent_frame_id: None,
+                    frame_index: None,
+                },
+                spots: vec![AuditSpotSpec {
+                    id: "scratch",
+                    kind: DustSpotKind::Stroke,
+                    mode: DustSpotMode::Heal,
+                    points: vec![
+                        [106.0 / 288.0, 176.0 / 280.0],
+                        [124.0 / 288.0, 186.0 / 280.0],
+                        [145.0 / 288.0, 189.0 / 280.0],
+                        [164.0 / 288.0, 182.0 / 280.0],
+                    ],
+                    radius_pixels: 7.0,
+                    feather: 0.75,
+                    opacity: 1.0,
+                    source_offset: Some([0.0, 0.22]),
+                }],
+            },
+        ];
+        for case in cases {
+            let name = case.name;
+            let source = format!("test_picture/扫描件/{name}.dng");
+            let (estimate, matrix) = decode_scanner_profiled_estimate_with_matrix(
+                &source,
+                DecodeMode::ExportFull,
+                None,
+                u32::MAX,
+            )
+            .unwrap();
+            let base_density = compute_frame_base_density_f32(&estimate)
+                .map(|value| value.0)
+                .unwrap_or([0.2; 3]);
+            let full = (estimate.width(), estimate.height());
+            let clean = crate::source_region::crop_f32(&estimate, &case.region);
+            let spots = build_spots(name, &case.spots, &clean);
+            let mut healed = clean.clone();
+            let repaired = crate::dust_removal::apply_dust_spots_f32(&mut healed, &spots);
+            assert!(!repaired.is_empty());
+
+            let params = audit_params(&clean, base_density);
+            let original_render = audit_render(&clean, matrix, base_density, &params);
+            let healed_render = audit_render(&healed, matrix, base_density, &params);
+            let visualize_original = audit_visualize_spots(&clean, 0.90);
+            let visualize_healed = audit_visualize_spots(&healed, 0.90);
+            let visible_original = visualize_original
+                .pixels()
+                .filter(|pixel| pixel[0] > 0)
+                .count();
+            let visible_healed = visualize_healed
+                .pixels()
+                .filter(|pixel| pixel[0] > 0)
+                .count();
+            let max_edge = audit_max_spot_edge(&clean);
+            let max_relative_edge = audit_max_relative_spot_edge(&clean);
+
+            let original_path = output.join(format!("{name}-dust-original.png"));
+            let healed_path = output.join(format!("{name}-dust-healed.png"));
+            let visualize_path = output.join(format!("{name}-dust-visualize.png"));
+            let visualize_healed_path = output.join(format!("{name}-dust-visualize-healed.png"));
+            let comparison_path = output.join(format!("{name}-dust-comparison.png"));
+            image::DynamicImage::ImageRgb16(original_render.clone())
+                .save(&original_path)
+                .unwrap();
+            image::DynamicImage::ImageRgb16(healed_render.clone())
+                .save(&healed_path)
+                .unwrap();
+            visualize_original.save(&visualize_path).unwrap();
+            visualize_healed.save(&visualize_healed_path).unwrap();
+            save_comparison_sheet(
+                &original_render,
+                &healed_render,
+                &visualize_original,
+                &visualize_healed,
+                &comparison_path,
+            );
+            eprintln!(
+                "[Phase 4A audit] {name} full={full:?} crop={:?} base={base_density:?} repaired={:?} visualize={visible_original}/{visible_healed} max_edge={max_edge:.5} max_relative={max_relative_edge:.5}",
+                clean.dimensions(),
+                repaired
+            );
+        }
     }
 }

@@ -1020,6 +1020,7 @@ body[data-theme] #view-history.history-detail > div:last-child {
     height: auto !important;
     min-height: 0 !important;
     padding: 9px 14px !important;
+    gap: 8px !important;
     border: 0 !important;
     border-radius: var(--ui-radius) !important;
     background: var(--ui-surface-soft) !important;
@@ -1027,8 +1028,10 @@ body[data-theme] #view-history.history-detail > div:last-child {
 }
 
 .toolbar-btn {
+    flex-shrink: 0 !important;
+    white-space: nowrap !important;
     min-height: 0 !important;
-    padding: 5px 8px !important;
+    padding: 5px 7px !important;
     border-radius: 3px !important;
     color: var(--ui-text) !important;
     font-size: 12px !important;
@@ -1036,24 +1039,29 @@ body[data-theme] #view-history.history-detail > div:last-child {
 }
 
 .transform-tools {
+    flex-shrink: 0 !important;
+    white-space: nowrap !important;
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 10px;
 }
 
 .crop-tools {
+    flex-shrink: 0 !important;
+    white-space: nowrap !important;
     display: flex;
     align-items: center;
     gap: 0;
-    overflow: hidden;
     border-radius: 4px;
     background: #fff;
     margin-right: 6px;
 }
 
 .crop-tools > .toolbar-btn {
+    flex-shrink: 0 !important;
+    white-space: nowrap !important;
     height: 27px !important;
-    padding: 5px 14px !important;
+    padding: 5px 12px !important;
     border-radius: 0 !important;
 }
 
@@ -1070,7 +1078,7 @@ body[data-theme] #view-history.history-detail > div:last-child {
 }
 
 #view-develop .transform-tools {
-    gap: 14px !important;
+    gap: 10px !important;
 }
 
 body[data-theme="dark"] .crop-tools > #btn-crop-mode {

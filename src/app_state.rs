@@ -7,6 +7,11 @@ use std::sync::RwLock;
 
 use crate::raw_backend::QualityMask;
 
+pub use crate::dust_removal::{
+    DustPixelRect, DustProxyEncoding, DustSpot, DustSpotKind, DustSpotMode, DustSpotSource,
+    DustWorkingProxy,
+};
+
 /// v1.1 keeps a compact display proxy plus an f32 ProPhoto Estimate proxy for the
 /// active working set, so the cache is deliberately smaller than v1.0.
 /// Exceeding this triggers physical drop of the oldest proxy data.
@@ -1497,6 +1502,12 @@ pub struct TuningParams {
     /// point at one file while keeping independent edit state.
     #[serde(default)]
     pub source_region: Option<SourceRegion>,
+    /// Non-destructive manual dust/scratch repairs in source UV space. The
+    /// durable copy lives in `image_states.dust_spots`; keeping it on the
+    /// tuning payload lets undo/history and the front-end render together
+    /// without a second state channel.
+    #[serde(default)]
+    pub dust_spots: Vec<DustSpot>,
     #[serde(flatten)]
     pub density: DensityParams,
     #[serde(flatten)]
@@ -1522,6 +1533,7 @@ impl Default for TuningParams {
             film_polarity: FilmPolarity::Negative,
             inversion_enabled: default_inversion_enabled(),
             source_region: None,
+            dust_spots: Vec::new(),
             density: DensityParams::default(),
             exposure: ExposureParams::default(),
             tone: ToneParams::default(),
@@ -1919,6 +1931,11 @@ pub struct EngineState {
     /// LRU order of images whose high-res proxy data is loaded in memory.
     /// Front = oldest, back = newest. Capacity enforced at MAX_PROXY_CACHE.
     pub proxy_loaded_order: RwLock<VecDeque<String>>,
+    /// Clean, un-dusted source proxies used to recompute dust dirty rectangles.
+    /// Kept separate from the source texture so removing a repair can always
+    /// restore the original pixels.
+    pub dust_work_proxies:
+        dashmap::DashMap<String, std::sync::Arc<RwLock<Option<DustWorkingProxy>>>>,
 }
 
 impl EngineState {
@@ -1933,6 +1950,7 @@ impl EngineState {
             rolls: RwLock::new(Vec::new()),
             roll_mutation: tokio::sync::Mutex::new(()),
             proxy_loaded_order: RwLock::new(VecDeque::new()),
+            dust_work_proxies: dashmap::DashMap::new(),
         }
     }
 }
