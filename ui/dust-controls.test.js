@@ -27,10 +27,12 @@ const panel = html.slice(panelStart, panelEnd);
 assert.ok(panel.includes('perspective-panel'), 'Dust panel must reuse the exclusive mode panel shell');
 for (const id of [
     'btn-dust-heal', 'btn-dust-clone', 'dust-size', 'dust-feather', 'dust-opacity',
-    'dust-visualize', 'dust-threshold', 'dust-count', 'dust-show-pins', 'btn-clear-dust',
+    'dust-visualize', 'dust-threshold', 'dust-count', 'btn-clear-dust',
 ]) {
     assert.ok(panel.includes(`id="${id}"`), `missing dust control #${id}`);
 }
+assert.ok(!panel.includes('dust-show-pins'), 'the obsolete Show Pins switch must be removed');
+assert.ok(!panel.includes('develop.showPins'), 'the removed switch must not leave an i18n key');
 assert.ok(panel.includes('data-i18n="develop.dustPanelTitle"'));
 assert.ok(panel.includes('data-i18n="develop.visualizeSpots"'));
 assert.ok(
@@ -58,11 +60,19 @@ assert.ok(/key === 'q' \|\| key === 'j'/.test(main), 'Q/J mode shortcut is missi
 assert.ok(main.includes("event.code === 'BracketLeft'"), 'bracket size shortcuts are missing');
 assert.ok(main.includes("event.code === 'BracketRight'"));
 assert.ok(/key === 'a'/.test(main), 'Visualize Spots shortcut is missing');
-assert.ok(/key === 'h'/.test(main), 'Show Pins shortcut is missing');
-assert.ok(main.includes("event.key === 'Delete' || event.key === 'Backspace'"));
+assert.ok(!/key === 'h'/.test(main), 'the obsolete H shortcut must be removed');
+assert.ok(!main.includes('deleteSelectedDustSpot'), 'old hidden selection deletion must be removed');
 assert.ok(main.includes("event.key === 'Escape'"));
 assert.ok(main.includes('isSpacePressed || event.button === 1'), 'Space+drag pan is missing');
 assert.ok(main.includes('event.altKey'), 'Alt source picking is missing');
+const finishStart = main.indexOf('async function finishDustGesture(');
+const finishEnd = main.indexOf('function handleDustMouseUp(', finishStart);
+const finishSource = main.slice(finishStart, finishEnd);
+assert.ok(finishStart >= 0 && finishEnd > finishStart, 'dust gesture completion is missing');
+assert.ok(
+    finishSource.includes("dustMode === 'clone'") && finishSource.includes('await suggestDustSource(spot)'),
+    'only Clone may request a fallback source; default Heal must stay source-free'
+);
 
 const patchStart = main.indexOf('function uploadDustPatch(');
 const patchEnd = main.indexOf('function applyDustPatchResult(');

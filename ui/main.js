@@ -46,6 +46,8 @@ const {
     normalizeWheelDelta,
     horizontalWheelDelta,
     canScrollBy,
+    isTextEditingElement,
+    nextDustBrushSize,
     getZoomViewUpdate,
     getCanvasCompositeTransform,
     formatZoomPercent,
@@ -332,7 +334,6 @@ const dustVisualizeInput = document.getElementById('dust-visualize');
 const dustThresholdInput = document.getElementById('dust-threshold');
 const dustThresholdValue = document.getElementById('val-dust-threshold');
 const dustThresholdControl = document.getElementById('dust-threshold-control');
-const dustShowPinsInput = document.getElementById('dust-show-pins');
 const dustCount = document.getElementById('dust-count');
 const btnClearDust = document.getElementById('btn-clear-dust');
 const btnResetPerspective = document.getElementById('btn-reset-perspective');
@@ -490,17 +491,21 @@ let isCropMode = false;
 let isPerspectiveMode = false;
 let isDustMode = false;
 let currentDustSpots = [];
-let selectedDustSpotId = null;
 let dustMode = 'heal';
 let dustSizePx = 20;
 let dustFeatherPercent = 40;
 let dustOpacityPercent = 100;
 let dustVisualizeSpots = false;
 let dustVisualizeThreshold = 35;
-let dustShowPins = true;
+const DUST_REFERENCE_SHORT_EDGE = 2048;
+const DUST_PAINT_BRUSH_RGB = '64, 64, 68';
+const DUST_PAINT_BRUSH_LAYERS = 14;
+const DUST_PAINT_BRUSH_LAYER_ALPHA = 0.038;
+let dustAccentColor = '#4893dd';
+let dustOverlayDrawFrame = 0;
+let dustViewportMapping = null;
 let dustPointer = null;
 let dustPainting = null;
-let dustDragging = null;
 let dustPendingSourceOffset = null;
 let dustPatchRevision = 0;
 let currentImageWidth = 1;
@@ -2008,9 +2013,7 @@ window.addEventListener('keydown', async (e) => {
     } else if ((e.ctrlKey || e.metaKey) && !e.altKey && ['z', 'y'].includes(e.key.toLowerCase())) {
         if (currentView !== 'develop' || hasActiveModalOverlay()) return;
         const target = e.target;
-        const isTextEditing = target?.isContentEditable
-            || target?.tagName === 'TEXTAREA'
-            || (target?.tagName === 'INPUT' && !['range', 'checkbox', 'radio'].includes(target.type));
+        const isTextEditing = isTextEditingElement(target);
         if (isTextEditing) return;
         e.preventDefault();
         const isRedo = e.key.toLowerCase() === 'y' || e.shiftKey;
@@ -2701,40 +2704,154 @@ function dustSpotId() {
 }
 
 function dustRadiusNormalized() {
-    return (Math.max(1, dustSizePx) * 0.5) / Math.max(1, Math.min(proxyWidth, proxyHeight));
+    // A fixed logical reference keeps the same size at 100%, 400% and 1000%
+    // even when zooming replaces the 2560 px proxy with a larger decode.
+    return (Math.max(1, dustSizePx) * 0.5) / DUST_REFERENCE_SHORT_EDGE;
+}
+
+function refreshDustAccentColor() {
+    const accent = getComputedStyle(document.documentElement)
+        .getPropertyValue('--accent')
+        .trim();
+    dustAccentColor = accent || '#4893dd';
+}
+
+function refreshDustViewportMapping() {
+    const viewportRect = previewViewport?.getBoundingClientRect();
+    const wrapperRect = canvasWrapper?.getBoundingClientRect();
+    dustViewportMapping = viewportRect
+        && wrapperRect
+        && viewportRect.width > 0
+        && viewportRect.height > 0
+        && wrapperRect.width > 0
+        && wrapperRect.height > 0
+        ? {
+            left: wrapperRect.left,
+            top: wrapperRect.top,
+            width: wrapperRect.width,
+            height: wrapperRect.height,
+            originX: wrapperRect.left - viewportRect.left,
+            originY: wrapperRect.top - viewportRect.top,
+            // Cache the display frame with the rects: currentDisplayFrame()
+            // reads computed padding, and calling it once per stroke vertex made
+            // a 100-point scratch do 100 layout reads per animation frame.
+            frame: currentDisplayFrame(),
+        }
+        : null;
+    return dustViewportMapping;
+}
+
+function dustViewportMetrics() {
+    return dustViewportMapping || refreshDustViewportMapping();
+}
+
+function scheduleDustOverlayDraw() {
+    if (dustOverlayDrawFrame) return;
+    dustOverlayDrawFrame = requestAnimationFrame(() => {
+        dustOverlayDrawFrame = 0;
+        drawDustOverlay();
+    });
+}
+
+function dustGeometryHasNoWarp() {
+    const geometry = current_geom || {};
+    return Math.abs(Number(geometry.lens_distortion) || 0) < 1e-9
+        && Math.abs(Number(geometry.perspective_vertical) || 0) < 1e-9
+        && Math.abs(Number(geometry.perspective_horizontal) || 0) < 1e-9
+        && Math.abs(Number(geometry.perspective_aspect) || 0) < 1e-9
+        && Math.abs((Number(geometry.perspective_scale) || 1) - 1) < 1e-9;
+}
+
+function distanceToSegment(point, start, end) {
+    const dx = end[0] - start[0];
+    const dy = end[1] - start[1];
+    const lengthSquared = dx * dx + dy * dy;
+    const t = lengthSquared <= 1e-9
+        ? 0
+        : Math.max(0, Math.min(1,
+            ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / lengthSquared
+        ));
+    return Math.hypot(
+        point[0] - (start[0] + dx * t),
+        point[1] - (start[1] + dy * t)
+    );
+}
+
+function simplifyDustPolyline(points, tolerancePixels) {
+    if (!Array.isArray(points) || points.length <= 2) return (points || []).slice();
+    const tolerance = Math.max(0.35, Number(tolerancePixels) || 0);
+    const scaled = points.map(point => [
+        point[0] * Math.max(1, proxyWidth),
+        point[1] * Math.max(1, proxyHeight),
+    ]);
+    const keep = new Uint8Array(points.length);
+    keep[0] = 1;
+    keep[points.length - 1] = 1;
+    const stack = [[0, points.length - 1]];
+    while (stack.length) {
+        const [start, end] = stack.pop();
+        let maximum = 0;
+        let split = -1;
+        for (let index = start + 1; index < end; index++) {
+            const distance = distanceToSegment(scaled[index], scaled[start], scaled[end]);
+            if (distance > maximum) {
+                maximum = distance;
+                split = index;
+            }
+        }
+        if (split > start && maximum > tolerance) {
+            keep[split] = 1;
+            stack.push([start, split], [split, end]);
+        }
+    }
+    return points.filter((_, index) => keep[index]);
 }
 
 function dustSourceUvToCanvasPoint(sourceUv) {
     if (!Array.isArray(sourceUv) || sourceUv.length < 2 || proxyWidth < 1 || proxyHeight < 1) {
         return null;
     }
+    const mapping = dustViewportMetrics();
+    if (!mapping) return null;
     const oriented = NexFilmGeometry.mapSourcePointToOriented(
         sourceUv,
         proxyWidth,
         proxyHeight,
         current_geom
     );
-    const lensInput = NexFilmGeometry.inverseLensDistortionPoint(oriented, current_geom);
+    const noWarp = dustGeometryHasNoWarp();
+    const lensInput = noWarp
+        ? oriented
+        : NexFilmGeometry.inverseLensDistortionPoint(oriented, current_geom);
     if (!lensInput) return null;
-    const perspectiveInput = NexFilmGeometry.inversePerspectivePoint(lensInput, current_geom);
+    const perspectiveInput = noWarp
+        ? lensInput
+        : NexFilmGeometry.inversePerspectivePoint(lensInput, current_geom);
     if (!perspectiveInput) return null;
     const displayUv = NexFilmGeometry.orientedPointToDisplay(
         perspectiveInput,
-        currentDisplayFrame()
+        mapping.frame
     );
     return [
-        displayUv[0] * dustOverlay.clientWidth,
-        displayUv[1] * dustOverlay.clientHeight,
+        mapping.originX + displayUv[0] * mapping.width,
+        mapping.originY + displayUv[1] * mapping.height,
     ];
 }
 
 function dustDisplayUvToSourceUv(displayUv) {
     if (proxyWidth < 1 || proxyHeight < 1) return null;
-    const orientedUv = NexFilmGeometry.displayPointToOriented(displayUv, currentDisplayFrame());
-    const perspectiveUv = NexFilmGeometry.mapPerspectivePoint(orientedUv, current_geom);
-    const lensUv = perspectiveUv
-        ? NexFilmGeometry.mapLensDistortionPoint(perspectiveUv, current_geom)
-        : null;
+    const mapping = dustViewportMapping || refreshDustViewportMapping();
+    if (!mapping) return null;
+    const orientedUv = NexFilmGeometry.displayPointToOriented(displayUv, mapping.frame);
+    const noWarp = dustGeometryHasNoWarp();
+    const perspectiveUv = noWarp
+        ? orientedUv
+        : NexFilmGeometry.mapPerspectivePoint(orientedUv, current_geom);
+    const lensUv = noWarp
+        ? perspectiveUv
+        : (perspectiveUv
+            ? NexFilmGeometry.mapLensDistortionPoint(perspectiveUv, current_geom)
+            : null);
     return lensUv
         ? NexFilmGeometry.mapOrientedPointToSource(
             lensUv,
@@ -2746,10 +2863,10 @@ function dustDisplayUvToSourceUv(displayUv) {
 }
 
 function dustEventDisplayUv(event) {
-    const rect = dustOverlay.getBoundingClientRect();
-    if (!rect.width || !rect.height) return null;
-    const u = (event.clientX - rect.left) / rect.width;
-    const v = (event.clientY - rect.top) / rect.height;
+    const mapping = refreshDustViewportMapping();
+    if (!mapping) return null;
+    const u = (event.clientX - mapping.left) / mapping.width;
+    const v = (event.clientY - mapping.top) / mapping.height;
     return u >= 0 && u <= 1 && v >= 0 && v <= 1 ? [u, v] : null;
 }
 
@@ -2761,36 +2878,6 @@ function dustEventSourceUv(event) {
         && sourceUv.every(value => Number.isFinite(value) && value >= 0 && value <= 1)
         ? sourceUv
         : null;
-}
-
-function dustPointDisplayDistance(spot, sourceUv) {
-    const point = dustSourceUvToCanvasPoint(sourceUv);
-    if (!point) return Infinity;
-    let minimum = Infinity;
-    const mapped = (spot.points || [])
-        .map(candidate => dustSourceUvToCanvasPoint(candidate))
-        .filter(Boolean);
-    if (!mapped.length) return Infinity;
-    if (mapped.length === 1) {
-        return Math.hypot(point[0] - mapped[0][0], point[1] - mapped[0][1]);
-    }
-    for (let index = 0; index + 1 < mapped.length; index++) {
-        const start = mapped[index];
-        const end = mapped[index + 1];
-        const dx = end[0] - start[0];
-        const dy = end[1] - start[1];
-        const lengthSquared = dx * dx + dy * dy;
-        const t = lengthSquared <= 1e-9
-            ? 0
-            : Math.max(0, Math.min(1,
-                ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / lengthSquared
-            ));
-        minimum = Math.min(minimum, Math.hypot(
-            point[0] - (start[0] + dx * t),
-            point[1] - (start[1] + dy * t)
-        ));
-    }
-    return minimum;
 }
 
 function dustSpotRadiusCanvas(spot) {
@@ -2834,15 +2921,82 @@ function drawDustEllipse(center, horizontal, vertical, feather = 0) {
     const axisY = (horizontal[1] - mapped[1]) * radiusScale;
     const axisX2 = (vertical[0] - mapped[0]) * radiusScale;
     const axisY2 = (vertical[1] - mapped[1]) * radiusScale;
-    dustOverlayCtx.save();
-    dustOverlayCtx.transform(axisX, axisY, axisX2, axisY2, mapped[0], mapped[1]);
+    // Build the ellipse in screen space so a 1000% preview does not scale the
+    // stroke itself into a 12 px block. Canvas transforms also scale lineWidth;
+    // sampling the outline keeps every marker at 1-1.5 CSS px.
     dustOverlayCtx.beginPath();
-    dustOverlayCtx.arc(0, 0, 1, 0, Math.PI * 2);
-    dustOverlayCtx.restore();
+    const segments = 72;
+    for (let index = 0; index <= segments; index++) {
+        const angle = index / segments * Math.PI * 2;
+        const cosine = Math.cos(angle);
+        const sine = Math.sin(angle);
+        const x = mapped[0] + axisX * cosine + axisX2 * sine;
+        const y = mapped[1] + axisY * cosine + axisY2 * sine;
+        if (index === 0) dustOverlayCtx.moveTo(x, y);
+        else dustOverlayCtx.lineTo(x, y);
+    }
+}
+
+function drawDustPaintingBrush() {
+    if (!dustOverlayCtx || !isDustMode || !dustPainting?.points?.length) return;
+    const points = dustPainting.points;
+    const radius = Math.max(0.5, dustSpotCanvasRadius({
+        points: [points[points.length - 1]],
+        radius: dustRadiusNormalized(),
+        feather: 0,
+    }));
+    const feather = Math.max(0, Math.min(1, dustFeatherPercent / 100));
+    const ctx = dustOverlayCtx;
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.setLineDash([]);
+    const ring = points.length === 1
+        ? dustSpotRadiusCanvas({
+            points: [points[0]],
+            radius: dustRadiusNormalized(),
+            feather: 0,
+        })
+        : null;
+    const strokeBand = (lineWidth, color) => {
+        ctx.beginPath();
+        let started = false;
+        for (const point of points) {
+            const mapped = dustSourceUvToCanvasPoint(point);
+            if (!mapped) continue;
+            if (!started) {
+                ctx.moveTo(mapped[0], mapped[1]);
+                started = true;
+            } else {
+                ctx.lineTo(mapped[0], mapped[1]);
+            }
+        }
+        if (!started) return;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lineWidth;
+        ctx.stroke();
+    };
+    // Layered translucent bands replace the old hard two-ring edge. The widest
+    // band is faintest and each narrower pass adds opacity, approximating a
+    // soft Photoshop brush while keeping the physical brush diameter intact.
+    for (let layer = 0; layer < DUST_PAINT_BRUSH_LAYERS; layer++) {
+        const t = layer / Math.max(1, DUST_PAINT_BRUSH_LAYERS - 1);
+        const spread = feather * (1 - t);
+        const color = `rgba(${DUST_PAINT_BRUSH_RGB}, ${DUST_PAINT_BRUSH_LAYER_ALPHA})`;
+        if (ring) {
+            ctx.fillStyle = color;
+            drawDustEllipse(ring.center, ring.horizontal, ring.vertical, spread);
+            ctx.fill();
+        } else {
+            strokeBand(radius * 2 * (1 + spread), color);
+        }
+    }
+    ctx.restore();
 }
 
 function drawDustOverlay() {
     if (!dustOverlayCtx || !dustOverlay) return;
+    refreshDustViewportMapping();
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     const width = Math.max(1, dustOverlay.clientWidth);
     const height = Math.max(1, dustOverlay.clientHeight);
@@ -2855,68 +3009,10 @@ function drawDustOverlay() {
     ctx.clearRect(0, 0, width, height);
     if (!isDustMode || !activeId) return;
 
-    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()
-        || '#4893dd';
+    const accent = dustAccentColor || '#4893dd';
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
-    if (dustShowPins) {
-        for (const spot of currentDustSpots) {
-            if (spot.enabled === false) continue;
-            const selected = spot.id === selectedDustSpotId;
-            ctx.strokeStyle = selected ? accent : 'rgba(235,235,240,.58)';
-            ctx.fillStyle = selected ? `${accent}33` : 'rgba(235,235,240,.08)';
-            ctx.lineWidth = selected ? 1.6 : 1;
-            ctx.setLineDash(selected ? [] : [3, 4]);
-            if (spot.kind === 'stroke' && spot.points?.length > 1) {
-                ctx.beginPath();
-                spot.points.forEach((point, index) => {
-                    const mapped = dustSourceUvToCanvasPoint(point);
-                    if (!mapped) return;
-                    if (index === 0) ctx.moveTo(mapped[0], mapped[1]);
-                    else ctx.lineTo(mapped[0], mapped[1]);
-                });
-                ctx.stroke();
-                for (const point of [spot.points[0], spot.points[spot.points.length - 1]]) {
-                    const ring = dustSpotRadiusCanvas({ ...spot, points: [point] });
-                    if (!ring) continue;
-                    drawDustEllipse(ring.center, ring.horizontal, ring.vertical, spot.feather);
-                    ctx.stroke();
-                }
-            } else if (spot.points?.[0]) {
-                const ring = dustSpotRadiusCanvas(spot);
-                if (ring) {
-                    drawDustEllipse(ring.center, ring.horizontal, ring.vertical, spot.feather);
-                    ctx.fill();
-                    ctx.stroke();
-                }
-            }
-            if (selected) {
-                const sourcePoints = spot.points.map(point => [
-                    point[0] + (Number(spot.source_offset?.[0]) || 0),
-                    point[1] + (Number(spot.source_offset?.[1]) || 0),
-                ]);
-                if (sourcePoints.length) {
-                    ctx.setLineDash([4, 5]);
-                    ctx.strokeStyle = accent;
-                    const targetPoint = dustSourceUvToCanvasPoint(spot.points[0]);
-                    const sourcePoint = dustSourceUvToCanvasPoint(sourcePoints[0]);
-                    if (targetPoint && sourcePoint) {
-                        ctx.beginPath();
-                        ctx.moveTo(targetPoint[0], targetPoint[1]);
-                        ctx.lineTo(sourcePoint[0], sourcePoint[1]);
-                        ctx.stroke();
-                    }
-                    ctx.setLineDash([]);
-                    for (const point of sourcePoints) {
-                        const ring = dustSpotRadiusCanvas({ ...spot, points: [point] });
-                        if (!ring) continue;
-                        drawDustEllipse(ring.center, ring.horizontal, ring.vertical, spot.feather);
-                        ctx.stroke();
-                    }
-                }
-            }
-        }
-    }
+    drawDustPaintingBrush();
 
     const pointer = dustPointer
         || (dustPainting?.points?.length
@@ -2948,49 +3044,19 @@ function drawDustOverlay() {
             ctx.setLineDash([]);
         }
     }
-    if (dustPendingSourceOffset) {
+    if (dustPendingSourceOffset && !dustPainting) {
         const pending = dustSourceUvToCanvasPoint(dustPendingSourceOffset);
         if (pending) {
-            ctx.strokeStyle = 'rgba(255,255,255,.95)';
-            ctx.lineWidth = 1.4;
+            ctx.strokeStyle = 'rgba(255,255,255,.72)';
+            ctx.lineWidth = 1;
             ctx.setLineDash([]);
             ctx.beginPath();
-            ctx.moveTo(pending[0] - 7, pending[1]);
-            ctx.lineTo(pending[0] + 7, pending[1]);
-            ctx.moveTo(pending[0], pending[1] - 7);
-            ctx.lineTo(pending[0], pending[1] + 7);
+            ctx.moveTo(pending[0] - 5, pending[1]);
+            ctx.lineTo(pending[0] + 5, pending[1]);
+            ctx.moveTo(pending[0], pending[1] - 5);
+            ctx.lineTo(pending[0], pending[1] + 5);
             ctx.stroke();
-            const ring = dustSpotRadiusCanvas({
-                points: [dustPendingSourceOffset],
-                radius: dustRadiusNormalized(),
-                feather: dustFeatherPercent / 100,
-            });
-            if (ring) {
-                ctx.strokeStyle = accent;
-                ctx.lineWidth = 1.1;
-                ctx.setLineDash([3, 4]);
-                drawDustEllipse(
-                    ring.center,
-                    ring.horizontal,
-                    ring.vertical,
-                    dustFeatherPercent / 100
-                );
-                ctx.stroke();
-                ctx.setLineDash([]);
-            }
         }
-    }
-    if (dustPainting?.points?.length > 1) {
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        dustPainting.points.forEach((point, index) => {
-            const mapped = dustSourceUvToCanvasPoint(point);
-            if (!mapped) return;
-            if (index === 0) ctx.moveTo(mapped[0], mapped[1]);
-            else ctx.lineTo(mapped[0], mapped[1]);
-        });
-        ctx.stroke();
     }
 }
 
@@ -3036,10 +3102,6 @@ function updateDustPanelState() {
         updateSliderTrack(dustThresholdInput);
     }
     dustThresholdControl?.classList.toggle('is-disabled', !dustVisualizeSpots);
-    if (dustShowPinsInput) {
-        dustShowPinsInput.checked = dustShowPins;
-        dustShowPinsInput.disabled = disabled;
-    }
     if (btnClearDust) btnClearDust.disabled = disabled || currentDustSpots.length === 0;
     drawDustOverlay();
 }
@@ -3057,9 +3119,9 @@ function setDustMode(enabled) {
         if (isPerspectiveMode) setPerspectiveMode(false);
         if (isCalibrationMode) exitCalibrationMode();
         clearDevelopSamplingTools();
+        refreshDustAccentColor();
     } else {
         dustPainting = null;
-        dustDragging = null;
         dustPendingSourceOffset = null;
         dustPointer = null;
     }
@@ -3155,6 +3217,28 @@ function uploadDustPatch(rect, patch) {
 function applyDustPatchResult(result) {
     if (!result?.rect || !result.rect.width || !result.rect.height) return;
     const rect = result.rect;
+    const resultProxyWidth = Number(result.proxyWidth ?? result.proxy_width);
+    const resultProxyHeight = Number(result.proxyHeight ?? result.proxy_height);
+    const rectInTexture = Number.isFinite(rect.x)
+        && Number.isFinite(rect.y)
+        && Number.isFinite(rect.width)
+        && Number.isFinite(rect.height)
+        && rect.x >= 0
+        && rect.y >= 0
+        && rect.width >= 1
+        && rect.height >= 1
+        && rect.x + rect.width <= proxyWidth
+        && rect.y + rect.height <= proxyHeight;
+    if (resultProxyWidth !== proxyWidth
+        || resultProxyHeight !== proxyHeight
+        || !rectInTexture) {
+        // A zoom-driven proxy upgrade can land between the Rust commit and
+        // this upload. Reusing the old dimensions makes texSubImage2D fail with
+        // GL_INVALID_VALUE, or worse, writes into the wrong domain. Reload the
+        // latest committed texture instead of dropping the repair.
+        void reloadDevelopProxy(current_geom, { showLoading: false });
+        return;
+    }
     const working = patchUint16FromBase64(result.pixelsBase64 ?? result.pixels_base64);
     const clean = patchUint16FromBase64(result.cleanPixelsBase64 ?? result.clean_pixels_base64);
     if (!working) return;
@@ -3164,6 +3248,11 @@ function applyDustPatchResult(result) {
         void reloadDevelopProxy(current_geom, { showLoading: false });
         return;
     }
+    // The base-pass key contains proxyTextureRevision and the Detail stage
+    // signature contains the base-pass key. Dropping the preview entry is a
+    // cheap belt-and-braces guarantee that an expanded Detail cache cannot
+    // keep showing the pre-repair texture after this upload.
+    detailStageCache.delete('preview');
     renderWebGL();
 }
 
@@ -3201,10 +3290,6 @@ function enqueueDustCommit(spots, { retry = true } = {}) {
             });
             if (targetId !== activeId || token !== currentImageRequestToken) return result;
             currentDustSpots = cloneDustSpots(result.spots);
-            if (selectedDustSpotId
-                && !currentDustSpots.some(spot => spot.id === selectedDustSpotId)) {
-                selectedDustSpotId = null;
-            }
             applyDustPatchResult(result);
             updateDustPanelState();
             requestThumbnailSync();
@@ -3240,39 +3325,11 @@ async function commitDustSpots(spots = currentDustSpots) {
     return enqueueDustCommit(currentDustSpots);
 }
 
-function selectedDustSpot() {
-    return currentDustSpots.find(spot => spot.id === selectedDustSpotId) || null;
-}
-
 function cancelDustGesture() {
     dustPainting = null;
-    dustDragging = null;
     dustPendingSourceOffset = null;
     dustPointer = null;
     drawDustOverlay();
-}
-
-function dustHitSpot(sourceUv) {
-    if (!sourceUv) return null;
-    for (let index = currentDustSpots.length - 1; index >= 0; index--) {
-        const spot = currentDustSpots[index];
-        if (spot.enabled === false) continue;
-        const radius = dustSpotCanvasRadius(spot);
-        if (dustPointDisplayDistance(spot, sourceUv) <= Math.max(8, radius * 1.35)) {
-            return spot;
-        }
-        if (spot.id === selectedDustSpotId) {
-            const sourcePoint = [
-                (spot.points?.[0]?.[0] || 0) + (Number(spot.source_offset?.[0]) || 0),
-                (spot.points?.[0]?.[1] || 0) + (Number(spot.source_offset?.[1]) || 0),
-            ];
-            if (dustPointDisplayDistance({ points: [sourcePoint] }, sourceUv)
-                <= Math.max(8, radius * 1.35)) {
-                return spot;
-            }
-        }
-    }
-    return null;
 }
 
 function handleDustMouseDown(event) {
@@ -3289,60 +3346,12 @@ function handleDustMouseDown(event) {
     const sourceUv = dustEventSourceUv(event);
     if (!sourceUv) return;
     if (event.altKey) {
-        const spot = selectedDustSpot();
-        if (spot?.points?.length) {
-            pushUndoState();
-            const anchor = [...spot.points[0]];
-            const offset = [
-                sourceUv[0] - anchor[0],
-                sourceUv[1] - anchor[1],
-            ];
-            spot.source_offset = offset;
-            dustDragging = {
-                type: 'source',
-                spot,
-                anchor,
-                startOffset: [...offset],
-                startSourceUv: sourceUv,
-            };
-            updateDustPanelState();
-        } else {
-            dustPendingSourceOffset = sourceUv;
-        }
+        dustPendingSourceOffset = sourceUv;
         dustOverlay.classList.add('is-source-picker');
-        drawDustOverlay();
+        scheduleDustOverlayDraw();
         return;
     }
     dustOverlay.classList.remove('is-source-picker');
-    const hit = dustHitSpot(sourceUv);
-    if (hit) {
-        selectedDustSpotId = hit.id;
-        const targetPoint = hit.points?.[0];
-        const sourcePoint = targetPoint
-            ? [targetPoint[0] + (hit.source_offset?.[0] || 0), targetPoint[1] + (hit.source_offset?.[1] || 0)]
-            : null;
-        const sourceDistance = sourcePoint
-            ? dustPointDisplayDistance({ points: [sourcePoint] }, sourceUv)
-            : Infinity;
-        const sourceRadius = Math.max(9, dustSpotCanvasRadius(hit) * 1.4);
-        pushUndoState();
-        dustDragging = sourceDistance <= sourceRadius
-            ? {
-                type: 'source',
-                spot: hit,
-                anchor: [...hit.points[0]],
-                startOffset: [...(hit.source_offset || [0, 0])],
-                startSourceUv: sourceUv,
-            }
-            : {
-                type: 'target',
-                spot: hit,
-                startPoints: cloneDustSpots([hit])[0].points,
-                startSourceUv: sourceUv,
-            };
-        updateDustPanelState();
-        return;
-    }
     pushUndoState();
     const id = dustSpotId();
     dustPainting = {
@@ -3350,7 +3359,6 @@ function handleDustMouseDown(event) {
         points: [sourceUv],
         startSourceUv: sourceUv,
     };
-    selectedDustSpotId = id;
     updateDustPanelState();
 }
 
@@ -3360,61 +3368,40 @@ function handleDustMouseMove(event) {
     if (!isPanning) {
         const sourceUv = dustEventSourceUv(event);
         if (sourceUv) dustPointer = sourceUv;
+        else if (dustPointer) dustPointer = null;
+        scheduleDustOverlayDraw();
     }
     if (isPanning) return;
-    if (dustDragging) {
-        const sourceUv = dustEventSourceUv(event);
-        if (!sourceUv) return;
-        event.preventDefault();
-        if (dustDragging.type === 'source') {
-            dustDragging.spot.source_offset = [
-                sourceUv[0] - dustDragging.anchor[0],
-                sourceUv[1] - dustDragging.anchor[1],
-            ];
-        } else {
-            const delta = [
-                sourceUv[0] - dustDragging.startSourceUv[0],
-                sourceUv[1] - dustDragging.startSourceUv[1],
-            ];
-            dustDragging.spot.points = dustDragging.startPoints.map(point => [
-                Math.max(0, Math.min(1, point[0] + delta[0])),
-                Math.max(0, Math.min(1, point[1] + delta[1])),
-            ]);
-        }
-        drawDustOverlay();
-        return;
-    }
     if (dustPainting) {
         const sourceUv = dustEventSourceUv(event);
         if (!sourceUv) return;
         event.preventDefault();
         const last = dustPainting.points[dustPainting.points.length - 1];
-        const minimumStep = Math.max(0.0008, dustRadiusNormalized() * 0.25);
-        if (Math.hypot(
+        const brushRadiusPixels = dustRadiusNormalized()
+            * Math.max(1, Math.min(proxyWidth, proxyHeight));
+        const minimumStepPixels = Math.max(0.75, brushRadiusPixels * 0.25);
+        const movedPixels = Math.hypot(
             (sourceUv[0] - last[0]) * Math.max(1, proxyWidth),
             (sourceUv[1] - last[1]) * Math.max(1, proxyHeight)
-        ) >= minimumStep * Math.max(1, Math.min(proxyWidth, proxyHeight))) {
+        );
+        if (movedPixels >= minimumStepPixels) {
             dustPainting.points.push(sourceUv);
         }
-        drawDustOverlay();
+        scheduleDustOverlayDraw();
     }
 }
 
 async function finishDustGesture() {
     if (!isDustMode) return;
-    if (dustDragging) {
-        const dragging = dustDragging;
-        dustDragging = null;
-        currentDustSpots = currentDustSpots.map(spot =>
-            spot.id === dragging.spot.id ? dragging.spot : spot
-        );
-        await commitDustSpots();
-        return;
-    }
     if (!dustPainting) return;
     const painting = dustPainting;
     dustPainting = null;
-    const points = painting.points.length > 1 ? painting.points : [painting.points[0]];
+    const brushRadiusPixels = dustRadiusNormalized()
+        * Math.max(1, Math.min(proxyWidth, proxyHeight));
+    const simplified = painting.points.length > 2
+        ? simplifyDustPolyline(painting.points, brushRadiusPixels * 0.12)
+        : painting.points;
+    const points = simplified.length > 1 ? simplified : [simplified[0]];
     const kind = points.length > 1 ? 'stroke' : 'spot';
     const spot = {
         id: painting.id,
@@ -3435,9 +3422,10 @@ async function finishDustGesture() {
     };
     dustPendingSourceOffset = null;
     currentDustSpots = [...currentDustSpots, spot];
-    selectedDustSpotId = spot.id;
     updateDustPanelState();
-    if (!spot.source_offset[0] && !spot.source_offset[1]) {
+    if (dustMode === 'clone'
+        && !spot.source_offset[0]
+        && !spot.source_offset[1]) {
         const suggested = await suggestDustSource(spot);
         if (suggested) {
             spot.source_offset = suggested;
@@ -3457,19 +3445,10 @@ function handleDustMouseUp(event) {
             if (!isSpacePressed) dustOverlay?.classList.remove('is-panning');
         });
     }
-    if (dustDragging || dustPainting) {
+    if (dustPainting) {
         event.preventDefault();
         void finishDustGesture();
     }
-}
-
-function deleteSelectedDustSpot() {
-    if (!selectedDustSpotId) return false;
-    pushUndoState();
-    currentDustSpots = currentDustSpots.filter(spot => spot.id !== selectedDustSpotId);
-    selectedDustSpotId = null;
-    void commitDustSpots();
-    return true;
 }
 
 dustOverlay?.addEventListener('mousedown', handleDustMouseDown);
@@ -3478,7 +3457,7 @@ window.addEventListener('mousemove', event => {
 });
 window.addEventListener('mouseup', handleDustMouseUp);
 dustOverlay?.addEventListener('mouseleave', () => {
-    if (!dustPainting && !dustDragging) {
+    if (!dustPainting) {
         dustPointer = null;
         drawDustOverlay();
     }
@@ -3517,15 +3496,10 @@ dustThresholdInput?.addEventListener('input', () => {
     updateDustPanelState();
     requestRender();
 });
-dustShowPinsInput?.addEventListener('change', () => {
-    dustShowPins = Boolean(dustShowPinsInput.checked);
-    drawDustOverlay();
-});
 btnClearDust?.addEventListener('click', () => {
     if (!currentDustSpots.length) return;
     pushUndoState();
     currentDustSpots = [];
-    selectedDustSpotId = null;
     void commitDustSpots();
 });
 updateDustPanelState();
@@ -3533,9 +3507,7 @@ updateDustPanelState();
 window.addEventListener('keydown', event => {
     if (currentView !== 'develop' || hasActiveModalOverlay()) return;
     const target = event.target;
-    const typing = target instanceof HTMLElement
-        && (target.matches('input, textarea, select, [contenteditable="true"]')
-            || target.isContentEditable);
+    const typing = isTextEditingElement(target);
     if (typing) return;
     const key = String(event.key || '').toLowerCase();
     if (event.ctrlKey || event.metaKey) return;
@@ -3545,15 +3517,21 @@ window.addEventListener('keydown', event => {
         return;
     }
     if (!isDustMode) return;
-    if (event.code === 'BracketLeft' || event.code === 'BracketRight') {
+    const bracketLeft = event.code === 'BracketLeft'
+        || event.key === '['
+        || event.key === '{';
+    const bracketRight = event.code === 'BracketRight'
+        || event.key === ']'
+        || event.key === '}';
+    if (bracketLeft || bracketRight) {
         event.preventDefault();
-        const increase = event.code === 'BracketRight';
+        const increase = bracketRight;
         if (event.shiftKey) {
             dustFeatherPercent = Math.max(0, Math.min(100,
                 dustFeatherPercent + (increase ? 5 : -5)
             ));
         } else {
-            dustSizePx = Math.max(1, Math.min(160, dustSizePx + (increase ? 2 : -2)));
+            dustSizePx = nextDustBrushSize(dustSizePx, increase);
         }
         updateDustPanelState();
         return;
@@ -3565,18 +3543,8 @@ window.addEventListener('keydown', event => {
         requestRender();
         return;
     }
-    if (key === 'h') {
-        event.preventDefault();
-        dustShowPins = !dustShowPins;
-        updateDustPanelState();
-        return;
-    }
-    if (event.key === 'Delete' || event.key === 'Backspace') {
-        if (deleteSelectedDustSpot()) event.preventDefault();
-        return;
-    }
     if (event.key === 'Escape') {
-        if (dustPainting || dustDragging) {
+        if (dustPainting) {
             event.preventDefault();
             cancelDustGesture();
         } else {
@@ -7720,9 +7688,6 @@ function updateUIFromParams(params, geom) {
     currentDustSpots = Array.isArray(params?.dust_spots)
         ? JSON.parse(JSON.stringify(params.dust_spots))
         : [];
-    if (selectedDustSpotId && !currentDustSpots.some(spot => spot.id === selectedDustSpotId)) {
-        selectedDustSpotId = null;
-    }
     updateDustPanelState();
     currentDMin = params.d_min.slice();
     currentDMax = params.d_max.slice();
@@ -8738,7 +8703,6 @@ function disableUI() {
     btnDust.disabled = true;
     if (isDustMode) setDustMode(false);
     currentDustSpots = [];
-    selectedDustSpotId = null;
     updateDustPanelState();
 
     document.getElementById('btn-copy-settings').disabled = true;
@@ -16152,6 +16116,8 @@ function applyTheme(theme) {
     localStorage.setItem('nexfilm-theme', isDarkTheme ? 'dark' : 'light');
     // The tone curve paints its own grid and has to follow the theme.
     drawToneCurve();
+    refreshDustAccentColor();
+    if (isDustMode) drawDustOverlay();
 }
 
 applyTheme(isDarkTheme ? 'dark' : 'light');

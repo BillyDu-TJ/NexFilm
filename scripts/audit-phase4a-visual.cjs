@@ -167,7 +167,6 @@ async function setDustDemoState(page) {
                 enabled: true,
             },
         ];
-        selectedDustSpotId = 'audit-spot-one';
         dustPointer = [0.47, 0.52];
         updateDustPanelState();
         drawDustOverlay();
@@ -177,6 +176,14 @@ async function setDustDemoState(page) {
             panelHidden: document.getElementById('dust-panel').classList.contains('hidden'),
             count: currentDustSpots.length,
             overlayActive: document.getElementById('dust-overlay').classList.contains('is-active'),
+            showPinsSwitch: Boolean(document.getElementById('dust-show-pins')),
+            markerHelpers: [
+                typeof drawDustSourceConnector,
+                typeof drawDustHandle,
+                typeof drawDustPath,
+            ],
+            hitHelper: typeof dustHitSpot,
+            dragState: typeof dustDragging,
             mapping: [
                 dustSourceUvToCanvasPoint([0.38, 0.42]),
                 dustSourceUvToCanvasPoint([0.56, 0.62]),
@@ -204,7 +211,14 @@ async function setDustDemoState(page) {
         titleRect: state.titleRect,
     });
     await wait(500);
-    if (!state.active || state.panelHidden || state.count !== 2 || !state.overlayActive) {
+    if (!state.active
+        || state.panelHidden
+        || state.count !== 2
+        || !state.overlayActive
+        || state.showPinsSwitch
+        || state.markerHelpers.some(type => type !== 'undefined')
+        || state.hitHelper !== 'undefined'
+        || state.dragState !== 'undefined') {
         throw new Error(`Dust mode state failed: ${JSON.stringify(state)}`);
     }
 }
@@ -226,6 +240,214 @@ async function setVisualize(page, enabled) {
     }
 }
 
+async function verifyDustShortcutFocus(page) {
+    const state = await page.evaluate(() => {
+        setDustMode(true);
+        const originalSize = dustSizePx;
+        const pressBracket = target => {
+            target.focus();
+            target.dispatchEvent(new KeyboardEvent('keydown', {
+                key: ']',
+                code: 'BracketRight',
+                bubbles: true,
+            }));
+            return dustSizePx;
+        };
+        dustSizePx = 9;
+        updateDustPanelState();
+        const rangeAfter = pressBracket(document.getElementById('dust-size'));
+        dustSizePx = 10;
+        updateDustPanelState();
+        const checkboxAfter = pressBracket(document.getElementById('dust-visualize'));
+        dustSizePx = 20;
+        updateDustPanelState();
+        const textInput = document.createElement('input');
+        textInput.type = 'text';
+        dustPanel.appendChild(textInput);
+        const textAfter = pressBracket(textInput);
+        textInput.remove();
+        dustSizePx = originalSize;
+        updateDustPanelState();
+        return { rangeAfter, checkboxAfter, textAfter };
+    });
+    console.log('[audit:shortcut-focus]', state);
+    if (state.rangeAfter !== 10 || state.checkboxAfter !== 12 || state.textAfter !== 20) {
+        throw new Error(`Dust shortcut focus handling failed: ${JSON.stringify(state)}`);
+    }
+}
+
+async function captureZoomedStroke(page, theme) {
+    await page.evaluate(() => {
+        zoomLevel = 1;
+        panX = 0;
+        panY = 0;
+        updateCanvasTransform(proxyWidth, proxyHeight);
+    });
+    const routing = await page.evaluate(() => {
+        const viewport = document.getElementById('preview-viewport').getBoundingClientRect();
+        const wrapper = document.getElementById('canvas-wrapper').getBoundingClientRect();
+        const overlay = document.getElementById('dust-overlay').getBoundingClientRect();
+        return {
+            viewport: viewport.toJSON(),
+            wrapper: wrapper.toJSON(),
+            overlay: overlay.toJSON(),
+            count: currentDustSpots.length,
+        };
+    });
+    await page.mouse.click(
+        routing.viewport.x + 4,
+        routing.viewport.y + 4
+    );
+    await wait(120);
+    const afterPaddingClick = await page.evaluate(() => ({
+        count: currentDustSpots.length,
+        painting: Boolean(dustPainting),
+    }));
+    if (afterPaddingClick.count !== routing.count || afterPaddingClick.painting) {
+        throw new Error(
+            `Clicking the black viewport padding created a dust spot: ${JSON.stringify(afterPaddingClick)}`
+        );
+    }
+    await page.mouse.move(
+        routing.overlay.x + routing.overlay.width / 2,
+        routing.overlay.y + routing.overlay.height / 2
+    );
+    await page.mouse.wheel({ deltaY: -240 });
+    await wait(160);
+    const wheelZoom = await page.evaluate(() => zoomLevel);
+    if (!(wheelZoom > 1.0001)) {
+        throw new Error(`Wheel zoom did not bubble through #dust-overlay: ${wheelZoom}`);
+    }
+    const state = await page.evaluate(() => {
+        setDustMode(true);
+        zoomLevel = 10;
+        panX = 0;
+        panY = 0;
+        currentDustSpots = [
+            {
+                id: 'audit-zoomed-stroke',
+                kind: 'stroke',
+                mode: 'heal',
+                source: 'manual',
+                points: [
+                    [0.468, 0.500],
+                    [0.486, 0.496],
+                    [0.505, 0.501],
+                    [0.524, 0.496],
+                    [0.542, 0.502],
+                ],
+                radius: 0.0026,
+                feather: 0.55,
+                opacity: 1,
+                source_offset: [0.016, 0.014],
+                enabled: true,
+            },
+        ];
+        dustPointer = null;
+        updateCanvasTransform(proxyWidth, proxyHeight);
+        updateDustPanelState();
+        drawDustOverlay();
+        renderWebGL();
+        const overlay = document.getElementById('dust-overlay');
+        return {
+            zoom: zoomLevel,
+            overlayParent: overlay.parentElement?.id || '',
+            overlaySize: [overlay.clientWidth, overlay.clientHeight],
+            overlayPixels: [overlay.width, overlay.height],
+            overlayZIndex: getComputedStyle(overlay).zIndex,
+            proxy: [proxyWidth, proxyHeight],
+            mapping: dustSourceUvToCanvasPoint([0.505, 0.501]),
+            spotCount: currentDustSpots.length,
+        };
+    });
+    console.log(`[audit:${theme}:zoom]`, state);
+    await wait(500);
+    if (state.zoom !== 10
+        || state.overlayParent !== 'preview-viewport'
+        || state.overlayZIndex !== '25') {
+        throw new Error(`Zoomed dust overlay failed: ${JSON.stringify(state)}`);
+    }
+    await captureElement(
+        page,
+        '#preview-viewport',
+        `dust-zoomed-stroke-${theme}`
+    );
+    await page.evaluate(() => {
+        zoomLevel = 1;
+        panX = 0;
+        panY = 0;
+        updateCanvasTransform(proxyWidth, proxyHeight);
+        drawDustOverlay();
+        renderWebGL();
+    });
+    await wait(200);
+}
+
+async function capturePaintingBrush(page, theme) {
+    const state = await page.evaluate(() => {
+        setDustMode(true);
+        zoomLevel = 10;
+        panX = 0;
+        panY = 0;
+        dustSizePx = 28;
+        dustFeatherPercent = 45;
+        dustPainting = {
+            id: 'audit-painting-brush',
+            startSourceUv: [0.485, 0.500],
+            points: [
+                [0.485, 0.500],
+                [0.500, 0.495],
+                [0.515, 0.502],
+                [0.530, 0.496],
+                [0.545, 0.503],
+            ],
+        };
+        dustPointer = dustPainting.points[dustPainting.points.length - 1];
+        updateCanvasTransform(proxyWidth, proxyHeight);
+        updateDustPanelState();
+        drawDustOverlay();
+        renderWebGL();
+        const radius = dustSpotCanvasRadius({
+            points: [dustPainting.points[dustPainting.points.length - 1]],
+            radius: dustRadiusNormalized(),
+            feather: 0,
+        });
+        return {
+            zoom: zoomLevel,
+            painting: Boolean(dustPainting),
+            points: dustPainting.points.length,
+            diameter: radius * 2,
+            sliderSize: Number(document.getElementById('dust-size').value),
+        };
+    });
+    console.log(`[audit:${theme}:painting]`, state);
+    await wait(500);
+    if (!state.painting
+        || state.zoom !== 10
+        || state.points < 2
+        || !(state.diameter > 2)
+        || state.sliderSize !== 28) {
+        throw new Error(`Painting brush state failed: ${JSON.stringify(state)}`);
+    }
+    await captureElement(
+        page,
+        '#preview-viewport',
+        `dust-painting-ps-brush-${theme}`
+    );
+    await page.evaluate(() => {
+        dustPainting = null;
+        dustPointer = null;
+        zoomLevel = 1;
+        panX = 0;
+        panY = 0;
+        updateCanvasTransform(proxyWidth, proxyHeight);
+        updateDustPanelState();
+        drawDustOverlay();
+        renderWebGL();
+    });
+    await wait(200);
+}
+
 async function auditTheme(browser, url, theme) {
     const page = await browser.newPage();
     await page.setViewport({ width: 1440, height: 1000, deviceScaleFactor: 1 });
@@ -237,6 +459,7 @@ async function auditTheme(browser, url, theme) {
     });
     await openDevelop(page, url, theme);
     await setDustDemoState(page);
+    await verifyDustShortcutFocus(page);
     await captureElement(
         page,
         '#view-develop > div:first-child > div:first-child',
@@ -244,6 +467,7 @@ async function auditTheme(browser, url, theme) {
     );
     await captureElement(page, '#dust-panel', `dust-panel-${theme}`);
     await captureElement(page, '#preview-viewport', `dust-canvas-annotations-${theme}`);
+    await captureElement(page, '#preview-viewport', `dust-clean-after-strokes-${theme}`);
 
     await setVisualize(page, true);
     await captureElement(page, '#preview-viewport', `dust-visualize-on-${theme}`);
@@ -252,11 +476,13 @@ async function auditTheme(browser, url, theme) {
     await setVisualize(page, false);
     await captureElement(page, '#preview-viewport', `dust-visualize-off-${theme}`);
 
+    await captureZoomedStroke(page, theme);
+    await capturePaintingBrush(page, theme);
+
     await page.evaluate(() => {
         activeId = null;
         btnDust.disabled = true;
         currentDustSpots = [];
-        selectedDustSpotId = null;
         dustPanel.classList.remove('hidden');
         dustPanel.setAttribute('aria-hidden', 'false');
         updateDustPanelState();

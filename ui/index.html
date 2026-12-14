@@ -374,7 +374,6 @@
                     <div id="canvas-wrapper" class="relative shrink-0" style="display: none; contain: layout style paint; will-change: transform;">
                         <canvas id="dummy-pusher" class="block" style="max-width: 100%; max-height: 100%; object-fit: contain; visibility: hidden; pointer-events: none;"></canvas>
                         <canvas id="preview-canvas" class="absolute top-0 left-0 w-full h-full" style="object-fit: fill; will-change: contents;"></canvas>
-                        <canvas id="dust-overlay" aria-hidden="true"></canvas>
                         
                         <!-- Missing File UI -->
                         <div id="missing-file-ui" class="absolute inset-0 bg-[#121214] flex-col items-center justify-center hidden z-40">
@@ -457,6 +456,7 @@
                             <path class="perspective-grid-major" d="M50 0V100 M0 50H100"/>
                         </svg>
                     </div>
+                    <canvas id="dust-overlay" aria-hidden="true"></canvas>
                     <div id="webgl-recovery-ui" role="status" aria-live="assertive" aria-hidden="true">
                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path>
@@ -640,10 +640,6 @@
                                 <span data-i18n="develop.dustCount">Dust spots</span>
                                 <strong id="dust-count">0</strong>
                             </div>
-                            <label class="perspective-toggle dust-show-pins" for="dust-show-pins">
-                                <span><strong data-i18n="develop.showPins">Show Pins</strong><small data-i18n="develop.showPinsKey">H</small></span>
-                                <input id="dust-show-pins" type="checkbox" checked>
-                            </label>
                             <button id="btn-clear-dust" type="button" class="dust-clear-button" data-i18n="develop.clearDust">Clear All Spots</button>
                         </div>
                     </div>
@@ -651,9 +647,7 @@
                         <span><kbd>Q</kbd>/<kbd>J</kbd> <span data-i18n="develop.dustShortcutToggle">mode</span></span>
                         <span><kbd>[</kbd><kbd>]</kbd> <span data-i18n="develop.dustShortcutSize">size</span></span>
                         <span><kbd>A</kbd> <span data-i18n="develop.dustShortcutVisualize">spots</span></span>
-                        <span><kbd>H</kbd> <span data-i18n="develop.dustShortcutPins">pins</span></span>
                         <span><kbd>Alt</kbd> <span data-i18n="develop.dustShortcutSource">source</span></span>
-                        <span><kbd>Del</kbd> <span data-i18n="develop.dustShortcutDelete">delete</span></span>
                     </div>
                 </aside>
                 
