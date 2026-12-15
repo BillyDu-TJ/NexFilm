@@ -124,6 +124,7 @@ pub struct DustWorkingProxy {
     pub clean: ImageBuffer<Rgb<f32>, Vec<f32>>,
     pub encoding: DustProxyEncoding,
     pub quality_valid: Option<Vec<bool>>,
+    pub applied_spots: Vec<DustSpot>,
 }
 
 impl DustWorkingProxy {
@@ -136,13 +137,13 @@ impl DustWorkingProxy {
             clean,
             encoding,
             quality_valid,
+            applied_spots: Vec::new(),
         }
     }
 }
 
 #[derive(Clone)]
 struct PreparedSpot {
-    id: String,
     mode: DustSpotMode,
     points: Vec<[f32; 2]>,
     radius: f32,
@@ -337,7 +338,6 @@ fn prepare_spots(image: &ImageBuffer<Rgb<f32>, Vec<f32>>, spots: &[DustSpot]) ->
             let radius_pixels = (spot.radius.max(0.0005) * short_edge).max(0.5);
             let feather_pixels = spot.feather.clamp(0.0, 1.0) * radius_pixels;
             Some(PreparedSpot {
-                id: spot.id.clone(),
                 mode: spot.mode,
                 points,
                 radius: radius_pixels,
@@ -560,16 +560,6 @@ fn apply_clone_spot(
     }
 }
 
-const CONTENT_PATCH_RADIUS: i32 = 2;
-const CONTENT_PATCH_SIZE: usize = (CONTENT_PATCH_RADIUS * 2 + 1) as usize;
-const CONTENT_GRADIENT_WEIGHT: f32 = 0.5;
-const CONTENT_DISTANCE_WEIGHT: f32 = 1.0e-3;
-const CONTENT_SPATIAL_WEIGHT_SUM: f32 = 9.16;
-const CONTENT_SPATIAL_WEIGHTS: [f32; CONTENT_PATCH_SIZE * CONTENT_PATCH_SIZE] = [
-    0.0773, 0.2019, 0.2780, 0.2019, 0.0773, 0.2019, 0.5273, 0.7261, 0.5273, 0.2019, 0.2780, 0.7261,
-    1.0, 0.7261, 0.2780, 0.2019, 0.5273, 0.7261, 0.5273, 0.2019, 0.0773, 0.2019, 0.2780, 0.2019,
-    0.0773,
-];
 const CONTENT_PENALTY_RING: [[i32; 2]; 16] = [
     [2, 0],
     [1, 1],
@@ -589,94 +579,8 @@ const CONTENT_PENALTY_RING: [[i32; 2]; 16] = [
     [2, -2],
 ];
 
-#[derive(Clone)]
-struct ContentLevel {
-    width: usize,
-    height: usize,
-    data: Vec<[f32; 3]>,
-    hole: Vec<bool>,
-    source_penalty: Vec<f32>,
-    source_gradient: Vec<[f32; 2]>,
-    source_valid: Vec<bool>,
-    source_centers: Vec<[i32; 2]>,
-}
-
-#[derive(Clone, Copy)]
-struct ContentTarget {
-    x: i32,
-    y: i32,
-    index: usize,
-}
-
-struct ContentPrng {
-    state: u64,
-}
-
-impl ContentPrng {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: if seed == 0 {
-                0x9e37_79b9_7f4a_7c15
-            } else {
-                seed
-            },
-        }
-    }
-
-    fn next_u32(&mut self) -> u32 {
-        let mut value = self.state;
-        value ^= value << 13;
-        value ^= value >> 7;
-        value ^= value << 17;
-        self.state = value;
-        (value >> 32) as u32
-    }
-
-    fn range(&mut self, minimum: i32, maximum: i32) -> i32 {
-        if maximum <= minimum {
-            return minimum;
-        }
-        minimum + (self.next_u32() as i64 % (maximum - minimum + 1) as i64) as i32
-    }
-}
-
-fn content_seed(id: &str, level: usize, x: i32, y: i32) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in id.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    for value in [level as u64, x as u32 as u64, y as u32 as u64] {
-        hash ^= value;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
 fn content_luma(value: [f32; 3]) -> f32 {
     value[0] * 0.2126 + value[1] * 0.7152 + value[2] * 0.0722
-}
-
-fn content_gradient(data: &[[f32; 3]], width: usize, height: usize) -> Vec<[f32; 2]> {
-    let mut gradient = vec![[0.0f32; 2]; data.len()];
-    if width < 3 || height < 3 {
-        return gradient;
-    }
-    for y in 0..height {
-        for x in 0..width {
-            let left = x.saturating_sub(1);
-            let right = (x + 1).min(width - 1);
-            let up = y.saturating_sub(1);
-            let down = (y + 1).min(height - 1);
-            let index = y * width + x;
-            gradient[index] = [
-                (content_luma(data[y * width + right]) - content_luma(data[y * width + left]))
-                    * 0.5,
-                (content_luma(data[down * width + x]) - content_luma(data[up * width + x])) * 0.5,
-            ];
-        }
-    }
-    gradient
 }
 
 fn content_isolated_source_penalty(
@@ -732,65 +636,75 @@ fn content_isolated_source_penalty(
     penalty
 }
 
-fn content_downsample(parent: &ContentLevel) -> ContentLevel {
-    let width = ((parent.width + 1) / 2).max(1);
-    let height = ((parent.height + 1) / 2).max(1);
-    let mut data = vec![[0.0f32; 3]; width * height];
-    let mut hole = vec![false; width * height];
-    let mut source_penalty = vec![0.0f32; width * height];
-    for y in 0..height {
-        for x in 0..width {
-            let mut sum = [0.0f32; 3];
-            let mut known = 0u32;
-            let mut any_hole = false;
-            let mut maximum_penalty = 0.0f32;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let sx = x * 2 + dx;
-                    let sy = y * 2 + dy;
-                    if sx >= parent.width || sy >= parent.height {
-                        continue;
-                    }
-                    let source = sy * parent.width + sx;
-                    any_hole |= parent.hole[source];
-                    maximum_penalty = maximum_penalty.max(parent.source_penalty[source]);
-                    if !parent.hole[source] {
-                        for channel in 0..3 {
-                            sum[channel] += parent.data[source][channel];
-                        }
-                        known += 1;
-                    }
-                }
-            }
-            let target = y * width + x;
-            if known > 0 {
-                for channel in 0..3 {
-                    data[target][channel] = sum[channel] / known as f32;
-                }
-            }
-            // Conservative dilation keeps every accepted source patch free of
-            // even a fraction of the unknown mask at coarser scales.
-            hole[target] = any_hole;
-            source_penalty[target] = maximum_penalty;
-        }
-    }
-    let source_gradient = content_gradient(&data, width, height);
-    ContentLevel {
-        width,
-        height,
-        data,
-        hole,
-        source_penalty,
-        source_gradient,
-        source_valid: vec![false; width * height],
-        source_centers: Vec::new(),
-    }
+const CRIMINISI_GRADIENT_WEIGHT: f32 = 0.35;
+const CRIMINISI_DISTANCE_WEIGHT: f32 = 1.0e-3;
+const CRIMINISI_DATA_ALPHA: f32 = 0.08;
+const CRIMINISI_STRONG_EDGE: f32 = 0.35;
+
+/// A single-resolution Criminisi exemplar level. The coarse pyramid used by
+/// PatchMatch is intentionally absent: the fill target is the original dirty
+/// canvas, so every copied block keeps the real grain and fine grid.
+struct CriminisiLevel {
+    width: usize,
+    height: usize,
+    data: Vec<[f32; 3]>,
+    hole: Vec<bool>,
+    filled: Vec<bool>,
+    confidence: Vec<f32>,
+    source_penalty: Vec<f32>,
+    source_gradient: Vec<[f32; 2]>,
+    source_valid: Vec<bool>,
+    source_centers: Vec<[i32; 2]>,
+    source_coord: Vec<[i32; 2]>,
+    patch_half: i32,
+    distance_scale: f32,
 }
 
-fn content_prepare_sources(level: &mut ContentLevel) {
+fn criminisi_gradient_at(
+    data: &[[f32; 3]],
+    filled: &[bool],
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+) -> [f32; 2] {
+    if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+        return [0.0, 0.0];
+    }
+    let index = y as usize * width + x as usize;
+    let x = x as usize;
+    let y = y as usize;
+    let left_filled = x > 0 && filled[index - 1];
+    let right_filled = x + 1 < width && filled[index + 1];
+    let up_filled = y > 0 && filled[index - width];
+    let down_filled = y + 1 < height && filled[index + width];
+    let center = content_luma(data[index]);
+    let gx = if left_filled && right_filled {
+        (content_luma(data[index + 1]) - content_luma(data[index - 1])) * 0.5
+    } else if right_filled {
+        content_luma(data[index + 1]) - center
+    } else if left_filled {
+        center - content_luma(data[index - 1])
+    } else {
+        0.0
+    };
+    let gy = if up_filled && down_filled {
+        (content_luma(data[index + width]) - content_luma(data[index - width])) * 0.5
+    } else if down_filled {
+        content_luma(data[index + width]) - center
+    } else if up_filled {
+        center - content_luma(data[index - width])
+    } else {
+        0.0
+    };
+    [gx, gy]
+}
+
+fn criminisi_prepare_sources(level: &mut CriminisiLevel) {
     let width = level.width;
     let height = level.height;
-    if width < CONTENT_PATCH_SIZE || height < CONTENT_PATCH_SIZE {
+    let patch_half = level.patch_half;
+    if width <= (patch_half as usize) * 2 || height <= (patch_half as usize) * 2 {
         return;
     }
     let stride = width + 1;
@@ -807,12 +721,13 @@ fn content_prepare_sources(level: &mut ContentLevel) {
             - integral[y0 * stride + x1]
             - integral[y1 * stride + x0]
     };
-    for y in CONTENT_PATCH_RADIUS as usize..height - CONTENT_PATCH_RADIUS as usize {
-        for x in CONTENT_PATCH_RADIUS as usize..width - CONTENT_PATCH_RADIUS as usize {
-            let x0 = x - CONTENT_PATCH_RADIUS as usize;
-            let y0 = y - CONTENT_PATCH_RADIUS as usize;
-            let x1 = x + CONTENT_PATCH_RADIUS as usize + 1;
-            let y1 = y + CONTENT_PATCH_RADIUS as usize + 1;
+    let half = patch_half as usize;
+    for y in half..height - half {
+        for x in half..width - half {
+            let x0 = x - half;
+            let y0 = y - half;
+            let x1 = x + half + 1;
+            let y1 = y + half + 1;
             if hole_count(x0, y0, x1, y1) == 0 {
                 let index = y * width + x;
                 level.source_valid[index] = true;
@@ -822,354 +737,499 @@ fn content_prepare_sources(level: &mut ContentLevel) {
     }
 }
 
-fn content_targets(level: &ContentLevel) -> Vec<ContentTarget> {
-    let width = level.width;
-    let height = level.height;
-    if width < CONTENT_PATCH_SIZE || height < CONTENT_PATCH_SIZE {
-        return Vec::new();
+fn criminisi_is_frontier(level: &CriminisiLevel, index: usize) -> bool {
+    if level.filled[index] {
+        return false;
     }
-    let stride = width + 1;
-    let mut integral = vec![0u32; (width + 1) * (height + 1)];
-    for y in 0..height {
-        let mut row_sum = 0u32;
-        for x in 0..width {
-            row_sum += u32::from(level.hole[y * width + x]);
-            integral[(y + 1) * stride + x + 1] = integral[y * stride + x + 1] + row_sum;
+    let x = index % level.width;
+    let y = index / level.width;
+    (x > 0 && level.filled[index - 1])
+        || (x + 1 < level.width && level.filled[index + 1])
+        || (y > 0 && level.filled[index - level.width])
+        || (y + 1 < level.height && level.filled[index + level.width])
+}
+
+fn criminisi_normal(level: &CriminisiLevel, x: i32, y: i32) -> [f32; 2] {
+    let width = level.width as i32;
+    let height = level.height as i32;
+    let filled_at = |px: i32, py: i32| -> f32 {
+        if px < 0 || py < 0 || px >= width || py >= height {
+            0.0
+        } else if level.filled[py as usize * level.width + px as usize] {
+            1.0
+        } else {
+            0.0
         }
+    };
+    let gx = (filled_at(x + 1, y - 1) + 2.0 * filled_at(x + 1, y) + filled_at(x + 1, y + 1))
+        - (filled_at(x - 1, y - 1) + 2.0 * filled_at(x - 1, y) + filled_at(x - 1, y + 1));
+    let gy = (filled_at(x - 1, y + 1) + 2.0 * filled_at(x, y + 1) + filled_at(x + 1, y + 1))
+        - (filled_at(x - 1, y - 1) + 2.0 * filled_at(x, y - 1) + filled_at(x + 1, y - 1));
+    let magnitude = (gx * gx + gy * gy).sqrt();
+    if magnitude <= 1.0e-6 {
+        [0.0, 0.0]
+    } else {
+        [gx / magnitude, gy / magnitude]
     }
-    let mut targets = Vec::new();
-    for y in CONTENT_PATCH_RADIUS as usize..height - CONTENT_PATCH_RADIUS as usize {
-        for x in CONTENT_PATCH_RADIUS as usize..width - CONTENT_PATCH_RADIUS as usize {
-            let x0 = x - CONTENT_PATCH_RADIUS as usize;
-            let y0 = y - CONTENT_PATCH_RADIUS as usize;
-            let x1 = x + CONTENT_PATCH_RADIUS as usize + 1;
-            let y1 = y + CONTENT_PATCH_RADIUS as usize + 1;
-            let count = integral[y1 * stride + x1] + integral[y0 * stride + x0]
-                - integral[y0 * stride + x1]
-                - integral[y1 * stride + x0];
-            if count > 0 {
-                targets.push(ContentTarget {
-                    x: x as i32,
-                    y: y as i32,
-                    index: y * width + x,
-                });
+}
+
+fn criminisi_confidence(level: &CriminisiLevel, x: i32, y: i32) -> f32 {
+    let half = level.patch_half;
+    let mut sum = 0.0f64;
+    let mut count = 0u32;
+    for dy in -half..=half {
+        for dx in -half..=half {
+            let px = x + dx;
+            let py = y + dy;
+            if px < 0 || py < 0 || px >= level.width as i32 || py >= level.height as i32 {
+                continue;
             }
+            sum += level.confidence[py as usize * level.width + px as usize] as f64;
+            count += 1;
         }
     }
-    targets
+    if count == 0 {
+        0.0
+    } else {
+        (sum / f64::from(count)) as f32
+    }
 }
 
-fn content_has_strong_source_edge(level: &ContentLevel) -> bool {
-    level
-        .source_gradient
-        .iter()
-        .any(|gradient| gradient[0].abs() + gradient[1].abs() > 0.08)
+/// Strongest isophote inside the filled part of p's 5×5 neighbourhood. The
+/// returned vector is the unit tangent `(-gy, gx) / |∇I|`.
+fn criminisi_isophote(
+    level: &CriminisiLevel,
+    exemplar: &[[f32; 3]],
+    x: i32,
+    y: i32,
+) -> ([f32; 2], f32) {
+    let mut jxx = 0.0f32;
+    let mut jxy = 0.0f32;
+    let mut jyy = 0.0f32;
+    let mut samples = 0u32;
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            let px = x + dx;
+            let py = y + dy;
+            if px < 0
+                || py < 0
+                || px >= level.width as i32
+                || py >= level.height as i32
+                || !level.filled[py as usize * level.width + px as usize]
+            {
+                continue;
+            }
+            let gradient =
+                criminisi_gradient_at(exemplar, &level.filled, level.width, level.height, px, py);
+            jxx += gradient[0] * gradient[0];
+            jxy += gradient[0] * gradient[1];
+            jyy += gradient[1] * gradient[1];
+            samples += 1;
+        }
+    }
+    if samples < 3 || jxx + jyy <= 1.0e-12 {
+        ([0.0, 0.0], 0.0)
+    } else {
+        // Average the 5×5 gradients so film grain cannot dictate the search
+        // direction on a concrete beam, grid line or steel cable.
+        let angle = 0.5 * (2.0 * jxy).atan2(jxx - jyy);
+        let magnitude = (0.5 * (jxx + jyy) + 0.5 * ((jxx - jyy).powi(2) + 4.0 * jxy * jxy).sqrt())
+            .max(0.0)
+            .sqrt();
+        let mut tangent = [-angle.sin(), angle.cos()];
+        // A slightly tilted estimate accumulates several pixels of drift over a
+        // long probe, so axis-aligned beams, grid lines and cables are snapped
+        // to their exact horizontal/vertical direction.
+        if tangent[0].abs() >= 0.937 {
+            tangent = [tangent[0].signum(), 0.0];
+        } else if tangent[1].abs() >= 0.937 {
+            tangent = [0.0, tangent[1].signum()];
+        }
+        (tangent, magnitude)
+    }
 }
 
-fn content_block_distance(
-    level: &ContentLevel,
-    target_image: &[[f32; 3]],
-    target: ContentTarget,
+fn criminisi_priority(level: &CriminisiLevel, exemplar: &[[f32; 3]], x: i32, y: i32) -> f32 {
+    let confidence = criminisi_confidence(level, x, y);
+    let normal = criminisi_normal(level, x, y);
+    let (tangent, isophote_magnitude) = criminisi_isophote(level, exemplar, x, y);
+    let dot = (tangent[0] * normal[0] + tangent[1] * normal[1]).abs() * isophote_magnitude;
+    let data_term = if isophote_magnitude <= 1.0e-12 {
+        0.05
+    } else {
+        (dot / CRIMINISI_DATA_ALPHA).clamp(0.05, 10.0)
+    };
+    confidence * (0.25 + data_term)
+}
+
+fn criminisi_target_gradients(
+    level: &CriminisiLevel,
+    exemplar: &[[f32; 3]],
+    center_x: i32,
+    center_y: i32,
+) -> Vec<[f32; 2]> {
+    let half = level.patch_half;
+    let size = (half * 2 + 1) as usize;
+    let mut gradients = vec![[0.0f32; 2]; size * size];
+    for dy in -half..=half {
+        for dx in -half..=half {
+            let tx = center_x + dx;
+            let ty = center_y + dy;
+            if tx < 0
+                || ty < 0
+                || tx >= level.width as i32
+                || ty >= level.height as i32
+                || !level.filled[ty as usize * level.width + tx as usize]
+            {
+                continue;
+            }
+            gradients[(dy + half) as usize * size + (dx + half) as usize] =
+                criminisi_gradient_at(exemplar, &level.filled, level.width, level.height, tx, ty);
+        }
+    }
+    gradients
+}
+
+fn criminisi_block_distance(
+    level: &CriminisiLevel,
+    exemplar: &[[f32; 3]],
+    target_x: i32,
+    target_y: i32,
+    target_gradients: &[[f32; 2]],
     source_x: i32,
     source_y: i32,
-    target_gradient: &[[f32; 2]],
     best_distance: f32,
+    step: i32,
 ) -> f32 {
-    if !level.source_valid[source_y as usize * level.width + source_x as usize] {
+    let half = level.patch_half;
+    if source_x < half
+        || source_y < half
+        || source_x >= level.width as i32 - half
+        || source_y >= level.height as i32 - half
+        || !level.source_valid[source_y as usize * level.width + source_x as usize]
+    {
         return f32::INFINITY;
     }
-    let search_radius = level.width.max(level.height).max(1) as f32;
-    let offset_x = source_x - target.x;
-    let offset_y = source_y - target.y;
-    let mut distance = CONTENT_DISTANCE_WEIGHT * (offset_x * offset_x + offset_y * offset_y) as f32
-        / (search_radius * search_radius);
-    for dy in -CONTENT_PATCH_RADIUS..=CONTENT_PATCH_RADIUS {
-        for dx in -CONTENT_PATCH_RADIUS..=CONTENT_PATCH_RADIUS {
-            let tx = target.x + dx;
-            let ty = target.y + dy;
-            let sx = source_x + dx;
-            let sy = source_y + dy;
-            let target_index = ty as usize * level.width + tx as usize;
-            let source_index = sy as usize * level.width + sx as usize;
-            let spatial = CONTENT_SPATIAL_WEIGHTS[(dy + CONTENT_PATCH_RADIUS) as usize
-                * CONTENT_PATCH_SIZE
-                + (dx + CONTENT_PATCH_RADIUS) as usize];
-            let target_weight = if level.hole[target_index] { 1.0 } else { 2.5 };
-            let target_value = target_image[target_index];
-            let source_value = level.data[source_index];
-            let mut color = 0.0f32;
-            for channel in 0..3 {
-                let delta = target_value[channel] - source_value[channel];
-                color += delta * delta;
+    let size = (half * 2 + 1) as i32;
+    let offset_x = source_x - target_x;
+    let offset_y = source_y - target_y;
+    let mut distance = CRIMINISI_DISTANCE_WEIGHT
+        * (offset_x * offset_x + offset_y * offset_y) as f32
+        / level.distance_scale.max(1.0);
+    let step = step.max(1);
+    let mut dy = -half;
+    while dy <= half {
+        if dy % step != 0 {
+            dy += 1;
+            continue;
+        }
+        let mut dx = -half;
+        while dx <= half {
+            if dx % step != 0 {
+                dx += 1;
+                continue;
             }
-            let target_grad = target_gradient[target_index];
-            let source_grad = level.source_gradient[source_index];
-            let gradient = (target_grad[0] - source_grad[0]).powi(2)
-                + (target_grad[1] - source_grad[1]).powi(2);
-            distance += spatial
-                * (color * target_weight
-                    + gradient * CONTENT_GRADIENT_WEIGHT
+            let tx = target_x + dx;
+            let ty = target_y + dy;
+            if tx < 0 || ty < 0 || tx >= level.width as i32 || ty >= level.height as i32 {
+                dx += 1;
+                continue;
+            }
+            let target_index = ty as usize * level.width + tx as usize;
+            if !level.filled[target_index] {
+                dx += 1;
+                continue;
+            }
+            let source_index = (source_y + dy) as usize * level.width + (source_x + dx) as usize;
+            let target_weight = if level.hole[target_index] { 1.0 } else { 1.5 };
+            let target = exemplar[target_index];
+            let source = level.data[source_index];
+            let color = (target[0] - source[0]).powi(2)
+                + (target[1] - source[1]).powi(2)
+                + (target[2] - source[2]).powi(2);
+            let target_gradient = target_gradients[((dy + half) * size + (dx + half)) as usize];
+            let source_gradient = level.source_gradient[source_index];
+            let gradient = (target_gradient[0] - source_gradient[0]).powi(2)
+                + (target_gradient[1] - source_gradient[1]).powi(2);
+            distance += target_weight
+                * (color
+                    + gradient * CRIMINISI_GRADIENT_WEIGHT
                     + level.source_penalty[source_index]);
             if distance >= best_distance {
                 return distance;
             }
+            dx += 1;
         }
+        dy += 1;
     }
     distance
 }
 
-fn content_propagate(
-    level: &ContentLevel,
-    target_image: &[[f32; 3]],
-    targets: &[ContentTarget],
-    active: &[bool],
-    inherited_init: &[bool],
-    nnf: &mut [[i32; 2]],
-    distances: &mut [f32],
-    target_gradient: &[[f32; 2]],
-    strong_edge: bool,
-    reverse: bool,
-    seed: u64,
+fn criminisi_offer(
+    level: &CriminisiLevel,
+    exemplar: &[[f32; 3]],
+    target_x: i32,
+    target_y: i32,
+    target_gradients: &[[f32; 2]],
+    source_x: i32,
+    source_y: i32,
+    step: i32,
+    best_source: &mut Option<[i32; 2]>,
+    best_distance: &mut f32,
 ) {
-    let width = level.width as i32;
-    let height = level.height as i32;
-    let iterate = |index: usize| -> usize {
-        if reverse {
-            targets.len() - 1 - index
-        } else {
-            index
-        }
-    };
-    for order in 0..targets.len() {
-        let target = targets[iterate(order)];
-        let index = target.index;
-        let mut best_offset = nnf[index];
-        let mut best_distance = content_block_distance(
-            level,
-            target_image,
-            target,
-            target.x + best_offset[0],
-            target.y + best_offset[1],
-            target_gradient,
-            f32::INFINITY,
-        );
-        let neighbors = if reverse {
-            [[target.x + 1, target.y], [target.x, target.y + 1]]
-        } else {
-            [[target.x - 1, target.y], [target.x, target.y - 1]]
-        };
-        for [nx, ny] in neighbors {
-            if nx < 0 || ny < 0 || nx >= width || ny >= height {
-                continue;
-            }
-            let neighbor_index = ny as usize * level.width + nx as usize;
-            if !active[neighbor_index] {
-                continue;
-            }
-            let neighbor_offset = nnf[neighbor_index];
-            let candidate_x = target.x + neighbor_offset[0];
-            let candidate_y = target.y + neighbor_offset[1];
-            let candidate_distance = content_block_distance(
-                level,
-                target_image,
-                target,
-                candidate_x,
-                candidate_y,
-                target_gradient,
-                best_distance / 0.97,
-            );
-            if candidate_distance * 0.97 < best_distance {
-                best_distance = candidate_distance;
-                best_offset = [candidate_x - target.x, candidate_y - target.y];
-            }
-        }
-        if !level.source_centers.is_empty() {
-            let mut prng = ContentPrng::new(
-                seed ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                    ^ if reverse { 0xd1b5_4a32_d192_ed03 } else { 0 },
-            );
-            let search_cap = if inherited_init[index] { 16 } else { 64 };
-            let mut radius = width.max(height).clamp(1, search_cap);
-            while radius > 0 {
-                if strong_edge {
-                    // A long eave or frame edge can only be continued from a
-                    // source farther along the same line. The local random
-                    // search alone rarely proposes that jump.
-                    for (candidate_x, candidate_y) in [
-                        (target.x, target.y - radius),
-                        (target.x, target.y + radius),
-                        (target.x - radius, target.y),
-                        (target.x + radius, target.y),
-                    ] {
-                        if candidate_x - CONTENT_PATCH_RADIUS < 0
-                            || candidate_y - CONTENT_PATCH_RADIUS < 0
-                            || candidate_x + CONTENT_PATCH_RADIUS >= width
-                            || candidate_y + CONTENT_PATCH_RADIUS >= height
-                        {
-                            continue;
-                        }
-                        let candidate_distance = content_block_distance(
-                            level,
-                            target_image,
-                            target,
-                            candidate_x,
-                            candidate_y,
-                            target_gradient,
-                            best_distance,
-                        );
-                        if candidate_distance < best_distance {
-                            best_distance = candidate_distance;
-                            best_offset = [candidate_x - target.x, candidate_y - target.y];
-                        }
-                    }
-                }
-                for _ in 0..1 {
-                    let candidate_x = target.x + best_offset[0] + prng.range(-radius, radius);
-                    let candidate_y = target.y + best_offset[1] + prng.range(-radius, radius);
-                    if candidate_x - CONTENT_PATCH_RADIUS < 0
-                        || candidate_y - CONTENT_PATCH_RADIUS < 0
-                        || candidate_x + CONTENT_PATCH_RADIUS >= width
-                        || candidate_y + CONTENT_PATCH_RADIUS >= height
-                    {
-                        continue;
-                    }
-                    let candidate_distance = content_block_distance(
+    if source_x < 0
+        || source_y < 0
+        || source_x >= level.width as i32
+        || source_y >= level.height as i32
+        || !level.source_valid[source_y as usize * level.width + source_x as usize]
+    {
+        return;
+    }
+    let distance = criminisi_block_distance(
+        level,
+        exemplar,
+        target_x,
+        target_y,
+        target_gradients,
+        source_x,
+        source_y,
+        *best_distance,
+        step,
+    );
+    if distance < *best_distance {
+        *best_distance = distance;
+        *best_source = Some([source_x, source_y]);
+    }
+}
+
+fn criminisi_search_source(
+    level: &CriminisiLevel,
+    exemplar: &[[f32; 3]],
+    x: i32,
+    y: i32,
+    margin: i32,
+) -> Option<[i32; 2]> {
+    if level.source_centers.is_empty() {
+        return None;
+    }
+    let target_gradients = criminisi_target_gradients(level, exemplar, x, y);
+    let half = level.patch_half;
+    let mut best_source = None;
+    let mut best_distance = f32::INFINITY;
+    let mut coherent_source = None;
+    let mut coherent_distance = f32::INFINITY;
+    let step = (half / 2).clamp(2, 4);
+
+    // 1. Follow the dominant isophote. A grid line, beam edge or cable is
+    // continued by its own tangent instead of by a randomly similar flat tile.
+    let (tangent, magnitude) = criminisi_isophote(level, exemplar, x, y);
+    if magnitude > 0.02 {
+        for sign in [-1.0f32, 1.0] {
+            let mut distance = half;
+            while distance <= margin {
+                let base_x = x as f32 + sign * distance as f32 * tangent[0];
+                let base_y = y as f32 + sign * distance as f32 * tangent[1];
+                for perpendicular in [-1.0f32, 0.0, 1.0] {
+                    let source_x = (base_x - tangent[1] * perpendicular).round() as i32;
+                    let source_y = (base_y + tangent[0] * perpendicular).round() as i32;
+                    criminisi_offer(
                         level,
-                        target_image,
-                        target,
-                        candidate_x,
-                        candidate_y,
-                        target_gradient,
-                        best_distance,
+                        exemplar,
+                        x,
+                        y,
+                        &target_gradients,
+                        source_x,
+                        source_y,
+                        1,
+                        &mut best_source,
+                        &mut best_distance,
                     );
-                    if candidate_distance < best_distance {
-                        best_distance = candidate_distance;
-                        best_offset = [candidate_x - target.x, candidate_y - target.y];
-                    }
                 }
-                radius /= 2;
+                distance += 2;
             }
         }
-        nnf[index] = best_offset;
-        distances[index] = best_distance;
     }
-}
 
-fn content_vote(
-    level: &ContentLevel,
-    targets: &[ContentTarget],
-    nnf: &[[i32; 2]],
-    distances: &[f32],
-    synth: &mut [[f32; 3]],
-    sharp: bool,
-) {
-    let mut color_sum = vec![[0.0f64; 3]; synth.len()];
-    let mut weight_sum = vec![0.0f64; synth.len()];
-    let mut finite_distances: Vec<f32> = targets
-        .iter()
-        .filter_map(|target| {
-            let distance = distances[target.index];
-            distance.is_finite().then_some(distance)
-        })
-        .collect();
-    let reference_distance = if finite_distances.is_empty() {
-        1.0e-4
-    } else {
-        let index = finite_distances.len() / 4;
-        *finite_distances
-            .select_nth_unstable_by(index, f32::total_cmp)
-            .1
-    };
-    // The 25th percentile tracks the local match scale without letting one
-    // high-contrast outlier flatten a clean sky or underflow a textured edge.
-    let per_sample_error = reference_distance.max(1.0e-7) / CONTENT_SPATIAL_WEIGHT_SUM;
-    let sigma_squared = if sharp {
-        (per_sample_error * 0.35).clamp(5.0e-3, 0.02)
-    } else {
-        (per_sample_error * 2.0).clamp(1.0e-2, 0.08)
-    };
-    for target in targets {
-        let distance = distances[target.index];
-        if !distance.is_finite() {
-            continue;
+    // 2. Continue an already synthesised patch with the exact same source
+    // translation. This keeps grain and regular grids seamless across blocks.
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let qx = x + dx;
+            let qy = y + dy;
+            if qx < 0 || qy < 0 || qx >= level.width as i32 || qy >= level.height as i32 {
+                continue;
+            }
+            let qindex = qy as usize * level.width + qx as usize;
+            if !level.hole[qindex] || !level.filled[qindex] {
+                continue;
+            }
+            let source = level.source_coord[qindex];
+            if source[0] < 0 || source[1] < 0 {
+                continue;
+            }
+            criminisi_offer(
+                level,
+                exemplar,
+                x,
+                y,
+                &target_gradients,
+                x + source[0] - qx,
+                y + source[1] - qy,
+                1,
+                &mut coherent_source,
+                &mut coherent_distance,
+            );
         }
-        let confidence =
-            (-distance / CONTENT_SPATIAL_WEIGHT_SUM / (2.0 * sigma_squared)).exp() as f64;
-        if confidence <= 1.0e-12 {
-            continue;
-        }
-        let offset_x = nnf[target.index][0];
-        let offset_y = nnf[target.index][1];
-        for dy in -CONTENT_PATCH_RADIUS..=CONTENT_PATCH_RADIUS {
-            for dx in -CONTENT_PATCH_RADIUS..=CONTENT_PATCH_RADIUS {
-                let tx = target.x + dx;
-                let ty = target.y + dy;
-                let target_index = ty as usize * level.width + tx as usize;
-                if !level.hole[target_index] {
-                    continue;
-                }
-                let source_x = (target.x + offset_x + dx) as usize;
-                let source_y = (target.y + offset_y + dy) as usize;
-                let source_index = source_y * level.width + source_x;
-                let spatial = CONTENT_SPATIAL_WEIGHTS[(dy + CONTENT_PATCH_RADIUS) as usize
-                    * CONTENT_PATCH_SIZE
-                    + (dx + CONTENT_PATCH_RADIUS) as usize] as f64;
-                let weight = confidence * spatial;
-                if sharp {
-                    if weight > weight_sum[target_index] {
-                        weight_sum[target_index] = weight;
-                        for channel in 0..3 {
-                            color_sum[target_index][channel] =
-                                level.data[source_index][channel] as f64;
-                        }
-                    }
+    }
+
+    // 3. Coarse legal-source scan with 2×2 block sampling, then one-pixel
+    // refinement around the four strongest coarse candidates.
+    let mut coarse: Vec<([i32; 2], f32)> = Vec::with_capacity(4);
+    let scan_min_x = (x - margin).max(half);
+    let scan_max_x = (x + margin).min(level.width as i32 - half);
+    let scan_min_y = (y - margin).max(half);
+    let scan_max_y = (y + margin).min(level.height as i32 - half);
+    let mut scan_y = scan_min_y;
+    while scan_y <= scan_max_y {
+        let mut scan_x = scan_min_x;
+        while scan_x <= scan_max_x {
+            if level.source_valid[scan_y as usize * level.width + scan_x as usize] {
+                let threshold = if coarse.len() < 4 {
+                    f32::INFINITY
                 } else {
-                    for channel in 0..3 {
-                        color_sum[target_index][channel] +=
-                            level.data[source_index][channel] as f64 * weight;
-                    }
-                    weight_sum[target_index] += weight;
+                    coarse.last().map_or(f32::INFINITY, |entry| entry.1)
+                };
+                let distance = criminisi_block_distance(
+                    level,
+                    exemplar,
+                    x,
+                    y,
+                    &target_gradients,
+                    scan_x,
+                    scan_y,
+                    threshold,
+                    2,
+                );
+                if distance < threshold && distance.is_finite() {
+                    let insert_at = coarse
+                        .iter()
+                        .position(|entry| distance < entry.1)
+                        .unwrap_or(coarse.len());
+                    coarse.insert(insert_at, ([scan_x, scan_y], distance));
+                    coarse.truncate(4);
                 }
+            }
+            scan_x += step;
+        }
+        scan_y += step;
+    }
+    let probe_source = best_source;
+    for (candidate, _) in coarse {
+        for dy in -step..=step {
+            for dx in -step..=step {
+                criminisi_offer(
+                    level,
+                    exemplar,
+                    x,
+                    y,
+                    &target_gradients,
+                    candidate[0] + dx,
+                    candidate[1] + dy,
+                    1,
+                    &mut best_source,
+                    &mut best_distance,
+                );
             }
         }
     }
-    for index in 0..synth.len() {
-        if !level.hole[index] || weight_sum[index] <= 1.0e-9 {
-            continue;
+    if let Some(probe) = probe_source {
+        for dy in -step..=step {
+            for dx in -step..=step {
+                criminisi_offer(
+                    level,
+                    exemplar,
+                    x,
+                    y,
+                    &target_gradients,
+                    probe[0] + dx,
+                    probe[1] + dy,
+                    1,
+                    &mut best_source,
+                    &mut best_distance,
+                );
+            }
         }
-        for channel in 0..3 {
-            synth[index][channel] = if sharp {
-                color_sum[index][channel] as f32
-            } else {
-                (color_sum[index][channel] / weight_sum[index]) as f32
-            };
+    }
+    if let Some(coherent) = coherent_source {
+        // Once a block is synthesised, the same translation usually carries
+        // grain and a regular grid across the hole with no internal seam. Give
+        // that offset a modest preference over a marginally closer stranger.
+        if coherent_distance <= best_distance * 1.35 {
+            best_source = Some(coherent);
+        }
+    }
+    best_source
+}
+
+fn criminisi_fill_from_source(
+    level: &mut CriminisiLevel,
+    exemplar: &mut [[f32; 3]],
+    x: i32,
+    y: i32,
+    source_x: i32,
+    source_y: i32,
+    confidence: f32,
+) {
+    let half = level.patch_half;
+    for dy in -half..=half {
+        for dx in -half..=half {
+            let tx = x + dx;
+            let ty = y + dy;
+            if tx < 0 || ty < 0 || tx >= level.width as i32 || ty >= level.height as i32 {
+                continue;
+            }
+            let target_index = ty as usize * level.width + tx as usize;
+            if level.filled[target_index] {
+                continue;
+            }
+            let source_index = (source_y + dy) as usize * level.width + (source_x + dx) as usize;
+            // Source windows are restricted to original known pixels, so this
+            // copy can never feed a previous synthesis back into the hole.
+            exemplar[target_index] = level.data[source_index];
+            level.source_coord[target_index] = [source_x + dx, source_y + dy];
+            level.filled[target_index] = true;
+            level.confidence[target_index] = confidence * 0.96;
         }
     }
 }
 
-fn content_harmonic_fill(level: &ContentLevel, synth: &mut [[f32; 3]], iterations: usize) {
+fn criminisi_harmonic_fill(level: &CriminisiLevel, exemplar: &mut [[f32; 3]], iterations: usize) {
+    let width = level.width;
+    let height = level.height;
     let mut known_sum = [0.0f64; 3];
     let mut known_count = 0u64;
     for index in 0..level.data.len() {
-        if !level.hole[index] {
-            for channel in 0..3 {
-                known_sum[channel] += level.data[index][channel] as f64;
-            }
-            known_count += 1;
+        if level.hole[index] {
+            continue;
         }
+        for channel in 0..3 {
+            known_sum[channel] += level.data[index][channel] as f64;
+        }
+        known_count += 1;
     }
     let mean = if known_count == 0 {
         [0.0f32; 3]
     } else {
         std::array::from_fn(|channel| (known_sum[channel] / known_count as f64) as f32)
     };
-    for index in 0..synth.len() {
+    for index in 0..exemplar.len() {
         if level.hole[index] {
-            synth[index] = mean;
+            exemplar[index] = mean;
         }
     }
-    let width = level.width;
-    let height = level.height;
     for _ in 0..iterations {
         for parity in 0..2usize {
             for y in 0..height {
@@ -1190,7 +1250,7 @@ fn content_harmonic_fill(level: &ContentLevel, synth: &mut [[f32; 3]], iteration
                             continue;
                         }
                         for channel in 0..3 {
-                            sum[channel] += synth[ny * width + nx][channel];
+                            sum[channel] += exemplar[ny * width + nx][channel];
                         }
                         count += 1.0;
                     }
@@ -1199,7 +1259,7 @@ fn content_harmonic_fill(level: &ContentLevel, synth: &mut [[f32; 3]], iteration
                     }
                     for channel in 0..3 {
                         let target = sum[channel] / count;
-                        synth[index][channel] += 1.60 * (target - synth[index][channel]);
+                        exemplar[index][channel] += 1.60 * (target - exemplar[index][channel]);
                     }
                 }
             }
@@ -1207,51 +1267,69 @@ fn content_harmonic_fill(level: &ContentLevel, synth: &mut [[f32; 3]], iteration
     }
 }
 
-fn content_upsample(
-    source: &[[f32; 3]],
-    source_width: usize,
-    source_height: usize,
-    width: usize,
-    height: usize,
-) -> Vec<[f32; 3]> {
-    let mut result = vec![[0.0f32; 3]; width * height];
+/// Remove the mean brightness step between the copied hole and its clean
+/// boundary while leaving every grain sample untouched. This is the DC part
+/// of the Poisson solve and also covers tiny spots cheaply.
+fn criminisi_boundary_align(level: &CriminisiLevel, exemplar: &mut [[f32; 3]]) {
+    let width = level.width;
+    let height = level.height;
+    let mut sum = [0.0f64; 3];
+    let mut count = 0u64;
     for y in 0..height {
         for x in 0..width {
-            let sx = (x as f32 * 0.5).clamp(0.0, source_width.saturating_sub(1) as f32);
-            let sy = (y as f32 * 0.5).clamp(0.0, source_height.saturating_sub(1) as f32);
-            let x0 = sx.floor() as usize;
-            let y0 = sy.floor() as usize;
-            let x1 = (x0 + 1).min(source_width - 1);
-            let y1 = (y0 + 1).min(source_height - 1);
-            let tx = sx - x0 as f32;
-            let ty = sy - y0 as f32;
-            for channel in 0..3 {
-                let top = source[y0 * source_width + x0][channel]
-                    + (source[y0 * source_width + x1][channel]
-                        - source[y0 * source_width + x0][channel])
-                        * tx;
-                let bottom = source[y1 * source_width + x0][channel]
-                    + (source[y1 * source_width + x1][channel]
-                        - source[y1 * source_width + x0][channel])
-                        * tx;
-                result[y * width + x][channel] = top + (bottom - top) * ty;
+            let index = y * width + x;
+            if !level.hole[index] {
+                continue;
+            }
+            for (qx, qy) in [
+                (x.wrapping_sub(1), y),
+                (x + 1, y),
+                (x, y.wrapping_sub(1)),
+                (x, y + 1),
+            ] {
+                if qx >= width || qy >= height {
+                    continue;
+                }
+                let qindex = qy * width + qx;
+                if level.hole[qindex] {
+                    continue;
+                }
+                for channel in 0..3 {
+                    sum[channel] += (exemplar[qindex][channel] - exemplar[index][channel]) as f64;
+                }
+                count += 1;
             }
         }
     }
-    result
+    if count == 0 {
+        return;
+    }
+    let offset: [f32; 3] = std::array::from_fn(|channel| (sum[channel] / count as f64) as f32);
+    for index in 0..exemplar.len() {
+        if !level.hole[index] {
+            continue;
+        }
+        for channel in 0..3 {
+            exemplar[index][channel] += offset[channel];
+        }
+    }
 }
 
-fn content_poisson_polish(level: &ContentLevel, synth: &mut [[f32; 3]]) {
+/// True Pérez gradient-domain fusion. The old implementation compared
+/// `synth` against `clean` on both sides of a Dirichlet solve at the same
+/// boundary, so uniqueness forced `u == synth` and the solve was a no-op.
+/// Here the guidance is the source image's own gradient, including across the
+/// hole boundary, which removes the low-frequency seam without touching grain.
+fn criminisi_poisson_fuse(level: &CriminisiLevel, exemplar: &mut [[f32; 3]]) -> bool {
     let width = level.width;
     let height = level.height;
     if width < 3 || height < 3 {
-        return;
+        return false;
     }
-    let mut laplacian = vec![[0.0f32; 3]; synth.len()];
     let mut red_indices = Vec::new();
     let mut black_indices = Vec::new();
-    for y in 1..height - 1 {
-        for x in 1..width - 1 {
+    for y in 0..height {
+        for x in 0..width {
             let index = y * width + x;
             if !level.hole[index] {
                 continue;
@@ -1261,26 +1339,295 @@ fn content_poisson_polish(level: &ContentLevel, synth: &mut [[f32; 3]]) {
             } else {
                 black_indices.push(index);
             }
+        }
+    }
+    if red_indices.is_empty() && black_indices.is_empty() {
+        return false;
+    }
+    let mut right_hand_side = vec![[0.0f32; 3]; exemplar.len()];
+    for &index in red_indices.iter().chain(black_indices.iter()) {
+        let x = index % width;
+        let y = index / width;
+        let source = level.source_coord[index];
+        if source[0] < 0 || source[1] < 0 {
+            continue;
+        }
+        let source_center = level.data[source[1] as usize * width + source[0] as usize];
+        let center = exemplar[index];
+        let mut divergence = [0.0f32; 3];
+        let mut laplacian = [0.0f32; 3];
+        for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+            let qx = x as i32 + dx;
+            let qy = y as i32 + dy;
+            if qx < 0 || qy < 0 || qx >= width as i32 || qy >= height as i32 {
+                continue;
+            }
+            let qindex = qy as usize * width + qx as usize;
+            let same_block = level.hole[qindex]
+                && level.source_coord[qindex][0] == source[0] + dx
+                && level.source_coord[qindex][1] == source[1] + dy;
+            let strong_preserved_edge = level.hole[qindex]
+                && (content_luma(exemplar[qindex]) - content_luma(exemplar[index])).abs()
+                    > CRIMINISI_STRONG_EDGE;
+            if same_block || strong_preserved_edge {
+                // `criminisi_boundary_align` has already shifted the copied
+                // block, so its interior gradient is measured against the
+                // aligned centre rather than the unshifted source centre.
+                for channel in 0..3 {
+                    divergence[channel] += exemplar[qindex][channel] - center[channel];
+                    laplacian[channel] += exemplar[qindex][channel] - center[channel];
+                }
+                continue;
+            }
+            let sx = source[0] + dx;
+            let sy = source[1] + dy;
+            let guided = if sx < 0 || sy < 0 || sx >= width as i32 || sy >= height as i32 {
+                source_center
+            } else {
+                level.data[sy as usize * width + sx as usize]
+            };
             for channel in 0..3 {
-                laplacian[index][channel] = synth[index - 1][channel]
-                    + synth[index + 1][channel]
-                    + synth[index - width][channel]
-                    + synth[index + width][channel]
-                    - 4.0 * synth[index][channel];
+                divergence[channel] += guided[channel] - source_center[channel];
+                laplacian[channel] += exemplar[qindex][channel] - center[channel];
+            }
+        }
+        for channel in 0..3 {
+            // Only low-frequency brightness offsets belong in the Poisson
+            // solve. A structural jump at a beam or grid edge must stay in the
+            // exemplar instead of being diffused across the hole.
+            right_hand_side[index][channel] =
+                (divergence[channel] - laplacian[channel]).clamp(-0.12, 0.12);
+        }
+    }
+
+    // Solve for a zero-at-the-boundary correction field. Solving for the
+    // absolute image instead makes a large boundary mismatch ring through the
+    // hole; the correction form is numerically identical but keeps grain in
+    // `exemplar` and only smooths the low-frequency seam.
+    let mut correction = vec![[0.0f32; 3]; exemplar.len()];
+    let mut maximum_correction = 0.0f32;
+    for _ in 0..40 {
+        for indices in [&red_indices, &black_indices] {
+            for &index in indices {
+                let x = index % width;
+                let y = index / width;
+                let mut sum = [0.0f32; 3];
+                for (qx, qy) in [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ] {
+                    if qx >= width || qy >= height || x == 0 && qx == usize::MAX {
+                        continue;
+                    }
+                    let qindex = qy * width + qx;
+                    if level.hole[qindex] {
+                        for channel in 0..3 {
+                            sum[channel] += correction[qindex][channel];
+                        }
+                    }
+                }
+                for channel in 0..3 {
+                    // Screening keeps a non-integrable guidance field local:
+                    // it smooths a block seam over roughly ten pixels instead
+                    // of letting it accumulate into a hole-wide brightness
+                    // bowl.
+                    let target = (sum[channel] - right_hand_side[index][channel]) / 4.02;
+                    correction[index][channel] += 1.55 * (target - correction[index][channel]);
+                    maximum_correction = maximum_correction.max(correction[index][channel].abs());
+                }
             }
         }
     }
-    for _ in 0..35 {
-        for indices in [&red_indices, &black_indices] {
-            for &index in indices {
+    // Some source-patch combinations are not integrable. In that case the
+    // correction grows far past a real seam offset and would paint bright
+    // halos over grain; let the caller use the bounded harmonic seam model.
+    // A 10% low-frequency gain is already enough to visibly raise grain
+    // variance after unsigned-log inversion, so keep the guard tight.
+    if !maximum_correction.is_finite() || maximum_correction > 0.10 {
+        return false;
+    }
+    for &index in red_indices.iter().chain(black_indices.iter()) {
+        for channel in 0..3 {
+            exemplar[index][channel] += correction[index][channel].clamp(-0.20, 0.20);
+        }
+    }
+    true
+}
+
+/// Bounded fallback for a non-integrable guidance field. Boundary offsets are
+/// harmonic-extended into the hole, so a bright/dark source patch relaxes to
+/// the clean surround without introducing halos or touching grain.
+fn criminisi_harmonic_seam_fuse(level: &CriminisiLevel, exemplar: &mut [[f32; 3]]) {
+    let width = level.width;
+    let height = level.height;
+    let mut boundary = vec![false; exemplar.len()];
+    let mut correction = vec![[0.0f32; 3]; exemplar.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            if !level.hole[index] {
+                continue;
+            }
+            let mut sum = [0.0f32; 3];
+            let mut count = 0u32;
+            for (qx, qy) in [
+                (x.wrapping_sub(1), y),
+                (x + 1, y),
+                (x, y.wrapping_sub(1)),
+                (x, y + 1),
+            ] {
+                if qx >= width || qy >= height {
+                    continue;
+                }
+                let qindex = qy * width + qx;
+                if level.hole[qindex] {
+                    continue;
+                }
                 for channel in 0..3 {
-                    let target = (synth[index - 1][channel]
-                        + synth[index + 1][channel]
-                        + synth[index - width][channel]
-                        + synth[index + width][channel]
-                        - laplacian[index][channel])
-                        * 0.25;
-                    synth[index][channel] += 1.55 * (target - synth[index][channel]);
+                    sum[channel] += exemplar[qindex][channel] - exemplar[index][channel];
+                }
+                count += 1;
+            }
+            if count > 0 {
+                boundary[index] = true;
+                for channel in 0..3 {
+                    correction[index][channel] = sum[channel] / count as f32;
+                }
+            }
+        }
+    }
+    for _ in 0..80 {
+        for y in 0..height {
+            for x in 0..width {
+                let index = y * width + x;
+                if !level.hole[index] || boundary[index] {
+                    continue;
+                }
+                let mut sum = [0.0f32; 3];
+                let mut count = 0.0f32;
+                for (qx, qy) in [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ] {
+                    if qx >= width || qy >= height {
+                        continue;
+                    }
+                    let qindex = qy * width + qx;
+                    if level.hole[qindex] {
+                        for channel in 0..3 {
+                            sum[channel] += correction[qindex][channel];
+                        }
+                        count += 1.0;
+                    }
+                }
+                if count > 0.0 {
+                    for channel in 0..3 {
+                        correction[index][channel] = sum[channel] / count;
+                    }
+                }
+            }
+        }
+    }
+    for index in 0..exemplar.len() {
+        if !level.hole[index] {
+            continue;
+        }
+        for channel in 0..3 {
+            exemplar[index][channel] += correction[index][channel].clamp(-0.25, 0.25);
+        }
+    }
+}
+
+/// Align the DC level of flat source blocks (sky, concrete, smooth paint)
+/// against their neighbours. Blocks containing a strong edge are skipped, so
+/// beam, grid and cable geometry is never softened.
+fn criminisi_align_flat_blocks(level: &CriminisiLevel, exemplar: &mut [[f32; 3]]) {
+    let width = level.width;
+    let height = level.height;
+    let mut block_id = vec![-1i32; exemplar.len()];
+    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    let mut lookup: std::collections::HashMap<(i32, i32), i32> = std::collections::HashMap::new();
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            if !level.hole[index] {
+                continue;
+            }
+            let source = level.source_coord[index];
+            if source[0] < 0 || source[1] < 0 {
+                continue;
+            }
+            let key = (source[0] - x as i32, source[1] - y as i32);
+            let id = *lookup.entry(key).or_insert_with(|| {
+                blocks.push(Vec::new());
+                (blocks.len() - 1) as i32
+            });
+            block_id[index] = id;
+            blocks[id as usize].push(index);
+        }
+    }
+    let flat: Vec<bool> = blocks
+        .iter()
+        .map(|pixels| {
+            let mut minimum = f32::INFINITY;
+            let mut maximum = f32::NEG_INFINITY;
+            for &index in pixels {
+                let value = content_luma(exemplar[index]);
+                minimum = minimum.min(value);
+                maximum = maximum.max(value);
+            }
+            maximum - minimum < 0.30
+        })
+        .collect();
+    let threshold = 0.30f32;
+    for _ in 0..12 {
+        for (block, pixels) in blocks.iter().enumerate() {
+            if !flat[block] || pixels.is_empty() {
+                continue;
+            }
+            let mut sum = [0.0f32; 3];
+            let mut weight_sum = 0.0f32;
+            for &index in pixels {
+                let x = index % width;
+                let y = index / width;
+                for (qx, qy) in [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ] {
+                    if qx >= width || qy >= height {
+                        continue;
+                    }
+                    let qindex = qy * width + qx;
+                    if block_id[qindex] == block as i32 {
+                        continue;
+                    }
+                    let difference =
+                        (content_luma(exemplar[qindex]) - content_luma(exemplar[index])).abs()
+                            / threshold;
+                    let weight = 1.0 / (1.0 + difference.powi(4));
+                    if weight < 0.05 {
+                        continue;
+                    }
+                    for channel in 0..3 {
+                        sum[channel] +=
+                            (exemplar[qindex][channel] - exemplar[index][channel]) * weight;
+                    }
+                    weight_sum += weight;
+                }
+            }
+            if weight_sum <= 1.0e-6 {
+                continue;
+            }
+            let delta: [f32; 3] = std::array::from_fn(|channel| (sum[channel] / weight_sum) * 0.6);
+            for &index in pixels {
+                for channel in 0..3 {
+                    exemplar[index][channel] += delta[channel];
                 }
             }
         }
@@ -1299,7 +1646,11 @@ fn apply_content_aware_heal_spot(
     if target_bounds.is_empty() || !target_bounds.intersects(patch_rect) {
         return;
     }
-    let margin = (spot.outer_radius * 3.5).clamp(28.0, 96.0).ceil() as u32;
+    let patch_half = (spot.outer_radius * 0.45).clamp(4.0, 10.0).round() as i32;
+    let margin = (spot.outer_radius * 3.5)
+        .max(patch_half as f32 * 4.5)
+        .clamp(48.0, 180.0)
+        .ceil() as u32;
     let left = target_bounds.x.saturating_sub(margin);
     let top = target_bounds.y.saturating_sub(margin);
     let right = (target_bounds.x + target_bounds.width)
@@ -1359,166 +1710,125 @@ fn apply_content_aware_heal_spot(
     }
 
     let source_penalty = content_isolated_source_penalty(&data, &hole, width, height);
-    let mut levels = Vec::new();
-    let source_gradient = content_gradient(&data, width, height);
-    let mut base = ContentLevel {
+    let filled: Vec<bool> = hole.iter().map(|value| !*value).collect();
+    let confidence: Vec<f32> = filled
+        .iter()
+        .map(|value| if *value { 1.0 } else { 0.0 })
+        .collect();
+    let mut source_gradient = vec![[0.0f32; 2]; count];
+    for y in 0..height as i32 {
+        for x in 0..width as i32 {
+            source_gradient[y as usize * width + x as usize] =
+                criminisi_gradient_at(&data, &filled, width, height, x, y);
+        }
+    }
+    let mut level = CriminisiLevel {
         width,
         height,
         data,
         hole,
+        filled,
+        confidence,
         source_penalty,
         source_gradient,
         source_valid: vec![false; count],
         source_centers: Vec::new(),
+        source_coord: vec![[-1, -1]; count],
+        patch_half,
+        distance_scale: (width * width + height * height) as f32,
     };
-    content_prepare_sources(&mut base);
-    levels.push(base);
-    let mut level_count = 1usize;
-    let mut coarse_radius = spot.outer_radius;
-    while level_count < 4 && coarse_radius > 6.0 {
-        let next = content_downsample(levels.last().unwrap());
-        coarse_radius *= 0.5;
-        levels.push(next);
-        level_count += 1;
-    }
-    for level in levels.iter_mut().skip(1) {
-        content_prepare_sources(level);
-    }
-
-    let last_level = levels.len() - 1;
-    let mut synth = levels[last_level].data.clone();
-    content_harmonic_fill(&levels[last_level], &mut synth, 45);
-    let mut level_synth = vec![[0.0f32; 3]; 0];
-    let mut previous_nnf: Vec<[i32; 2]> = Vec::new();
-    let mut previous_size = (0usize, 0usize);
-    for level_index in (0..=last_level).rev() {
-        let current_synth = if level_index == last_level {
-            std::mem::take(&mut synth)
-        } else {
-            let parent = &levels[level_index + 1];
-            let mut upsampled = content_upsample(
-                &level_synth,
-                parent.width,
-                parent.height,
-                levels[level_index].width,
-                levels[level_index].height,
+    criminisi_prepare_sources(&mut level);
+    let mut exemplar = level.data.clone();
+    let hole_pixel_count = level.hole.iter().filter(|value| **value).count();
+    let mut fell_back = level.source_centers.is_empty();
+    if !fell_back {
+        let mut frontier = vec![false; count];
+        let mut priorities = vec![0.0f32; count];
+        let mut frontier_list = Vec::new();
+        for index in 0..count {
+            if !criminisi_is_frontier(&level, index) {
+                continue;
+            }
+            frontier[index] = true;
+            let x = (index % width) as i32;
+            let y = (index / width) as i32;
+            priorities[index] = criminisi_priority(&level, &exemplar, x, y);
+            frontier_list.push(index);
+        }
+        let search_margin = margin as i32;
+        while !frontier_list.is_empty() {
+            let mut selected = None;
+            let mut selected_priority = f32::NEG_INFINITY;
+            for &index in &frontier_list {
+                if frontier[index] && priorities[index] > selected_priority {
+                    selected = Some(index);
+                    selected_priority = priorities[index];
+                }
+            }
+            let Some(index) = selected else {
+                break;
+            };
+            let x = (index % width) as i32;
+            let y = (index / width) as i32;
+            let patch_confidence = criminisi_confidence(&level, x, y);
+            let Some(source) = criminisi_search_source(&level, &exemplar, x, y, search_margin)
+            else {
+                fell_back = true;
+                break;
+            };
+            criminisi_fill_from_source(
+                &mut level,
+                &mut exemplar,
+                x,
+                y,
+                source[0],
+                source[1],
+                patch_confidence,
             );
-            for index in 0..upsampled.len() {
-                if !levels[level_index].hole[index] {
-                    upsampled[index] = levels[level_index].data[index];
-                }
-            }
-            upsampled
-        };
-        level_synth = current_synth;
-        let level = &levels[level_index];
-        let targets = content_targets(level);
-        if targets.is_empty() || level.source_centers.is_empty() {
-            previous_nnf.clear();
-            previous_size = (0, 0);
-            continue;
-        }
-        let mut active = vec![false; level.data.len()];
-        for target in &targets {
-            active[target.index] = true;
-        }
-        let mut nnf = vec![[0i32; 2]; level.data.len()];
-        let mut distances = vec![f32::INFINITY; level.data.len()];
-        let mut inherited_init = vec![false; level.data.len()];
-        let initial_gradient = content_gradient(&level_synth, level.width, level.height);
-        for target in &targets {
-            let mut initialised = false;
-            if !previous_nnf.is_empty() && previous_size.0 > 0 && previous_size.1 > 0 {
-                let coarse_x = (target.x as usize / 2).min(previous_size.0.saturating_sub(1));
-                let coarse_y = (target.y as usize / 2).min(previous_size.1.saturating_sub(1));
-                let offset = previous_nnf[coarse_y * previous_size.0 + coarse_x];
-                let source_x = target.x + offset[0] * 2;
-                let source_y = target.y + offset[1] * 2;
-                if source_x >= CONTENT_PATCH_RADIUS
-                    && source_y >= CONTENT_PATCH_RADIUS
-                    && source_x < level.width as i32 - CONTENT_PATCH_RADIUS
-                    && source_y < level.height as i32 - CONTENT_PATCH_RADIUS
-                    && level.source_valid[source_y as usize * level.width + source_x as usize]
-                {
-                    nnf[target.index] = [source_x - target.x, source_y - target.y];
-                    inherited_init[target.index] = true;
-                    initialised = true;
-                }
-            }
-            if !initialised {
-                let mut prng =
-                    ContentPrng::new(content_seed(&spot.id, level_index, target.x, target.y));
-                let mut best_source = level.source_centers[0];
-                let mut best_distance = f32::INFINITY;
-                for _ in 0..4 {
-                    let source =
-                        level.source_centers[prng.next_u32() as usize % level.source_centers.len()];
-                    let distance = content_block_distance(
-                        level,
-                        &level_synth,
-                        *target,
-                        source[0],
-                        source[1],
-                        &initial_gradient,
-                        best_distance,
-                    );
-                    if distance < best_distance {
-                        best_distance = distance;
-                        best_source = source;
+            let affected = patch_half * 2;
+            let x0 = (x - affected).max(0);
+            let x1 = (x + affected).min(width as i32 - 1);
+            let y0 = (y - affected).max(0);
+            let y1 = (y + affected).min(height as i32 - 1);
+            for py in y0..=y1 {
+                for px in x0..=x1 {
+                    let update_index = py as usize * width + px as usize;
+                    if level.filled[update_index] {
+                        frontier[update_index] = false;
+                        priorities[update_index] = 0.0;
+                        continue;
+                    }
+                    let was_frontier = frontier[update_index];
+                    let is_frontier = criminisi_is_frontier(&level, update_index);
+                    frontier[update_index] = is_frontier;
+                    if is_frontier {
+                        priorities[update_index] = criminisi_priority(&level, &exemplar, px, py);
+                        if !was_frontier {
+                            frontier_list.push(update_index);
+                        }
+                    } else {
+                        priorities[update_index] = 0.0;
                     }
                 }
-                nnf[target.index] = [best_source[0] - target.x, best_source[1] - target.y];
             }
         }
-        let strong_edge = content_has_strong_source_edge(level);
-        let iterations = if level_index == 0 {
-            if strong_edge {
-                3
-            } else {
-                2
+    }
+    if fell_back
+        || level
+            .hole
+            .iter()
+            .zip(level.filled.iter())
+            .any(|(hole, filled)| *hole && !*filled)
+    {
+        criminisi_harmonic_fill(&level, &mut exemplar, 60);
+    } else {
+        criminisi_boundary_align(&level, &mut exemplar);
+        if hole_pixel_count >= 256 {
+            if !criminisi_poisson_fuse(&level, &mut exemplar) {
+                criminisi_harmonic_seam_fuse(&level, &mut exemplar);
             }
-        } else if level_index == last_level {
-            4
-        } else {
-            3
-        };
-        for iteration in 0..iterations {
-            let target_gradient = content_gradient(&level_synth, level.width, level.height);
-            let seed = content_seed(&spot.id, level_index + iteration * 17, 0, 0);
-            content_propagate(
-                level,
-                &level_synth,
-                &targets,
-                &active,
-                &inherited_init,
-                &mut nnf,
-                &mut distances,
-                &target_gradient,
-                strong_edge,
-                false,
-                seed,
-            );
-            content_propagate(
-                level,
-                &level_synth,
-                &targets,
-                &active,
-                &inherited_init,
-                &mut nnf,
-                &mut distances,
-                &target_gradient,
-                strong_edge,
-                true,
-                seed,
-            );
-            let sharp = level_index == 0 && iteration + 1 == iterations;
-            content_vote(level, &targets, &nnf, &distances, &mut level_synth, sharp);
+            criminisi_align_flat_blocks(&level, &mut exemplar);
         }
-        if level_index == 0 {
-            content_poisson_polish(level, &mut level_synth);
-        }
-        previous_nnf = nnf;
-        previous_size = (level.width, level.height);
     }
 
     for y in 0..roi.height {
@@ -1538,7 +1848,7 @@ fn apply_content_aware_heal_spot(
                 continue;
             }
             let replacement: [f32; 3] =
-                std::array::from_fn(|channel| dust_exp(level_synth[index][channel]));
+                std::array::from_fn(|channel| dust_exp(exemplar[index][channel]));
             let target = patch.get_pixel_mut(global_x - patch_rect.x, global_y - patch_rect.y);
             for channel in 0..3 {
                 target[channel] +=
@@ -2973,7 +3283,7 @@ mod tests {
             Rgb([value * 1.02, value, value * 0.97])
         });
         let center = [80.0f32, 60.0f32];
-        let clean_variance = local_luma_variance(&clean, center[0], center[1], 10.0, 20.0);
+        let clean_variance = local_luma_variance(&clean, center[0], center[1], 0.0, 5.0);
         let mut dirty = clean.clone();
         for y in 50..71 {
             for x in 70..91 {
@@ -3111,15 +3421,34 @@ mod tests {
             stroke_ms = stroke_ms.min(started.elapsed().as_secs_f64() * 1000.0);
             stroke_patch = patch;
         }
+
+        let wide_stroke = heal_spot_without_source(
+            vec![
+                [1600.0 / width as f32, 1050.0 / height as f32],
+                [1800.0 / width as f32, 1070.0 / height as f32],
+            ],
+            35.0 / height as f32,
+        );
+        let wide_rect = dust_spot_affected_rect(width, height, &wide_stroke);
+        let mut wide_ms = f64::INFINITY;
+        let mut wide_patch = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(0, 0);
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let (patch, _) =
+                render_dust_patch(&image, std::slice::from_ref(&wide_stroke), wide_rect);
+            wide_ms = wide_ms.min(started.elapsed().as_secs_f64() * 1000.0);
+            wide_patch = patch;
+        }
         eprintln!(
-            "[dust benchmark] content-aware 4K radius=12: {single_ms:.2} ms rect={single_rect:?}; 200px stroke: {stroke_ms:.2} ms rect={stroke_rect:?}"
+            "[dust benchmark] content-aware 4K radius=12: {single_ms:.2} ms rect={single_rect:?}; 200px stroke radius=12: {stroke_ms:.2} ms rect={stroke_rect:?}; 200px stroke radius=35: {wide_ms:.2} ms rect={wide_rect:?}"
         );
         assert!(!single_patch.pixels().next().is_none());
         assert!(!stroke_patch.pixels().next().is_none());
-        let (single_limit, stroke_limit) = if cfg!(debug_assertions) {
-            (350.0, 900.0)
+        assert!(!wide_patch.pixels().next().is_none());
+        let (single_limit, stroke_limit, wide_limit) = if cfg!(debug_assertions) {
+            (350.0, 900.0, 2500.0)
         } else {
-            (10.0, 35.0)
+            (10.0, 35.0, 180.0)
         };
         assert!(
             single_ms < single_limit,
@@ -3128,6 +3457,10 @@ mod tests {
         assert!(
             stroke_ms < stroke_limit,
             "4K content-aware 200 px stroke took {stroke_ms:.2} ms (limit {stroke_limit} ms)"
+        );
+        assert!(
+            wide_ms < wide_limit,
+            "4K content-aware 200 px wide scratch took {wide_ms:.2} ms (limit {wide_limit} ms)"
         );
     }
 

@@ -61,11 +61,11 @@ use rfd::FileDialog;
 use rusqlite::OptionalExtension;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 use tauri::State;
 use tauri::{Emitter, Manager};
@@ -4010,32 +4010,6 @@ fn encode_dust_patch_pixels(
             let global_y = rect.y + y;
             let index = global_y as usize * proxy_width as usize + global_x as usize;
             let pixel = patch.get_pixel(x, y).0;
-            for channel in 0..3 {
-                bytes.extend_from_slice(
-                    &dust_transport_sample(encoding, pixel[channel]).to_le_bytes(),
-                );
-            }
-            let alpha = quality_valid
-                .and_then(|valid| valid.get(index).copied())
-                .unwrap_or(true);
-            bytes.extend_from_slice(&(if alpha { u16::MAX } else { 0 }).to_le_bytes());
-        }
-    }
-    bytes
-}
-
-fn encode_clean_region_pixels(
-    source: &ImageBuffer<Rgb<f32>, Vec<f32>>,
-    encoding: DustProxyEncoding,
-    quality_valid: Option<&[bool]>,
-    rect: DustPixelRect,
-) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(rect.width as usize * rect.height as usize * 8);
-    let width = source.width() as usize;
-    for y in rect.y..rect.y + rect.height {
-        for x in rect.x..rect.x + rect.width {
-            let index = y as usize * width + x as usize;
-            let pixel = source.get_pixel(x, y).0;
             for channel in 0..3 {
                 bytes.extend_from_slice(
                     &dust_transport_sample(encoding, pixel[channel]).to_le_bytes(),
@@ -12745,9 +12719,6 @@ pub async fn prepare_proxy(
     if dust_encoding == DustProxyEncoding::LinearSrgbU16 {
         dust_clean.clean = linear_srgb_u16_to_dust_f32(&prepared.transport);
     }
-    state
-        .dust_work_proxies
-        .insert(id.clone(), Arc::new(RwLock::new(Some(dust_clean.clone()))));
     if !dust_spots.is_empty() {
         match dust_encoding {
             DustProxyEncoding::ProPhotoLinear => {
@@ -12767,6 +12738,10 @@ pub async fn prepare_proxy(
             }
         }
     }
+    dust_clean.applied_spots = dust_spots.clone();
+    state
+        .dust_work_proxies
+        .insert(id.clone(), Arc::new(RwLock::new(Some(dust_clean))));
 
     let final_resolution = if let Some(reason) = prepared.fallback_reason.clone() {
         resolve_image_pipeline(&persisted_state, roll, &profiles, &file_path, Some(reason))
@@ -14421,6 +14396,7 @@ pub async fn reset_image_development(
                 _ => ProcessingContract::SmartAutoProPhotoV11,
             };
         }
+        flush_dust_spots_persist_queue();
         let connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open image database: {error}"))?;
         persist_reset_image_state(&connection, &item, &params, &default_base, &reset_pipeline)?;
@@ -14460,6 +14436,7 @@ pub async fn restore_image_edit_state(
         let base_color = base_color
             .or_else(|| base_density.map(base_color_from_density))
             .unwrap_or_else(|| item.base_color.clone());
+        flush_dust_spots_persist_queue();
         let connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open image database: {error}"))?;
         persist_restored_image_state(&connection, &item, &params, &pipeline_state, &base_color)?;
@@ -15563,7 +15540,7 @@ pub fn get_proxy_response_buffer(state: &EngineState, id: &str) -> Result<Vec<u8
     Ok(out_buffer)
 }
 
-fn persist_dust_spots_for_frame(frame_id: &str, params: &TuningParams) -> Result<(), String> {
+fn persist_dust_spots_for_frame_sync(frame_id: &str, params: &TuningParams) -> Result<(), String> {
     let connection = persistence::open_connection()
         .map_err(|error| format!("Failed to open image database: {error}"))?;
     let params_json = serde_json::to_string(params)
@@ -15606,6 +15583,99 @@ fn persist_dust_spots_for_frame(frame_id: &str, params: &TuningParams) -> Result
     }
 }
 
+struct DustPersistState {
+    order: VecDeque<String>,
+    latest: HashMap<String, TuningParams>,
+    writing: bool,
+}
+
+struct DustPersistQueue {
+    state: Mutex<DustPersistState>,
+    wake: Condvar,
+}
+
+impl DustPersistQueue {
+    fn new() -> Arc<Self> {
+        let queue = Arc::new(Self {
+            state: Mutex::new(DustPersistState {
+                order: VecDeque::new(),
+                latest: HashMap::new(),
+                writing: false,
+            }),
+            wake: Condvar::new(),
+        });
+        let worker = queue.clone();
+        std::thread::Builder::new()
+            .name("dust-persist".to_string())
+            .spawn(move || worker.run())
+            .expect("failed to start dust persistence worker");
+        queue
+    }
+
+    fn enqueue(&self, frame_id: String, params: TuningParams) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.latest.insert(frame_id.clone(), params).is_none() {
+            state.order.push_back(frame_id);
+        }
+        self.wake.notify_one();
+    }
+
+    fn run(self: Arc<Self>) {
+        loop {
+            let (frame_id, params) = {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                while state.order.is_empty() {
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(|error| error.into_inner());
+                }
+                let frame_id = state.order.pop_front().unwrap();
+                let params = state.latest.remove(&frame_id).unwrap();
+                state.writing = true;
+                (frame_id, params)
+            };
+            if let Err(error) = persist_dust_spots_for_frame_sync(&frame_id, &params) {
+                eprintln!("[Dust] background persistence failed for {frame_id}: {error}");
+            }
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.writing = false;
+            self.wake.notify_all();
+        }
+    }
+
+    fn flush(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        while !state.order.is_empty() || state.writing {
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+}
+
+static DUST_PERSIST_QUEUE: OnceLock<Arc<DustPersistQueue>> = OnceLock::new();
+
+fn dust_persist_queue() -> &'static Arc<DustPersistQueue> {
+    DUST_PERSIST_QUEUE.get_or_init(DustPersistQueue::new)
+}
+
+/// Queue the latest dust state for a frame. Multiple clicks on the same frame
+/// coalesce to the newest snapshot, while a single worker preserves write
+/// order so an older snapshot can never overwrite a newer one.
+fn enqueue_dust_spots_persist(frame_id: &str, params: &TuningParams) {
+    dust_persist_queue().enqueue(frame_id.to_string(), params.clone());
+}
+
+/// Synchronous flush used by tests and any read that must observe the newest
+/// committed dust state.
+fn flush_dust_spots_persist_queue() {
+    if let Some(queue) = DUST_PERSIST_QUEUE.get() {
+        queue.flush();
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DustPatchResult {
@@ -15615,6 +15685,79 @@ pub struct DustPatchResult {
     pub pixels_base64: String,
     pub clean_pixels_base64: String,
     pub spots: Vec<DustSpot>,
+}
+
+fn apply_dust_spots_to_working_proxy(
+    item: &mut FilmItem,
+    proxy: &mut DustWorkingProxy,
+    spots: &[DustSpot],
+) -> Result<DustPatchResult, String> {
+    let spots = crate::dust_removal::sanitize_dust_spots(spots);
+    let previous = proxy.applied_spots.clone();
+    let dirty = crate::dust_removal::dust_spots_dirty_rect(
+        proxy.clean.width(),
+        proxy.clean.height(),
+        &previous,
+        &spots,
+    );
+    let (patch, rect) = if dirty.is_empty() {
+        (
+            ImageBuffer::<Rgb<f32>, Vec<f32>>::new(0, 0),
+            DustPixelRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+        )
+    } else {
+        crate::dust_removal::render_dust_patch(&proxy.clean, &spots, dirty)
+    };
+    let encoding = proxy.encoding;
+    if !rect.is_empty() {
+        if let Some(image) = item.proxy_image.as_mut() {
+            if image.dimensions() == (proxy.clean.width(), proxy.clean.height()) {
+                update_transport_region(image, &patch, encoding, rect);
+            }
+        }
+        if matches!(
+            encoding,
+            DustProxyEncoding::ProPhotoLinear | DustProxyEncoding::RelativeTransmission
+        ) {
+            if let Some(image) = item.prophoto_estimate_proxy.as_mut() {
+                if image.dimensions() == (proxy.clean.width(), proxy.clean.height()) {
+                    copy_f32_region(&patch, image, rect);
+                }
+            }
+            if let Some(image) = item.relative_transmission_proxy.as_mut() {
+                if image.dimensions() == (proxy.clean.width(), proxy.clean.height()) {
+                    copy_f32_region(&patch, image, rect);
+                }
+            }
+        }
+    }
+    item.params.dust_spots = spots.clone();
+    item.rendered_thumbnail_base64 = None;
+    proxy.applied_spots = spots.clone();
+    let bytes = if rect.is_empty() {
+        Vec::new()
+    } else {
+        encode_dust_patch_pixels(
+            &patch,
+            encoding,
+            proxy.quality_valid.as_deref(),
+            proxy.clean.width(),
+            rect,
+        )
+    };
+    Ok(DustPatchResult {
+        rect,
+        proxy_width: proxy.clean.width(),
+        proxy_height: proxy.clean.height(),
+        pixels_base64: general_purpose::STANDARD.encode(bytes),
+        clean_pixels_base64: String::new(),
+        spots,
+    })
 }
 
 /// Commit the full spot array and return only the union of the affected
@@ -15637,84 +15780,13 @@ pub async fn set_dust_spots(
     tokio::task::spawn_blocking(move || {
         let mut item = write_lock(&item_arc);
         ensure_current_development_generation(&epoch, generation)?;
-        let spots = crate::dust_removal::sanitize_dust_spots(&spots);
-        let previous = item.params.dust_spots.clone();
-        let proxy_guard = read_lock(&proxy_arc);
+        let mut proxy_guard = write_lock(&proxy_arc);
         let proxy = proxy_guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| "DUST_PROXY_NOT_READY".to_string())?;
-        let dirty = crate::dust_removal::dust_spots_dirty_rect(
-            proxy.clean.width(),
-            proxy.clean.height(),
-            &previous,
-            &spots,
-        );
-        let (patch, rect) = if dirty.is_empty() {
-            (
-                ImageBuffer::<Rgb<f32>, Vec<f32>>::new(0, 0),
-                DustPixelRect {
-                    x: 0,
-                    y: 0,
-                    width: 0,
-                    height: 0,
-                },
-            )
-        } else {
-            crate::dust_removal::render_dust_patch(&proxy.clean, &spots, dirty)
-        };
-        let encoding = proxy.encoding;
-        if !rect.is_empty() {
-            if let Some(image) = item.proxy_image.as_mut() {
-                if image.dimensions() == (proxy.clean.width(), proxy.clean.height()) {
-                    update_transport_region(image, &patch, encoding, rect);
-                }
-            }
-            if matches!(
-                encoding,
-                DustProxyEncoding::ProPhotoLinear | DustProxyEncoding::RelativeTransmission
-            ) {
-                if let Some(image) = item.prophoto_estimate_proxy.as_mut() {
-                    if image.dimensions() == (proxy.clean.width(), proxy.clean.height()) {
-                        copy_f32_region(&patch, image, rect);
-                    }
-                }
-                if let Some(image) = item.relative_transmission_proxy.as_mut() {
-                    if image.dimensions() == (proxy.clean.width(), proxy.clean.height()) {
-                        copy_f32_region(&patch, image, rect);
-                    }
-                }
-            }
-        }
-        item.params.dust_spots = spots.clone();
-        item.rendered_thumbnail_base64 = None;
-        persist_dust_spots_for_frame(&item.id, &item.params)?;
-        let (bytes, clean_bytes) = if rect.is_empty() {
-            (Vec::new(), Vec::new())
-        } else {
-            (
-                encode_dust_patch_pixels(
-                    &patch,
-                    encoding,
-                    proxy.quality_valid.as_deref(),
-                    proxy.clean.width(),
-                    rect,
-                ),
-                encode_clean_region_pixels(
-                    &proxy.clean,
-                    encoding,
-                    proxy.quality_valid.as_deref(),
-                    rect,
-                ),
-            )
-        };
-        Ok(DustPatchResult {
-            rect,
-            proxy_width: proxy.clean.width(),
-            proxy_height: proxy.clean.height(),
-            pixels_base64: general_purpose::STANDARD.encode(bytes),
-            clean_pixels_base64: general_purpose::STANDARD.encode(clean_bytes),
-            spots,
-        })
+        let result = apply_dust_spots_to_working_proxy(&mut item, proxy, &spots)?;
+        enqueue_dust_spots_persist(&item.id, &item.params);
+        Ok(result)
     })
     .await
     .map_err(|error| format!("Dust worker failed: {error}"))?
@@ -24020,6 +24092,10 @@ fn persist_single_image_update(
 }
 
 fn persist_tuning_parameters(frame_id: &str, params: &TuningParams) -> Result<(), String> {
+    // A tuning write carries the complete params JSON, including dust_spots.
+    // Let any queued dust write land first so it cannot be overwritten by an
+    // older snapshot after the slider values reach the database.
+    flush_dust_spots_persist_queue();
     let connection = persistence::open_connection()
         .map_err(|error| format!("Failed to open image database: {error}"))?;
     persist_tuning_parameters_on_connection(&connection, frame_id, params)
@@ -24176,6 +24252,7 @@ fn load_image_state_from_connection(
     roll_id: &str,
     file_path: &str,
 ) -> Result<Option<PersistedImageState>, String> {
+    flush_dust_spots_persist_queue();
     let mut stmt = connection
         .prepare(
             "SELECT COALESCE(rendered_thumb_base64, embedded_thumb_base64, thumbnail_base64),
@@ -24226,6 +24303,7 @@ fn load_image_state_from_connection_by_frame_id(
     connection: &rusqlite::Connection,
     frame_id: &str,
 ) -> Result<Option<PersistedImageState>, String> {
+    flush_dust_spots_persist_queue();
     let mut stmt = connection
         .prepare(
             "SELECT COALESCE(rendered_thumb_base64, embedded_thumb_base64, thumbnail_base64),
@@ -43865,7 +43943,11 @@ mod phase1_polarity_tests {
 #[cfg(test)]
 mod dust_persistence_tests {
     use super::*;
-    use crate::app_state::{BaseColor, DustSpot, DustSpotKind, DustSpotMode, DustSpotSource};
+    use crate::app_state::{
+        BaseColor, DustSpot, DustSpotKind, DustSpotMode, DustSpotSource, FilmItem, GeometryState,
+        PipelineState, TuningParams,
+    };
+    use crate::dust_removal::{DustProxyEncoding, DustWorkingProxy};
     use rusqlite::Connection;
 
     fn sample_spot(id: &str, x: f32) -> DustSpot {
@@ -43880,6 +43962,33 @@ mod dust_persistence_tests {
             opacity: 0.9,
             source_offset: [0.03, -0.01],
             enabled: true,
+        }
+    }
+
+    fn dust_test_item() -> FilmItem {
+        FilmItem {
+            id: "dust-undo-frame".to_string(),
+            roll_id: "roll-a".to_string(),
+            file_path: "dust-undo.tif".to_string(),
+            embedded_thumbnail_base64: String::new(),
+            rendered_thumbnail_base64: None,
+            original_proxy: None,
+            proxy_image: None,
+            prophoto_estimate_proxy: None,
+            relative_transmission_proxy: None,
+            relative_transmission_quality: None,
+            pristine_proxy: None,
+            base_color: BaseColor::default(),
+            runtime_pipeline_state: None,
+            runtime_density_provenance: None,
+            runtime_pipeline_key: None,
+            runtime_frame_base: None,
+            runtime_frame_highlight: None,
+            pipeline_state: PipelineState::default(),
+            params: TuningParams::default(),
+            geom: GeometryState::default(),
+            is_loose: false,
+            in_library: true,
         }
     }
 
@@ -43948,6 +44057,68 @@ mod dust_persistence_tests {
             32768,
             "the linear-sRGB fallback must upload the transport sample unchanged"
         );
+    }
+
+    #[test]
+    fn clearing_dust_after_a_tuning_undo_restores_the_applied_proxy_region() {
+        let width = 48u32;
+        let height = 40u32;
+        let clean_f32 = ImageBuffer::from_fn(width, height, |x, y| {
+            let base = 0.24 + x as f32 / width as f32 * 0.18 + y as f32 / height as f32 * 0.08;
+            Rgb([base, base * 0.92, base * 0.84])
+        });
+        let clean_u16 = ImageBuffer::from_fn(width, height, |x, y| {
+            let pixel = clean_f32.get_pixel(x, y).0;
+            Rgb([
+                dust_transport_sample(DustProxyEncoding::LinearSrgbU16, pixel[0]),
+                dust_transport_sample(DustProxyEncoding::LinearSrgbU16, pixel[1]),
+                dust_transport_sample(DustProxyEncoding::LinearSrgbU16, pixel[2]),
+            ])
+        });
+        let mut item = dust_test_item();
+        item.proxy_image = Some(clean_u16.clone());
+        let mut proxy = DustWorkingProxy::new(clean_f32, DustProxyEncoding::LinearSrgbU16, None);
+        let spot = DustSpot {
+            id: "undo-spot".to_string(),
+            kind: DustSpotKind::Spot,
+            mode: DustSpotMode::Heal,
+            source: DustSpotSource::Manual,
+            points: vec![[0.5, 0.5]],
+            radius: 0.09,
+            feather: 0.4,
+            opacity: 1.0,
+            source_offset: [0.12, 0.03],
+            enabled: true,
+        };
+
+        let first =
+            apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &[spot.clone()]).unwrap();
+        assert!(!first.rect.is_empty());
+        assert_eq!(proxy.applied_spots, vec![spot.clone()]);
+        assert_ne!(
+            item.proxy_image.as_ref().unwrap(),
+            &clean_u16,
+            "the first repair must alter the transport proxy"
+        );
+
+        // Undo updates params first. The command must still compare against the
+        // spots actually baked into the proxy, otherwise it returns an empty
+        // dirty rect and the canvas keeps the old repair.
+        item.params.dust_spots.clear();
+        let restored = apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &[]).unwrap();
+        assert!(!restored.rect.is_empty());
+        assert!(proxy.applied_spots.is_empty());
+        assert!(item.params.dust_spots.is_empty());
+        let proxy_image = item.proxy_image.as_ref().unwrap();
+        for y in restored.rect.y..restored.rect.y + restored.rect.height {
+            for x in restored.rect.x..restored.rect.x + restored.rect.width {
+                assert_eq!(
+                    proxy_image.get_pixel(x, y),
+                    clean_u16.get_pixel(x, y),
+                    "undo left repaired pixels behind at ({x}, {y})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -44512,6 +44683,665 @@ mod phase4a_real_scan_visual_audit_tests {
         sheet.save(path).unwrap();
     }
 
+    fn audit_polyline_distance(
+        x: f32,
+        y: f32,
+        points: &[[f32; 2]],
+        _width: f32,
+        _height: f32,
+    ) -> f32 {
+        let mut best = f32::INFINITY;
+        if points.len() == 1 {
+            return (x - points[0][0]).hypot(y - points[0][1]);
+        }
+        for pair in points.windows(2) {
+            let start = pair[0];
+            let end = pair[1];
+            let segment = [end[0] - start[0], end[1] - start[1]];
+            let length_squared = segment[0] * segment[0] + segment[1] * segment[1];
+            let t = if length_squared <= 1.0e-6 {
+                0.0
+            } else {
+                (((x - start[0]) * segment[0] + (y - start[1]) * segment[1]) / length_squared)
+                    .clamp(0.0, 1.0)
+            };
+            let closest = [start[0] + segment[0] * t, start[1] + segment[1] * t];
+            best = best.min((x - closest[0]).hypot(y - closest[1]));
+        }
+        best
+    }
+
+    fn grid_beam_base(width: u32, height: u32) -> ImageBuffer<Rgb<f32>, Vec<f32>> {
+        let grain = |x: u32, y: u32| -> f32 {
+            let mut hash = x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263);
+            hash = (hash ^ (hash >> 13)).wrapping_mul(1_274_126_177);
+            (((hash ^ (hash >> 16)) & 0xffff) as f32 / 65535.0 - 0.5) * 2.0
+        };
+        ImageBuffer::from_fn(width, height, |x, y| {
+            let fine = grain(x, y);
+            if (510..=523).contains(&x) {
+                let edge = x == 510 || x == 523;
+                let value = if edge { 0.12 } else { 0.36 + fine * 0.05 };
+                return Rgb([value * 0.94, value, value * 1.05]);
+            }
+            if y >= 170 && y <= 260 {
+                let edge = y == 170 || y == 260;
+                let value = if edge { 0.42 } else { 0.20 + fine * 0.045 };
+                return Rgb([value * 1.04, value, value * 0.94]);
+            }
+            if y > 260 {
+                let sky = 0.50 + (y - 260) as f32 / height.max(1) as f32 * 0.16;
+                return Rgb([
+                    sky * 0.72 + fine * 0.035,
+                    sky * 0.91 + fine * 0.035,
+                    sky * 1.06 + fine * 0.035,
+                ]);
+            }
+            let on_grid = x % 18 < 3 || y % 18 < 3;
+            let value = (if on_grid { 0.18 } else { 0.054 }) + fine * 0.024;
+            Rgb([value * 0.96, value, value * 1.08])
+        })
+    }
+
+    fn save_grid_beam_comparison(path: &Path) {
+        let width = 720u32;
+        let height = 480u32;
+        let clean = grid_beam_base(width, height);
+        let ceiling_points = [[210.0f32, 85.0], [250.0, 110.0], [292.0, 135.0]];
+        let crossing_points = [
+            [400.0f32, 150.0],
+            [410.0, 205.0],
+            [420.0, 260.0],
+            [520.0, 410.0],
+            [570.0, 425.0],
+            [610.0, 435.0],
+        ];
+        let radius = 22.0f32;
+        let mut dirty = clean.clone();
+        let add_compact_defect = |image: &mut ImageBuffer<Rgb<f32>, Vec<f32>>,
+                                  points: &[[f32; 2]]| {
+            let image_width = image.width();
+            let image_height = image.height();
+            let width = image_width as f32;
+            let height = image_height as f32;
+            for (x, y) in (0..image_width).flat_map(|x| (0..image_height).map(move |y| (x, y))) {
+                let distance =
+                    audit_polyline_distance(x as f32 + 0.5, y as f32 + 0.5, points, width, height);
+                if distance >= radius {
+                    continue;
+                }
+                let t = (distance / radius).clamp(0.0, 1.0);
+                let falloff = (1.0 - t * t).powi(2);
+                let pixel = image.get_pixel_mut(x, y);
+                for channel in 0..3 {
+                    pixel[channel] += 0.95 * falloff;
+                }
+            }
+        };
+        add_compact_defect(&mut dirty, &ceiling_points);
+        add_compact_defect(&mut dirty, &crossing_points);
+        let spots = vec![
+            DustSpot {
+                id: "audit-grid-ceiling".to_string(),
+                kind: DustSpotKind::Stroke,
+                mode: DustSpotMode::Heal,
+                source: DustSpotSource::Auto,
+                points: ceiling_points
+                    .iter()
+                    .map(|point| [point[0] / width as f32, point[1] / height as f32])
+                    .collect(),
+                radius: radius / height as f32,
+                feather: 0.35,
+                opacity: 1.0,
+                source_offset: [0.0, 0.0],
+                enabled: true,
+            },
+            DustSpot {
+                id: "audit-grid-crossing".to_string(),
+                kind: DustSpotKind::Stroke,
+                mode: DustSpotMode::Heal,
+                source: DustSpotSource::Auto,
+                points: crossing_points
+                    .iter()
+                    .map(|point| [point[0] / width as f32, point[1] / height as f32])
+                    .collect(),
+                radius: radius / height as f32,
+                feather: 0.35,
+                opacity: 1.0,
+                source_offset: [0.0, 0.0],
+                enabled: true,
+            },
+        ];
+        let mut healed = dirty.clone();
+        let repaired = crate::dust_removal::apply_dust_spots_f32(&mut healed, &spots);
+        assert!(!repaired.is_empty());
+
+        let grain_variance =
+            |image: &ImageBuffer<Rgb<f32>, Vec<f32>>, center_x: u32, center_y: u32| -> f32 {
+                let mut sum = 0.0f64;
+                let mut sum_squared = 0.0f64;
+                let mut count = 0u32;
+                for y in center_y - 5..=center_y + 5 {
+                    for x in center_x - 5..=center_x + 5 {
+                        let value = audit_luma(image.get_pixel(x, y).0);
+                        sum += value as f64;
+                        sum_squared += (value * value) as f64;
+                        count += 1;
+                    }
+                }
+                (sum_squared / count as f64 - (sum / count as f64).powi(2)).max(0.0) as f32
+            };
+        let sky_predicate = |x: u32, y: u32| {
+            audit_polyline_distance(
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+                &crossing_points,
+                width as f32,
+                height as f32,
+            ) < radius * 0.95
+                && y > 263
+                && !(510..=523).contains(&x)
+        };
+        let clean_ceiling_variance = grain_variance(&clean, 225, 99);
+        let healed_ceiling_variance = grain_variance(&healed, 225, 99);
+        let clean_sky_variance = grain_variance(&clean, 580, 428);
+        let healed_sky_variance = grain_variance(&healed, 580, 428);
+        let ceiling_count = 121;
+        let sky_count = 121;
+        let ceiling_ratio = healed_ceiling_variance / clean_ceiling_variance.max(1.0e-10);
+        let sky_ratio = healed_sky_variance / clean_sky_variance.max(1.0e-10);
+
+        let edge_gradient = |image: &ImageBuffer<Rgb<f32>, Vec<f32>>| -> [f32; 2] {
+            let mut result = [0.0f32; 2];
+            for (slot, edge_y) in [170u32, 260].into_iter().enumerate() {
+                let mut sum = 0.0f32;
+                let mut count = 0u32;
+                for x in 380..600 {
+                    if audit_polyline_distance(
+                        x as f32 + 0.5,
+                        edge_y as f32 + 0.5,
+                        &crossing_points,
+                        width as f32,
+                        height as f32,
+                    ) >= radius * 0.9
+                    {
+                        continue;
+                    }
+                    let up = audit_luma(image.get_pixel(x, edge_y - 1).0);
+                    let down = audit_luma(image.get_pixel(x, edge_y + 1).0);
+                    sum += (down - up).abs();
+                    count += 1;
+                }
+                result[slot] = sum / count.max(1) as f32;
+            }
+            result
+        };
+        let clean_edge_gradient = edge_gradient(&clean);
+        let healed_edge_gradient = edge_gradient(&healed);
+        let edge_ratio = [
+            healed_edge_gradient[0] / clean_edge_gradient[0].max(1.0e-10),
+            healed_edge_gradient[1] / clean_edge_gradient[1].max(1.0e-10),
+        ];
+
+        let cable_gradient = |image: &ImageBuffer<Rgb<f32>, Vec<f32>>| -> f32 {
+            let mut sum = 0.0f32;
+            let mut count = 0u32;
+            for y in 380..470 {
+                if audit_polyline_distance(
+                    518.0,
+                    y as f32 + 0.5,
+                    &crossing_points,
+                    width as f32,
+                    height as f32,
+                ) >= radius * 0.95
+                {
+                    continue;
+                }
+                let left = audit_luma(image.get_pixel(506, y).0);
+                let right = audit_luma(image.get_pixel(528, y).0);
+                sum += (right - left).abs();
+                count += 1;
+            }
+            sum / count.max(1) as f32
+        };
+        let clean_cable_gradient = cable_gradient(&clean);
+        let healed_cable_gradient = cable_gradient(&healed);
+        let cable_ratio = healed_cable_gradient / clean_cable_gradient.max(1.0e-10);
+
+        let grid_contrast = |image: &ImageBuffer<Rgb<f32>, Vec<f32>>| -> f32 {
+            let mut sum = 0.0f32;
+            let mut count = 0u32;
+            for y in 10..168 {
+                for x in 10..width - 10 {
+                    if audit_polyline_distance(
+                        x as f32 + 0.5,
+                        y as f32 + 0.5,
+                        &ceiling_points,
+                        width as f32,
+                        height as f32,
+                    ) >= radius * 0.9
+                    {
+                        continue;
+                    }
+                    if x % 18 == 1 {
+                        let left = audit_luma(image.get_pixel(x - 3, y).0);
+                        let right = audit_luma(image.get_pixel(x + 3, y).0);
+                        sum += (right - left).abs();
+                        count += 1;
+                    }
+                    if y % 18 == 1 {
+                        let up = audit_luma(image.get_pixel(x, y - 3).0);
+                        let down = audit_luma(image.get_pixel(x, y + 3).0);
+                        sum += (down - up).abs();
+                        count += 1;
+                    }
+                }
+            }
+            sum / count.max(1) as f32
+        };
+        let clean_grid_contrast = grid_contrast(&clean);
+        let healed_grid_contrast = grid_contrast(&healed);
+        let grid_ratio = healed_grid_contrast / clean_grid_contrast.max(1.0e-10);
+
+        let mut bleed_sum = 0.0f64;
+        let mut bleed_abs_sum = 0.0f64;
+        let mut bleed_max = 0.0f32;
+        let mut bleed_max_dark = 0.0f32;
+        let mut bleed_count = 0u32;
+        for y in 264..height {
+            for x in 0..width {
+                if !sky_predicate(x, y) {
+                    continue;
+                }
+                let difference =
+                    audit_luma(healed.get_pixel(x, y).0) - audit_luma(clean.get_pixel(x, y).0);
+                bleed_sum += difference as f64;
+                bleed_abs_sum += difference.abs() as f64;
+                bleed_max = bleed_max.max(difference.abs());
+                bleed_max_dark = bleed_max_dark.max((-difference).max(0.0));
+                bleed_count += 1;
+            }
+        }
+        let sky_bleed = if bleed_count == 0 {
+            0.0
+        } else {
+            (bleed_sum / bleed_count as f64).abs() as f32
+        };
+        let sky_bleed_abs = if bleed_count == 0 {
+            0.0
+        } else {
+            (bleed_abs_sum / bleed_count as f64) as f32
+        };
+        eprintln!(
+            "[Phase 4A audit] grid-beam repaired={repaired:?} ceiling_grain_ratio={ceiling_ratio:.4} ({ceiling_count}px) sky_grain_ratio={sky_ratio:.4} ({sky_count}px) beam_edge_ratio_top={:.4} bottom={:.4} clean={clean_edge_gradient:?} healed={healed_edge_gradient:?} cable_ratio={cable_ratio:.4} clean={clean_cable_gradient:.5} healed={healed_cable_gradient:.5} grid_ratio={grid_ratio:.4} clean={clean_grid_contrast:.5} healed={healed_grid_contrast:.5} sky_bleed_mean={sky_bleed:.5} sky_bleed_abs={sky_bleed_abs:.5} sky_bleed_max={bleed_max:.5} sky_bleed_dark={bleed_max_dark:.5} ({bleed_count}px)",
+            edge_ratio[0], edge_ratio[1]
+        );
+        assert!(
+            (0.75..=1.45).contains(&ceiling_ratio) && ceiling_count >= 100,
+            "ceiling grain was flattened or over-sharpened: ratio={ceiling_ratio:.4}, count={ceiling_count}"
+        );
+        assert!(
+            (0.75..=1.45).contains(&sky_ratio) && sky_count >= 100,
+            "sky grain was flattened or over-sharpened: ratio={sky_ratio:.4}, count={sky_count}"
+        );
+        assert!(
+            edge_ratio[0] >= 0.75 && edge_ratio[1] >= 0.75,
+            "the horizontal beam edge was not restored: top={:.4}, bottom={:.4}",
+            edge_ratio[0],
+            edge_ratio[1]
+        );
+        assert!(
+            cable_ratio >= 0.75,
+            "the vertical steel cable was not continued: ratio={cable_ratio:.4}"
+        );
+        assert!(
+            grid_ratio >= 0.75,
+            "the ceiling grid was not continued: ratio={grid_ratio:.4}"
+        );
+        assert!(
+            sky_bleed < 0.02 && sky_bleed_abs < 0.03 && bleed_max_dark < 0.08,
+            "beam or ceiling structure bled into the sky: signed={sky_bleed:.5} abs={sky_bleed_abs:.5} dark={bleed_max_dark:.5}"
+        );
+
+        let dirty_u8 = linear_scene_to_u8(&dirty);
+        let healed_u8 = linear_scene_to_u8(&healed);
+        let clean_u8 = linear_scene_to_u8(&clean);
+        let gap = 14u32;
+        let mut sheet =
+            ImageBuffer::from_pixel(width * 3 + gap * 4, height + gap * 2, Rgb([24u8, 24, 26]));
+        for (column, image) in [&dirty_u8, &healed_u8, &clean_u8].into_iter().enumerate() {
+            image::imageops::replace(
+                &mut sheet,
+                image,
+                (gap + column as u32 * (width + gap)) as i64,
+                gap as i64,
+            );
+        }
+        sheet.save(path).unwrap();
+        eprintln!("[Phase 4A audit] grid/beam comparison {}", path.display());
+    }
+
+    fn export_clean_scene(width: u32, height: u32) -> ImageBuffer<Rgb<f32>, Vec<f32>> {
+        ImageBuffer::from_fn(width, height, |x, y| {
+            let mut hash = x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263);
+            hash = (hash ^ (hash >> 13)).wrapping_mul(1_274_126_177);
+            let grain = (((hash ^ (hash >> 16)) & 0xffff) as f32 / 65535.0 - 0.5) * 0.045;
+            let base = 0.28
+                + x as f32 / width.max(1) as f32 * 0.06
+                + y as f32 / height.max(1) as f32 * 0.03;
+            Rgb([
+                base * 1.02 + grain,
+                base + grain * 0.94,
+                base * 0.96 + grain * 1.06,
+            ])
+        })
+    }
+
+    fn add_export_defect(
+        image: &mut ImageBuffer<Rgb<f32>, Vec<f32>>,
+        center: [f32; 2],
+        radius: f32,
+        strength: f32,
+    ) {
+        let minimum_x = (center[0] - radius).floor().max(0.0) as u32;
+        let maximum_x = (center[0] + radius).ceil().min(image.width() as f32) as u32;
+        let minimum_y = (center[1] - radius).floor().max(0.0) as u32;
+        let maximum_y = (center[1] + radius).ceil().min(image.height() as f32) as u32;
+        for y in minimum_y..maximum_y {
+            for x in minimum_x..maximum_x {
+                let distance = (x as f32 + 0.5 - center[0]).hypot(y as f32 + 0.5 - center[1]);
+                if distance >= radius {
+                    continue;
+                }
+                let t = (distance / radius).clamp(0.0, 1.0);
+                let falloff = (1.0 - t * t).powi(2);
+                let pixel = image.get_pixel_mut(x, y);
+                for channel in 0..3 {
+                    pixel[channel] += strength * falloff;
+                }
+            }
+        }
+    }
+
+    fn export_spot(center: [f32; 2], radius_pixels: f32, height: u32) -> DustSpot {
+        DustSpot {
+            id: "phase4a-export-heal".to_string(),
+            kind: DustSpotKind::Spot,
+            mode: DustSpotMode::Heal,
+            source: DustSpotSource::Manual,
+            points: vec![center],
+            radius: radius_pixels / height.max(1) as f32,
+            feather: 0.45,
+            opacity: 1.0,
+            source_offset: [0.0, 0.0],
+            enabled: true,
+        }
+    }
+
+    fn export_u16(image: &ImageBuffer<Rgb<f32>, Vec<f32>>) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+        ImageBuffer::from_fn(image.width(), image.height(), |x, y| {
+            let pixel = image.get_pixel(x, y).0;
+            Rgb(std::array::from_fn(|channel| {
+                (pixel[channel].clamp(0.0, 1.0) * 65535.0).round() as u16
+            }))
+        })
+    }
+
+    fn export_region_error(
+        candidate: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+        reference: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+        center: [u32; 2],
+        half: u32,
+    ) -> f32 {
+        let blurred_luma = |image: &ImageBuffer<Rgb<u16>, Vec<u16>>, x: u32, y: u32| -> f32 {
+            let mut sum = 0.0f32;
+            let mut count = 0.0f32;
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    let px = (x as i32 + dx).clamp(0, image.width() as i32 - 1) as u32;
+                    let py = (y as i32 + dy).clamp(0, image.height() as i32 - 1) as u32;
+                    sum += audit_luma(std::array::from_fn(|channel| {
+                        image.get_pixel(px, py)[channel] as f32 / 65535.0
+                    }));
+                    count += 1.0;
+                }
+            }
+            sum / count
+        };
+        let mut maximum = 0.0f32;
+        for y in center[1].saturating_sub(half)..(center[1] + half).min(candidate.height()) {
+            for x in center[0].saturating_sub(half)..(center[0] + half).min(candidate.width()) {
+                let current = blurred_luma(candidate, x, y);
+                let expected = blurred_luma(reference, x, y);
+                maximum = maximum.max((current - expected).abs());
+            }
+        }
+        maximum
+    }
+
+    fn export_grain_ratio(clean: &[f32], healed: &[f32]) -> f32 {
+        let variance = |values: &[f32]| -> f32 {
+            let mean = values.iter().copied().sum::<f32>() / values.len().max(1) as f32;
+            values
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f32>()
+                / values.len().max(1) as f32
+        };
+        variance(healed) / variance(clean).max(1.0e-12)
+    }
+
+    fn export_default_render(
+        image: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+        render_f32_shader_equivalent(
+            image,
+            None,
+            &TuningParams::default(),
+            &GeometryState::default(),
+            &BaseColor::default(),
+            &PipelineState::default(),
+            None,
+        )
+    }
+
+    #[test]
+    fn phase4a_f32_export_writes_cleared_16bit_pixels_with_grain() {
+        let width = 360u32;
+        let height = 240u32;
+        let clean = export_clean_scene(width, height);
+        let center = [180.0f32, 120.0];
+        let mut dirty = clean.clone();
+        add_export_defect(&mut dirty, center, 12.0, 0.95);
+        let spot = export_spot(
+            [center[0] / width as f32, center[1] / height as f32],
+            12.0,
+            height,
+        );
+        let mut healed = dirty.clone();
+        let repaired =
+            crate::dust_removal::apply_dust_spots_f32(&mut healed, std::slice::from_ref(&spot));
+        assert!(!repaired.is_empty());
+
+        let clean_render = export_default_render(&clean);
+        let dirty_render = export_default_render(&dirty);
+        let healed_render = export_default_render(&healed);
+        let center_pixels = [center[0] as u32, center[1] as u32];
+        let dirty_error = export_region_error(&dirty_render, &clean_render, center_pixels, 20);
+        let healed_error = export_region_error(&healed_render, &clean_render, center_pixels, 20);
+        let clean_grain: Vec<f32> = (0..64)
+            .map(|index| {
+                let x = 165 + index % 8;
+                let y = 105 + index / 8;
+                audit_luma(clean.get_pixel(x, y).0)
+            })
+            .collect();
+        let healed_grain: Vec<f32> = (0..64)
+            .map(|index| {
+                let x = 165 + index % 8;
+                let y = 105 + index / 8;
+                audit_luma(healed.get_pixel(x, y).0)
+            })
+            .collect();
+        let grain_ratio = export_grain_ratio(&clean_grain, &healed_grain);
+        eprintln!(
+            "[Phase 4A export] f32 16-bit dirty_error={dirty_error:.5} healed_error={healed_error:.5} grain_ratio={grain_ratio:.4}"
+        );
+        assert!(
+            healed_error < dirty_error * 0.25,
+            "f32 export did not clear the defect: dirty={dirty_error:.5} healed={healed_error:.5}"
+        );
+        assert!(
+            healed_error < 0.035,
+            "f32 export left a visible defect in the 16-bit output: {healed_error:.5}"
+        );
+        assert!(
+            (0.75..=1.45).contains(&grain_ratio),
+            "f32 export flattened or amplified grain: {grain_ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn phase4a_u16_export_writes_cleared_16bit_pixels_with_grain() {
+        let width = 360u32;
+        let height = 240u32;
+        let clean = export_u16(&export_clean_scene(width, height));
+        let center = [180u32, 120u32];
+        let mut dirty = clean.clone();
+        for y in center[1].saturating_sub(13)..center[1] + 13 {
+            for x in center[0].saturating_sub(13)..center[0] + 13 {
+                let distance = (x as f32 - center[0] as f32).hypot(y as f32 - center[1] as f32);
+                if distance >= 12.0 {
+                    continue;
+                }
+                let falloff = (1.0 - (distance / 12.0).powi(2)).powi(2);
+                let pixel = dirty.get_pixel_mut(x, y);
+                for channel in 0..3 {
+                    pixel[channel] = (u32::from(pixel[channel]) + (falloff * 0.55 * 65535.0) as u32)
+                        .min(65535) as u16;
+                }
+            }
+        }
+        let spot = export_spot(
+            [
+                center[0] as f32 / width as f32,
+                center[1] as f32 / height as f32,
+            ],
+            12.0,
+            height,
+        );
+        let mut healed = dirty.clone();
+        let repaired =
+            crate::dust_removal::apply_dust_spots_u16(&mut healed, std::slice::from_ref(&spot));
+        assert!(!repaired.is_empty());
+        let params = TuningParams::default();
+        let geom = GeometryState::default();
+        let base = BaseColor::default();
+        let clean_render = render_shader_equivalent(&clean, &params, &geom, &base, None);
+        let dirty_render = render_shader_equivalent(&dirty, &params, &geom, &base, None);
+        let healed_render = render_shader_equivalent(&healed, &params, &geom, &base, None);
+        let dirty_error = export_region_error(&dirty_render, &clean_render, center, 20);
+        let healed_error = export_region_error(&healed_render, &clean_render, center, 20);
+        let clean_grain: Vec<f32> = (0..64)
+            .map(|index| {
+                let x = 165 + index % 8;
+                let y = 105 + index / 8;
+                audit_luma(std::array::from_fn(|channel| {
+                    clean.get_pixel(x, y)[channel] as f32 / 65535.0
+                }))
+            })
+            .collect();
+        let healed_grain: Vec<f32> = (0..64)
+            .map(|index| {
+                let x = 165 + index % 8;
+                let y = 105 + index / 8;
+                audit_luma(std::array::from_fn(|channel| {
+                    healed.get_pixel(x, y)[channel] as f32 / 65535.0
+                }))
+            })
+            .collect();
+        let grain_ratio = export_grain_ratio(&clean_grain, &healed_grain);
+        eprintln!(
+            "[Phase 4A export] u16 16-bit dirty_error={dirty_error:.5} healed_error={healed_error:.5} grain_ratio={grain_ratio:.4}"
+        );
+        assert!(
+            healed_error < dirty_error * 0.25,
+            "u16 export did not clear the defect: dirty={dirty_error:.5} healed={healed_error:.5}"
+        );
+        assert!(
+            healed_error < 0.035,
+            "u16 export left a visible defect in the 16-bit output: {healed_error:.5}"
+        );
+        assert!(
+            (0.75..=1.45).contains(&grain_ratio),
+            "u16 export flattened or amplified grain: {grain_ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn phase4a_high_resolution_large_radius_export_is_real_and_bounded() {
+        let width = 3000u32;
+        let height = 2000u32;
+        let clean = export_clean_scene(width, height);
+        let center = [1500.0f32, 1000.0];
+        let mut dirty = clean.clone();
+        add_export_defect(&mut dirty, center, 45.0, 1.0);
+        let spot = export_spot(
+            [center[0] / width as f32, center[1] / height as f32],
+            45.0,
+            height,
+        );
+        let mut healed = dirty.clone();
+        let started = std::time::Instant::now();
+        let repaired =
+            crate::dust_removal::apply_dust_spots_f32(&mut healed, std::slice::from_ref(&spot));
+        let repair_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert!(!repaired.is_empty());
+
+        let started = std::time::Instant::now();
+        let clean_render = export_default_render(&clean);
+        let dirty_render = export_default_render(&dirty);
+        let healed_render = export_default_render(&healed);
+        let render_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let center_pixels = [center[0] as u32, center[1] as u32];
+        let dirty_error = export_region_error(&dirty_render, &clean_render, center_pixels, 65);
+        let healed_error = export_region_error(&healed_render, &clean_render, center_pixels, 65);
+        let clean_grain: Vec<f32> = (0..100)
+            .map(|index| {
+                let x = 1470 + index % 10;
+                let y = 970 + index / 10;
+                audit_luma(clean.get_pixel(x, y).0)
+            })
+            .collect();
+        let healed_grain: Vec<f32> = (0..100)
+            .map(|index| {
+                let x = 1470 + index % 10;
+                let y = 970 + index / 10;
+                audit_luma(healed.get_pixel(x, y).0)
+            })
+            .collect();
+        let grain_ratio = export_grain_ratio(&clean_grain, &healed_grain);
+        eprintln!(
+            "[Phase 4A export] 3000x2000 radius=45 repair_ms={repair_ms:.2} render_ms={render_ms:.2} dirty_error={dirty_error:.5} healed_error={healed_error:.5} grain_ratio={grain_ratio:.4}"
+        );
+        assert!(
+            repair_ms < 5000.0 && render_ms < 20000.0,
+            "high-resolution export took too long: repair={repair_ms:.2} ms render={render_ms:.2} ms"
+        );
+        assert!(
+            healed_error < dirty_error * 0.25,
+            "high-resolution export did not clear the defect: dirty={dirty_error:.5} healed={healed_error:.5}"
+        );
+        assert!(
+            healed_error < 0.05,
+            "high-resolution export left a visible defect: {healed_error:.5}"
+        );
+        assert!(
+            (0.75..=1.45).contains(&grain_ratio),
+            "high-resolution export flattened or amplified grain: {grain_ratio:.4}"
+        );
+    }
+
     fn build_spots(
         name: &str,
         specs: &[AuditSpotSpec],
@@ -44629,6 +45459,8 @@ mod phase4a_real_scan_visual_audit_tests {
     #[ignore = "reads raw0005/raw0007, applies real Heal repairs and writes the 100% visual audit"]
     fn phase4a_real_scan_dust_comparison() {
         let output = audit_dir();
+        let grid_comparison = output.join("grid-beam-comparison.png");
+        save_grid_beam_comparison(&grid_comparison);
         let edge_comparison = output.join("edge-proximity-comparison.png");
         save_edge_proximity_comparison(&edge_comparison);
         eprintln!(

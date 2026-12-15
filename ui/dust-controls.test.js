@@ -74,15 +74,60 @@ assert.ok(
     'only Clone may request a fallback source; default Heal must stay source-free'
 );
 
+const enqueueStart = main.indexOf('function enqueueDustCommit(');
+const enqueueEnd = main.indexOf('async function commitDustSpots(', enqueueStart);
+const enqueueSource = main.slice(enqueueStart, enqueueEnd);
+assert.ok(enqueueStart >= 0 && enqueueEnd > enqueueStart, 'dust commit queue is missing');
+assert.ok(main.includes('let dustCommitRevision = 0;'), 'dust commit revision counter is missing');
+assert.ok(
+    enqueueSource.includes('const commitRevision = ++dustCommitRevision;')
+    && enqueueSource.includes('commitRevision === dustCommitRevision')
+    && enqueueSource.indexOf('applyDustPatchResult(result)')
+        < enqueueSource.indexOf('commitRevision === dustCommitRevision'),
+    'stale dust IPC results must still upload their patch but never overwrite newer spots'
+);
+
+const selectStart = main.indexOf('async function selectImage(');
+const selectEnd = main.indexOf('async function selectFilmMode(', selectStart);
+const selectSource = main.slice(selectStart, selectEnd);
+assert.ok(selectStart >= 0 && selectEnd > selectStart, 'image selection flow is missing');
+assert.ok(
+    selectSource.includes('cancelDustGesture();')
+    && selectSource.includes('await dustCommitChain.catch(() => {})'),
+    'switching images must clear the dust gesture and await the final dust commit'
+);
+
+const restoreStart = main.indexOf('async function restoreEditHistory(');
+const restoreEnd = main.indexOf('async function ', restoreStart + 1);
+const restoreSource = main.slice(restoreStart, restoreEnd);
+assert.ok(
+    restoreSource.indexOf('await commitDustSpots(nextDustSpots);')
+        < restoreSource.indexOf("invoke('restore_image_edit_state'")
+    && restoreSource.indexOf('await commitDustSpots(nextDustSpots);')
+        < restoreSource.indexOf('await updateBackendParams(imageId, nextState.params);'),
+    'undo/redo must commit the dust snapshot before restoring backend parameters'
+);
+
 const patchStart = main.indexOf('function uploadDustPatch(');
 const patchEnd = main.indexOf('function applyDustPatchResult(');
 const patchFunction = main.slice(patchStart, patchEnd);
 assert.ok(patchStart >= 0 && patchEnd > patchStart, 'dirty patch upload helper is missing');
 assert.ok(patchFunction.includes('gl.texSubImage2D'), 'dust dirty patch must use texSubImage2D');
-assert.ok(patchFunction.includes('gl.generateMipmap'), 'dust patches must regenerate mipmaps');
-assert.ok(patchFunction.includes('previewTextureMipmap'), 'mipmap capability must be respected');
+assert.ok(
+    patchFunction.includes('requestPreviewMipmapRebuild')
+        && patchFunction.includes('zoomLevel < 1'),
+    'dust patches must rebuild mipmaps immediately only when minified'
+);
+const mipmapStart = main.indexOf('function rebuildPreviewMipmapNow(');
+const mipmapEnd = main.indexOf('function uploadDustPatch(', mipmapStart);
+const mipmapSource = main.slice(mipmapStart, mipmapEnd);
+assert.ok(mipmapStart >= 0 && mipmapEnd > mipmapStart, 'mipmap debounce helpers are missing');
+assert.ok(mipmapSource.includes('gl.generateMipmap'), 'dust patches must regenerate mipmaps');
+assert.ok(mipmapSource.includes('previewTextureMipmap'), 'mipmap capability must be respected');
+assert.ok(mipmapSource.includes('}, 250);'), 'zoomed-in mipmap rebuild must be debounced');
 
-assert.ok(main.includes('proxyCleanPixels'), 'the front-end clean-source copy is missing');
+assert.ok(!main.includes('proxyCleanPixels'), 'the unused clean-source copy must be removed');
+assert.ok(!main.includes('cleanPixelsBase64'), 'the unused clean-pixel IPC payload must not be decoded');
 assert.ok(main.includes('pixelsBase64'), 'the backend patch response is not wired up');
 assert.ok(main.includes("invoke('set_dust_spots'"), 'dust persistence command is missing');
 

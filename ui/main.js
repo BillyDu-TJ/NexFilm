@@ -470,7 +470,6 @@ let isSprocketPickerActive = false;
 let activeId = null;
 let developOperationRevision = 0;
 let proxyPixels = null;
-let proxyCleanPixels = null;
 let proxyWidth = 0;
 let proxyHeight = 0;
 let activeProxyIsFull = false;
@@ -579,6 +578,7 @@ previewViewport.addEventListener('wheel', (e) => {
     panX = next.panX;
     panY = next.panY;
     updateCanvasTransform();
+    if (zoomLevel < 1 && previewMipmapDirty) requestRender();
     updateZoomHud({ transient: true });
     schedulePreviewResolutionRefresh();
 }, { passive: false });
@@ -1896,6 +1896,13 @@ async function restoreEditHistory(direction) {
                 || currentState?.proxy_has_analyzed_base !== nextState.proxy_has_analyzed_base
                 || currentState?.keeps_roll_anchor_negative !== nextState.keeps_roll_anchor_negative
                 || currentState?.proxy_domain !== nextState.proxy_domain);
+        const nextDustSpots = Array.isArray(nextState.params?.dust_spots)
+            ? nextState.params.dust_spots
+            : [];
+        if (previousDustSnapshot !== JSON.stringify(nextDustSpots)) {
+            await commitDustSpots(nextDustSpots);
+            if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
+        }
 
         updateUIFromParams(nextState.params, nextState.geom);
         current_geom = NexFilmGeometry.normalizeGeometryState(nextState.geom);
@@ -1970,13 +1977,6 @@ async function restoreEditHistory(direction) {
             await updateBackendParams(imageId, nextState.params);
         }
         if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
-        const nextDustSpots = Array.isArray(nextState.params?.dust_spots)
-            ? nextState.params.dust_spots
-            : [];
-        if (previousDustSnapshot !== JSON.stringify(nextDustSpots)) {
-            await commitDustSpots(nextDustSpots);
-            if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
-        }
         if (needsProxyReload) {
             await reloadDevelopProxy(current_geom, {
                 showLoading: false,
@@ -2693,6 +2693,7 @@ async function updateBackendParams(
 // DUST & SCRATCH
 // ==========================================
 let dustCommitChain = Promise.resolve();
+let dustCommitRevision = 0;
 
 function cloneDustSpots(spots = currentDustSpots) {
     return JSON.parse(JSON.stringify(Array.isArray(spots) ? spots : []));
@@ -3165,6 +3166,48 @@ function updateDustPixelCopy(target, rect, patch) {
     }
 }
 
+function rebuildPreviewMipmapNow() {
+    if (previewMipmapTimer !== null) {
+        clearTimeout(previewMipmapTimer);
+        previewMipmapTimer = null;
+    }
+    previewMipmapDirty = false;
+    if (!gl || !tex || !previewTextureLinear || !previewTextureMipmap) return false;
+    if (!webGLContextAvailable()) return false;
+    clearPreviewGlErrors();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    const mipmapError = gl.getError();
+    if (mipmapError !== gl.NO_ERROR) {
+        previewTextureMipmap = false;
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        clearPreviewGlErrors();
+        return false;
+    }
+    return true;
+}
+
+function requestPreviewMipmapRebuild({ immediate = false } = {}) {
+    if (!previewTextureLinear || !previewTextureMipmap) return;
+    previewMipmapDirty = true;
+    if (immediate || zoomLevel < 1) {
+        rebuildPreviewMipmapNow();
+        return;
+    }
+    if (previewMipmapTimer !== null) clearTimeout(previewMipmapTimer);
+    previewMipmapTimer = setTimeout(() => {
+        previewMipmapTimer = null;
+        if (previewMipmapDirty) rebuildPreviewMipmapNow();
+    }, 250);
+}
+
+function ensurePreviewMipmapForRender() {
+    // Mipmaps matter when the proxy is minified. At 100%+ they cost a full
+    // 4K–6K RGBA16F rebuild per brush stroke and are not sampled at all.
+    if (previewMipmapDirty && zoomLevel < 1) rebuildPreviewMipmapNow();
+}
+
 function uploadDustPatch(rect, patch) {
     if (!gl || !tex || !patch || !rect) return false;
     if (Math.max(proxyWidth, proxyHeight) < 1) return false;
@@ -3201,15 +3244,7 @@ function uploadDustPatch(rect, patch) {
         console.warn('Dust patch upload failed', uploadError, rect);
         return false;
     }
-    if (previewTextureLinear && previewTextureMipmap) {
-        gl.generateMipmap(gl.TEXTURE_2D);
-        const mipmapError = gl.getError();
-        if (mipmapError !== gl.NO_ERROR) {
-            previewTextureMipmap = false;
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-            clearPreviewGlErrors();
-        }
-    }
+    requestPreviewMipmapRebuild({ immediate: zoomLevel < 1 });
     proxyTextureRevision += 1;
     return true;
 }
@@ -3240,10 +3275,8 @@ function applyDustPatchResult(result) {
         return;
     }
     const working = patchUint16FromBase64(result.pixelsBase64 ?? result.pixels_base64);
-    const clean = patchUint16FromBase64(result.cleanPixelsBase64 ?? result.clean_pixels_base64);
     if (!working) return;
     updateDustPixelCopy(proxyPixels, rect, working);
-    updateDustPixelCopy(proxyCleanPixels, rect, clean);
     if (!uploadDustPatch(rect, working)) {
         void reloadDevelopProxy(current_geom, { showLoading: false });
         return;
@@ -3276,6 +3309,7 @@ async function suggestDustSource(spot) {
 }
 
 function enqueueDustCommit(spots, { retry = true } = {}) {
+    const commitRevision = ++dustCommitRevision;
     const targetId = activeId;
     const token = currentImageRequestToken;
     const generation = developOperationRevision;
@@ -3289,9 +3323,11 @@ function enqueueDustCommit(spots, { retry = true } = {}) {
                 generation,
             });
             if (targetId !== activeId || token !== currentImageRequestToken) return result;
-            currentDustSpots = cloneDustSpots(result.spots);
             applyDustPatchResult(result);
-            updateDustPanelState();
+            if (commitRevision === dustCommitRevision) {
+                currentDustSpots = cloneDustSpots(result.spots);
+                updateDustPanelState();
+            }
             requestThumbnailSync();
             return result;
         } catch (error) {
@@ -3564,6 +3600,8 @@ let tex;
 let previewTextureHalfFloat = true;
 let previewTextureLinear = true;
 let previewTextureMipmap = true;
+let previewMipmapDirty = false;
+let previewMipmapTimer = null;
 let previewSamplingQuietAt = 0;
 let previewSamplingRefreshTimer = null;
 const PREVIEW_TEXTURE_CHUNK_BYTES = 4 * 1024 * 1024;
@@ -7059,6 +7097,7 @@ function renderWebGL() {
     if (!webGLContextAvailable() || !activeId) return;
     if (activeWebGLFrameUsesPlaceholder()) return;
     if (!activeProxyIsFull || !proxyPixels || proxyWidth <= 0 || proxyHeight <= 0) return;
+    ensurePreviewMipmapForRender();
     // A bound texture without a committed domain cannot be interpreted: show
     // nothing rather than guessing a decoder for pixels the parse has not
     // claimed yet.
@@ -7600,7 +7639,11 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
         currentPositiveToDisplay = positiveToDisplay;
         currentCameraNativeDisplay = cameraNativeDisplay;
         proxyTextureRevision += 1;
-        proxyCleanPixels = new Uint16Array(pixels);
+        previewMipmapDirty = false;
+        if (previewMipmapTimer !== null) {
+            clearTimeout(previewMipmapTimer);
+            previewMipmapTimer = null;
+        }
         proxyPixels = new Uint16Array(pixels);
         proxyWidth = width;
         proxyHeight = height;
@@ -10888,6 +10931,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
     if ((pendingSelectId ?? activeId) === id && !force) return;
     const myToken = ++currentImageRequestToken;
     pendingSelectId = id;
+    cancelDustGesture();
     const activeFrameMissing = skipSave
         || (Boolean(activeId) && missingFileId === activeId);
     activeFrameKeepsRollAnchorNegative = false;
@@ -10902,6 +10946,8 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
     if (activeId && !activeFrameMissing) {
         try {
             await flushPendingBackendSync();
+            if (myToken !== currentImageRequestToken) return;
+            await dustCommitChain.catch(() => {});
             if (myToken !== currentImageRequestToken) return;
             await geometrySyncChain.catch(() => {});
             if (myToken !== currentImageRequestToken) return;
