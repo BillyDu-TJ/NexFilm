@@ -221,7 +221,7 @@ assert.ok(
 );
 assert.ok(
     applySource.includes("detailStageCache.delete('preview')")
-    && applySource.includes('renderWebGL()'),
+    && applySource.includes('renderWebGL({ skipInstantThumbnail: true, skipHistogram: true })'),
     'the repaired texture must invalidate the Detail preview cache and redraw immediately'
 );
 

@@ -121,7 +121,7 @@ pub enum DustProxyEncoding {
 /// deleting one spot cannot bake a previous repair into the source.
 #[derive(Clone)]
 pub struct DustWorkingProxy {
-    pub clean: ImageBuffer<Rgb<f32>, Vec<f32>>,
+    pub clean: ImageBuffer<Rgb<u16>, Vec<u16>>,
     pub encoding: DustProxyEncoding,
     pub quality_valid: Option<Vec<bool>>,
     pub applied_spots: Vec<DustSpot>,
@@ -129,7 +129,7 @@ pub struct DustWorkingProxy {
 
 impl DustWorkingProxy {
     pub fn new(
-        clean: ImageBuffer<Rgb<f32>, Vec<f32>>,
+        clean: ImageBuffer<Rgb<u16>, Vec<u16>>,
         encoding: DustProxyEncoding,
         quality_valid: Option<Vec<bool>>,
     ) -> Self {
@@ -139,6 +139,71 @@ impl DustWorkingProxy {
             quality_valid,
             applied_spots: Vec::new(),
         }
+    }
+}
+
+pub trait DustImageSource {
+    fn dust_width(&self) -> u32;
+    fn dust_height(&self) -> u32;
+    fn dust_pixel(&self, x: u32, y: u32) -> [f32; 3];
+}
+
+impl DustImageSource for ImageBuffer<Rgb<f32>, Vec<f32>> {
+    fn dust_width(&self) -> u32 {
+        self.width()
+    }
+
+    fn dust_height(&self) -> u32 {
+        self.height()
+    }
+
+    fn dust_pixel(&self, x: u32, y: u32) -> [f32; 3] {
+        self.get_pixel(x, y).0
+    }
+}
+
+impl DustImageSource for DustWorkingProxy {
+    fn dust_width(&self) -> u32 {
+        self.clean.width()
+    }
+
+    fn dust_height(&self) -> u32 {
+        self.clean.height()
+    }
+
+    fn dust_pixel(&self, x: u32, y: u32) -> [f32; 3] {
+        let pixel = self.clean.get_pixel(x, y).0;
+        let decode = |value: u16| -> f32 {
+            let normalized = value as f32 / 65535.0;
+            match self.encoding {
+                DustProxyEncoding::ProPhotoLinear => {
+                    crate::commands::decode_prophoto_transport_sample(normalized)
+                }
+                DustProxyEncoding::LinearSrgbU16 | DustProxyEncoding::RelativeTransmission => {
+                    normalized
+                }
+            }
+        };
+        [decode(pixel[0]), decode(pixel[1]), decode(pixel[2])]
+    }
+}
+
+impl DustImageSource for ImageBuffer<Rgb<u16>, Vec<u16>> {
+    fn dust_width(&self) -> u32 {
+        self.width()
+    }
+
+    fn dust_height(&self) -> u32 {
+        self.height()
+    }
+
+    fn dust_pixel(&self, x: u32, y: u32) -> [f32; 3] {
+        let pixel = self.get_pixel(x, y).0;
+        [
+            pixel[0] as f32 / 65535.0,
+            pixel[1] as f32 / 65535.0,
+            pixel[2] as f32 / 65535.0,
+        ]
     }
 }
 
@@ -292,9 +357,9 @@ fn mask_weight(distance_pixels: f32, radius_pixels: f32, feather_softness: f32) 
     }
 }
 
-fn sample_bilinear(image: &ImageBuffer<Rgb<f32>, Vec<f32>>, x: f32, y: f32) -> [f32; 3] {
-    let width = image.width().max(1);
-    let height = image.height().max(1);
+fn sample_bilinear<S: DustImageSource + ?Sized>(image: &S, x: f32, y: f32) -> [f32; 3] {
+    let width = image.dust_width().max(1);
+    let height = image.dust_height().max(1);
     let x = x.clamp(0.0, width.saturating_sub(1) as f32);
     let y = y.clamp(0.0, height.saturating_sub(1) as f32);
     let x0 = x.floor() as u32;
@@ -303,10 +368,10 @@ fn sample_bilinear(image: &ImageBuffer<Rgb<f32>, Vec<f32>>, x: f32, y: f32) -> [
     let y1 = (y0 + 1).min(height - 1);
     let tx = x - x0 as f32;
     let ty = y - y0 as f32;
-    let p00 = image.get_pixel(x0, y0).0;
-    let p10 = image.get_pixel(x1, y0).0;
-    let p01 = image.get_pixel(x0, y1).0;
-    let p11 = image.get_pixel(x1, y1).0;
+    let p00 = image.dust_pixel(x0, y0);
+    let p10 = image.dust_pixel(x1, y0);
+    let p01 = image.dust_pixel(x0, y1);
+    let p11 = image.dust_pixel(x1, y1);
     let mut out = [0.0; 3];
     for channel in 0..3 {
         let top = p00[channel] + (p10[channel] - p00[channel]) * tx;
@@ -320,9 +385,18 @@ fn luma(rgb: [f32; 3]) -> f32 {
     rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722
 }
 
-fn prepare_spots(image: &ImageBuffer<Rgb<f32>, Vec<f32>>, spots: &[DustSpot]) -> Vec<PreparedSpot> {
-    let width = image.width();
-    let height = image.height();
+const MAX_CHROMA_DELTA: f32 = 0.025;
+
+fn constrain_chroma_delta(delta: [f32; 3]) -> [f32; 3] {
+    let mean = (delta[0] + delta[1] + delta[2]) / 3.0;
+    [
+        mean + (delta[0] - mean).clamp(-MAX_CHROMA_DELTA, MAX_CHROMA_DELTA),
+        mean + (delta[1] - mean).clamp(-MAX_CHROMA_DELTA, MAX_CHROMA_DELTA),
+        mean + (delta[2] - mean).clamp(-MAX_CHROMA_DELTA, MAX_CHROMA_DELTA),
+    ]
+}
+
+fn prepare_spots(width: u32, height: u32, spots: &[DustSpot]) -> Vec<PreparedSpot> {
     let short_edge = width.min(height).max(1) as f32;
     spots
         .iter()
@@ -395,6 +469,7 @@ pub fn dust_spot_affected_rect(width: u32, height: u32, spot: &DustSpot) -> Dust
     }
 }
 
+#[cfg(test)]
 fn full_bounds(width: u32, height: u32, spots: &[DustSpot]) -> DustPixelRect {
     spots.iter().filter(|spot| spot.enabled).fold(
         DustPixelRect {
@@ -407,35 +482,96 @@ fn full_bounds(width: u32, height: u32, spots: &[DustSpot]) -> DustPixelRect {
     )
 }
 
-pub fn dust_spots_dirty_rect(
+fn dust_rects_within_merge_gap(left: DustPixelRect, right: DustPixelRect) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let left_right = left.x as u64 + left.width as u64;
+    let left_bottom = left.y as u64 + left.height as u64;
+    let right_right = right.x as u64 + right.width as u64;
+    let right_bottom = right.y as u64 + right.height as u64;
+    let gap_x = if left_right < right.x as u64 {
+        right.x as u64 - left_right
+    } else if right_right < left.x as u64 {
+        left.x as u64 - right_right
+    } else {
+        0
+    };
+    let gap_y = if left_bottom < right.y as u64 {
+        right.y as u64 - left_bottom
+    } else if right_bottom < left.y as u64 {
+        left.y as u64 - right_bottom
+    } else {
+        0
+    };
+    gap_x <= 8 && gap_y <= 8
+}
+
+/// Compute the compact, mutually separated pixel rectangles affected by added,
+/// removed or edited spots. Only touching (or within 8 px) clusters are merged.
+pub fn dust_spots_dirty_rects(
     width: u32,
     height: u32,
     previous: &[DustSpot],
     next: &[DustSpot],
-) -> DustPixelRect {
+) -> Vec<DustPixelRect> {
     let previous_by_id: std::collections::HashMap<&str, &DustSpot> = previous
         .iter()
         .map(|spot| (spot.id.as_str(), spot))
         .collect();
     let next_by_id: std::collections::HashMap<&str, &DustSpot> =
         next.iter().map(|spot| (spot.id.as_str(), spot)).collect();
-    let mut dirty = DustPixelRect {
-        x: 0,
-        y: 0,
-        width: 0,
-        height: 0,
-    };
+    let mut dirty = Vec::new();
     for spot in previous {
-        if previous_by_id.get(spot.id.as_str()) != next_by_id.get(spot.id.as_str()) {
-            dirty = dirty.union(dust_spot_affected_rect(width, height, spot));
+        if spot.enabled && previous_by_id.get(spot.id.as_str()) != next_by_id.get(spot.id.as_str())
+        {
+            dirty.push(dust_spot_affected_rect(width, height, spot));
         }
     }
     for spot in next {
-        if previous_by_id.get(spot.id.as_str()) != next_by_id.get(spot.id.as_str()) {
-            dirty = dirty.union(dust_spot_affected_rect(width, height, spot));
+        if spot.enabled && previous_by_id.get(spot.id.as_str()) != next_by_id.get(spot.id.as_str())
+        {
+            dirty.push(dust_spot_affected_rect(width, height, spot));
         }
     }
-    dirty
+    let mut merged: Vec<DustPixelRect> = Vec::with_capacity(dirty.len());
+    for rect in dirty {
+        if rect.is_empty() {
+            continue;
+        }
+        let mut current = rect;
+        let mut index = 0;
+        while index < merged.len() {
+            if dust_rects_within_merge_gap(current, merged[index]) {
+                current = current.union(merged.swap_remove(index));
+                index = 0;
+            } else {
+                index += 1;
+            }
+        }
+        merged.push(current);
+    }
+    merged.sort_by_key(|rect| (rect.y, rect.x, rect.height, rect.width));
+    merged
+}
+
+pub fn dust_spots_dirty_rect(
+    width: u32,
+    height: u32,
+    previous: &[DustSpot],
+    next: &[DustSpot],
+) -> DustPixelRect {
+    dust_spots_dirty_rects(width, height, previous, next)
+        .into_iter()
+        .fold(
+            DustPixelRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            DustPixelRect::union,
+        )
 }
 
 fn clip_rect(width: u32, height: u32, rect: DustPixelRect) -> DustPixelRect {
@@ -459,8 +595,8 @@ fn clip_rect(width: u32, height: u32, rect: DustPixelRect) -> DustPixelRect {
 
 /// Sample a clean view whose top-left corner is `origin` in full-image
 /// coordinates. The view is either the full proxy or a rect-sized patch.
-fn sample_clean_view(
-    clean: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+fn sample_clean_view<S: DustImageSource + ?Sized>(
+    clean: &S,
     origin: [u32; 2],
     global_x: f32,
     global_y: f32,
@@ -506,15 +642,15 @@ fn prepared_spot_bounds(width: u32, height: u32, spot: &PreparedSpot) -> DustPix
     )
 }
 
-fn apply_clone_spot(
+fn apply_clone_spot<S: DustImageSource + ?Sized>(
     patch: &mut ImageBuffer<Rgb<f32>, Vec<f32>>,
-    clean: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    clean: &S,
     clean_origin: [u32; 2],
     patch_rect: DustPixelRect,
     spot: &PreparedSpot,
 ) {
-    let width = clean.width().max(1);
-    let height = clean.height().max(1);
+    let width = clean.dust_width().max(1);
+    let height = clean.dust_height().max(1);
     let bounds = prepared_spot_bounds(width, height, spot);
     if bounds.is_empty() || !bounds.intersects(patch_rect) {
         return;
@@ -1097,11 +1233,14 @@ fn criminisi_search_source(
         let mut scan_x = scan_min_x;
         while scan_x <= scan_max_x {
             if level.source_valid[scan_y as usize * level.width + scan_x as usize] {
-                let threshold = if coarse.len() < 4 {
+                let mut threshold = if coarse.len() < 4 {
                     f32::INFINITY
                 } else {
                     coarse.last().map_or(f32::INFINITY, |entry| entry.1)
                 };
+                if coarse.len() == 4 && best_distance.is_finite() {
+                    threshold = threshold.min(best_distance * 2.5);
+                }
                 let distance = criminisi_block_distance(
                     level,
                     exemplar,
@@ -1127,9 +1266,18 @@ fn criminisi_search_source(
         scan_y += step;
     }
     let probe_source = best_source;
-    for (candidate, _) in coarse {
-        for dy in -step..=step {
-            for dx in -step..=step {
+    let half_step = (step / 2).max(1);
+    let mut candidates: Vec<[i32; 2]> = coarse.into_iter().map(|entry| entry.0).collect();
+    if let Some(probe) = probe_source {
+        candidates.push(probe);
+    }
+    for candidate in candidates {
+        let mut local_source = None;
+        let mut local_distance = f32::INFINITY;
+        let mut dy = -step;
+        while dy <= step {
+            let mut dx = -step;
+            while dx <= step {
                 criminisi_offer(
                     level,
                     exemplar,
@@ -1139,27 +1287,36 @@ fn criminisi_search_source(
                     candidate[0] + dx,
                     candidate[1] + dy,
                     1,
-                    &mut best_source,
-                    &mut best_distance,
+                    &mut local_source,
+                    &mut local_distance,
                 );
+                dx += half_step;
             }
+            dy += half_step;
         }
-    }
-    if let Some(probe) = probe_source {
-        for dy in -step..=step {
-            for dx in -step..=step {
-                criminisi_offer(
-                    level,
-                    exemplar,
-                    x,
-                    y,
-                    &target_gradients,
-                    probe[0] + dx,
-                    probe[1] + dy,
-                    1,
-                    &mut best_source,
-                    &mut best_distance,
-                );
+        if let Some(local) = local_source {
+            let best_offset = [local[0] - candidate[0], local[1] - candidate[1]];
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let offset_x = (best_offset[0] + dx).clamp(-step, step);
+                    let offset_y = (best_offset[1] + dy).clamp(-step, step);
+                    criminisi_offer(
+                        level,
+                        exemplar,
+                        x,
+                        y,
+                        &target_gradients,
+                        candidate[0] + offset_x,
+                        candidate[1] + offset_y,
+                        1,
+                        &mut local_source,
+                        &mut local_distance,
+                    );
+                }
+            }
+            if local_distance < best_distance {
+                best_source = local_source;
+                best_distance = local_distance;
             }
         }
     }
@@ -1273,8 +1430,7 @@ fn criminisi_harmonic_fill(level: &CriminisiLevel, exemplar: &mut [[f32; 3]], it
 fn criminisi_boundary_align(level: &CriminisiLevel, exemplar: &mut [[f32; 3]]) {
     let width = level.width;
     let height = level.height;
-    let mut sum = [0.0f64; 3];
-    let mut count = 0u64;
+    let mut samples: Vec<[f32; 3]> = Vec::new();
     for y in 0..height {
         for x in 0..width {
             let index = y * width + x;
@@ -1294,17 +1450,59 @@ fn criminisi_boundary_align(level: &CriminisiLevel, exemplar: &mut [[f32; 3]]) {
                 if level.hole[qindex] {
                     continue;
                 }
-                for channel in 0..3 {
-                    sum[channel] += (exemplar[qindex][channel] - exemplar[index][channel]) as f64;
+                let delta: [f32; 3] = std::array::from_fn(|channel| {
+                    exemplar[qindex][channel] - exemplar[index][channel]
+                });
+                if delta.iter().all(|value| value.is_finite()) {
+                    samples.push(delta);
                 }
-                count += 1;
             }
         }
     }
-    if count == 0 {
+    if samples.is_empty() {
         return;
     }
-    let offset: [f32; 3] = std::array::from_fn(|channel| (sum[channel] / count as f64) as f32);
+
+    // A handful of uncovered dust pixels on the brush edge can carry a huge
+    // brightness or colour step. Weight boundary differences by their
+    // deviation from the per-channel median trend so those outliers cannot
+    // pull the whole patch.
+    let medians: [f32; 3] = std::array::from_fn(|channel| {
+        let mut values: Vec<f32> = samples.iter().map(|delta| delta[channel]).collect();
+        values.sort_unstable_by(f32::total_cmp);
+        median_sorted(&values)
+    });
+    let channel_deviation = |delta: &[f32; 3]| {
+        (0..3)
+            .map(|channel| (delta[channel] - medians[channel]).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let mut deviations: Vec<f32> = samples.iter().map(channel_deviation).collect();
+    deviations.sort_unstable_by(f32::total_cmp);
+    let mad = median_sorted(&deviations);
+    let cutoff = (mad * 2.5).max(0.02);
+    let mut sum = [0.0f64; 3];
+    let mut weight_sum = 0.0f64;
+    for delta in &samples {
+        let deviation = channel_deviation(delta);
+        if deviation > cutoff * 8.0 {
+            continue;
+        }
+        let weight = if deviation <= cutoff {
+            1.0
+        } else {
+            cutoff / deviation
+        } as f64;
+        for channel in 0..3 {
+            sum[channel] += delta[channel] as f64 * weight;
+        }
+        weight_sum += weight;
+    }
+    if weight_sum <= 1.0e-9 {
+        return;
+    }
+    let raw_offset: [f32; 3] = std::array::from_fn(|channel| (sum[channel] / weight_sum) as f32);
+    let offset = constrain_chroma_delta(raw_offset);
     for index in 0..exemplar.len() {
         if !level.hole[index] {
             continue;
@@ -1312,6 +1510,18 @@ fn criminisi_boundary_align(level: &CriminisiLevel, exemplar: &mut [[f32; 3]]) {
         for channel in 0..3 {
             exemplar[index][channel] += offset[channel];
         }
+    }
+}
+
+fn median_sorted(values: &[f32]) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let middle = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[middle]
+    } else {
+        (values[middle - 1] + values[middle]) * 0.5
     }
 }
 
@@ -1398,6 +1608,7 @@ fn criminisi_poisson_fuse(level: &CriminisiLevel, exemplar: &mut [[f32; 3]]) -> 
             right_hand_side[index][channel] =
                 (divergence[channel] - laplacian[channel]).clamp(-0.12, 0.12);
         }
+        right_hand_side[index] = constrain_chroma_delta(right_hand_side[index]);
     }
 
     // Solve for a zero-at-the-boundary correction field. Solving for the
@@ -1449,8 +1660,9 @@ fn criminisi_poisson_fuse(level: &CriminisiLevel, exemplar: &mut [[f32; 3]]) -> 
         return false;
     }
     for &index in red_indices.iter().chain(black_indices.iter()) {
+        let delta = constrain_chroma_delta(correction[index].map(|value| value.clamp(-0.20, 0.20)));
         for channel in 0..3 {
-            exemplar[index][channel] += correction[index][channel].clamp(-0.20, 0.20);
+            exemplar[index][channel] += delta[channel];
         }
     }
     true
@@ -1485,6 +1697,9 @@ fn criminisi_harmonic_seam_fuse(level: &CriminisiLevel, exemplar: &mut [[f32; 3]
                 if level.hole[qindex] {
                     continue;
                 }
+                if (content_luma(exemplar[qindex]) - content_luma(exemplar[index])).abs() > 0.35 {
+                    continue;
+                }
                 for channel in 0..3 {
                     sum[channel] += exemplar[qindex][channel] - exemplar[index][channel];
                 }
@@ -1492,9 +1707,9 @@ fn criminisi_harmonic_seam_fuse(level: &CriminisiLevel, exemplar: &mut [[f32; 3]
             }
             if count > 0 {
                 boundary[index] = true;
-                for channel in 0..3 {
-                    correction[index][channel] = sum[channel] / count as f32;
-                }
+                let delta: [f32; 3] =
+                    std::array::from_fn(|channel| (sum[channel] / count as f32).clamp(-0.16, 0.16));
+                correction[index] = constrain_chroma_delta(delta);
             }
         }
     }
@@ -1536,8 +1751,9 @@ fn criminisi_harmonic_seam_fuse(level: &CriminisiLevel, exemplar: &mut [[f32; 3]
         if !level.hole[index] {
             continue;
         }
+        let delta = constrain_chroma_delta(correction[index].map(|value| value.clamp(-0.16, 0.16)));
         for channel in 0..3 {
-            exemplar[index][channel] += correction[index][channel].clamp(-0.25, 0.25);
+            exemplar[index][channel] += delta[channel];
         }
     }
 }
@@ -1624,7 +1840,9 @@ fn criminisi_align_flat_blocks(level: &CriminisiLevel, exemplar: &mut [[f32; 3]]
             if weight_sum <= 1.0e-6 {
                 continue;
             }
-            let delta: [f32; 3] = std::array::from_fn(|channel| (sum[channel] / weight_sum) * 0.6);
+            let delta: [f32; 3] = constrain_chroma_delta(std::array::from_fn(|channel| {
+                (sum[channel] / weight_sum) * 0.6
+            }));
             for &index in pixels {
                 for channel in 0..3 {
                     exemplar[index][channel] += delta[channel];
@@ -1636,20 +1854,30 @@ fn criminisi_align_flat_blocks(level: &CriminisiLevel, exemplar: &mut [[f32; 3]]
 
 fn apply_content_aware_heal_spot(
     patch: &mut ImageBuffer<Rgb<f32>, Vec<f32>>,
-    clean: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    clean: &impl DustImageSource,
     patch_rect: DustPixelRect,
     spot: &PreparedSpot,
 ) {
-    let image_width = clean.width().max(1);
-    let image_height = clean.height().max(1);
+    let image_width = clean.dust_width().max(1);
+    let image_height = clean.dust_height().max(1);
     let target_bounds = prepared_spot_bounds(image_width, image_height, spot);
     if target_bounds.is_empty() || !target_bounds.intersects(patch_rect) {
         return;
     }
-    let patch_half = (spot.outer_radius * 0.45).clamp(4.0, 10.0).round() as i32;
+    let large_hole = spot.outer_radius > 24.0;
+    // Feather-only growth of a medium hole must not enlarge the synthesis
+    // kernel enough to bleed nearby structure into an adjacent region.
+    let patch_radius = if large_hole {
+        spot.radius
+    } else {
+        spot.outer_radius
+    };
+    let patch_half = (patch_radius * 0.45)
+        .clamp(4.0, if large_hole { 14.0 } else { 10.0 })
+        .round() as i32;
     let margin = (spot.outer_radius * 3.5)
         .max(patch_half as f32 * 4.5)
-        .clamp(48.0, 180.0)
+        .clamp(48.0, if large_hole { 128.0 } else { 180.0 })
         .ceil() as u32;
     let left = target_bounds.x.saturating_sub(margin);
     let top = target_bounds.y.saturating_sub(margin);
@@ -1685,7 +1913,7 @@ fn apply_content_aware_heal_spot(
             {
                 *patch.get_pixel(global_x - patch_rect.x, global_y - patch_rect.y)
             } else {
-                *clean.get_pixel(global_x, global_y)
+                Rgb(clean.dust_pixel(global_x, global_y))
             };
             let index = y as usize * width + x as usize;
             for channel in 0..3 {
@@ -1860,7 +2088,7 @@ fn apply_content_aware_heal_spot(
 
 fn apply_heal_spot(
     patch: &mut ImageBuffer<Rgb<f32>, Vec<f32>>,
-    clean: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    clean: &impl DustImageSource,
     clean_origin: [u32; 2],
     patch_rect: DustPixelRect,
     spot: &PreparedSpot,
@@ -1874,13 +2102,13 @@ fn apply_heal_spot(
 
 fn apply_manual_heal_spot(
     patch: &mut ImageBuffer<Rgb<f32>, Vec<f32>>,
-    clean: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    clean: &impl DustImageSource,
     clean_origin: [u32; 2],
     patch_rect: DustPixelRect,
     spot: &PreparedSpot,
 ) {
-    let width = clean.width().max(1);
-    let height = clean.height().max(1);
+    let width = clean.dust_width().max(1);
+    let height = clean.dust_height().max(1);
     let bounds = prepared_spot_bounds(width, height, spot);
     if bounds.is_empty() || !bounds.intersects(patch_rect) {
         return;
@@ -1921,7 +2149,7 @@ fn apply_manual_heal_spot(
                 || x + 1 == bounds.width
                 || y + 1 == bounds.height;
             if fixed[index] {
-                let pixel = clean.get_pixel(global_x, global_y).0;
+                let pixel = clean.dust_pixel(global_x, global_y);
                 for channel in 0..3 {
                     boundary_sum[channel] += dust_log(pixel[channel]) as f64;
                 }
@@ -2013,7 +2241,7 @@ fn apply_manual_heal_spot(
                 let global_x = bounds.x + x;
                 let global_y = bounds.y + y;
                 if fixed[index] {
-                    values[index] = dust_log(clean.get_pixel(global_x, global_y).0[channel]);
+                    values[index] = dust_log(clean.dust_pixel(global_x, global_y)[channel]);
                 } else {
                     values[index] = source_values[index][channel] - source_mean[channel]
                         + boundary_mean[channel];
@@ -2063,12 +2291,14 @@ fn apply_manual_heal_spot(
 
 /// Render a dirty rectangle from the clean source. Only the requested patch is
 /// allocated; the full proxy is never cloned.
-pub fn render_dust_patch(
-    clean: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+pub(crate) fn render_dust_patch_from_source(
+    clean: &impl DustImageSource,
     spots: &[DustSpot],
     rect: DustPixelRect,
 ) -> (ImageBuffer<Rgb<f32>, Vec<f32>>, DustPixelRect) {
-    let clipped = clip_rect(clean.width(), clean.height(), rect);
+    let width = clean.dust_width();
+    let height = clean.dust_height();
+    let clipped = clip_rect(width, height, rect);
     if clipped.is_empty() {
         return (
             ImageBuffer::<Rgb<f32>, Vec<f32>>::new(0, 0),
@@ -2083,12 +2313,12 @@ pub fn render_dust_patch(
     let mut patch = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(clipped.width, clipped.height);
     for y in 0..clipped.height {
         for x in 0..clipped.width {
-            *patch.get_pixel_mut(x, y) = *clean.get_pixel(clipped.x + x, clipped.y + y);
+            *patch.get_pixel_mut(x, y) = Rgb(clean.dust_pixel(clipped.x + x, clipped.y + y));
         }
     }
-    let prepared = prepare_spots(clean, spots);
+    let prepared = prepare_spots(width, height, spots);
     for spot in &prepared {
-        let bounds = prepared_spot_bounds(clean.width(), clean.height(), spot);
+        let bounds = prepared_spot_bounds(width, height, spot);
         if !bounds.intersects(clipped) {
             continue;
         }
@@ -2098,6 +2328,14 @@ pub fn render_dust_patch(
         }
     }
     (patch, clipped)
+}
+
+pub fn render_dust_patch(
+    clean: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    spots: &[DustSpot],
+    rect: DustPixelRect,
+) -> (ImageBuffer<Rgb<f32>, Vec<f32>>, DustPixelRect) {
+    render_dust_patch_from_source(clean, spots, rect)
 }
 
 fn copy_patch_into_target(
@@ -2117,16 +2355,22 @@ pub fn apply_dust_spots_f32(
     image: &mut ImageBuffer<Rgb<f32>, Vec<f32>>,
     spots: &[DustSpot],
 ) -> DustPixelRect {
-    let bounds = full_bounds(image.width(), image.height(), spots);
-    if bounds.is_empty() {
-        return bounds;
+    let mut applied = DustPixelRect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+    let dirty_rects = dust_spots_dirty_rects(image.width(), image.height(), &[], spots);
+    for dirty in dirty_rects {
+        let (patch, rect) = render_dust_patch(image, spots, dirty);
+        if rect.is_empty() {
+            continue;
+        }
+        copy_patch_into_target(image, &patch, rect);
+        applied = applied.union(rect);
     }
-    let (patch, rect) = render_dust_patch(image, spots, bounds);
-    if rect.is_empty() {
-        return rect;
-    }
-    copy_patch_into_target(image, &patch, rect);
-    rect
+    applied
 }
 
 /// Recompute a dirty region against the read-only clean source. Only a
@@ -2159,30 +2403,29 @@ pub fn apply_dust_spots_u16(
 ) -> DustPixelRect {
     let width = image.width();
     let height = image.height();
-    let bounds = full_bounds(width, height, spots);
-    if bounds.is_empty() {
-        return bounds;
-    }
-    let mut f32_image = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(width, height);
-    for (target, source) in f32_image
-        .as_mut()
-        .chunks_exact_mut(3)
-        .zip(image.as_raw().chunks_exact(3))
-    {
-        target[0] = source[0] as f32 / 65535.0;
-        target[1] = source[1] as f32 / 65535.0;
-        target[2] = source[2] as f32 / 65535.0;
-    }
-    let applied = apply_dust_spots_f32(&mut f32_image, spots);
-    for y in applied.y..applied.y + applied.height {
-        for x in applied.x..applied.x + applied.width {
-            let pixel = f32_image.get_pixel(x, y).0;
-            *image.get_pixel_mut(x, y) = Rgb([
-                (pixel[0].clamp(0.0, 1.0) * 65535.0).round() as u16,
-                (pixel[1].clamp(0.0, 1.0) * 65535.0).round() as u16,
-                (pixel[2].clamp(0.0, 1.0) * 65535.0).round() as u16,
-            ]);
+    let mut applied = DustPixelRect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+    let dirty_rects = dust_spots_dirty_rects(width, height, &[], spots);
+    for dirty in dirty_rects {
+        let (patch, rect) = render_dust_patch_from_source(image, spots, dirty);
+        if rect.is_empty() {
+            continue;
         }
+        for y in 0..rect.height {
+            for x in 0..rect.width {
+                let pixel = patch.get_pixel(x, y).0;
+                *image.get_pixel_mut(rect.x + x, rect.y + y) = Rgb([
+                    (pixel[0].clamp(0.0, 1.0) * 65535.0).round() as u16,
+                    (pixel[1].clamp(0.0, 1.0) * 65535.0).round() as u16,
+                    (pixel[2].clamp(0.0, 1.0) * 65535.0).round() as u16,
+                ]);
+            }
+        }
+        applied = applied.union(rect);
     }
     applied
 }
@@ -2210,17 +2453,18 @@ struct DustSampleAccumulator {
 }
 
 impl DustSampleAccumulator {
-    fn push(&mut self, image: &ImageBuffer<Rgb<f32>, Vec<f32>>, x: u32, y: u32) {
-        let width = image.width().max(1);
-        let height = image.height().max(1);
-        let value = luma(image.get_pixel(x, y).0);
+    fn push<S: DustImageSource + ?Sized>(&mut self, image: &S, x: u32, y: u32) {
+        let width = image.dust_width().max(1);
+        let height = image.dust_height().max(1);
+        let pixel = image.dust_pixel(x, y);
+        let value = luma(pixel);
         self.luma.push(value);
-        self.chroma_red.push(image.get_pixel(x, y).0[0] - value);
-        self.chroma_blue.push(image.get_pixel(x, y).0[2] - value);
-        let left = luma(image.get_pixel(x.saturating_sub(1), y).0);
-        let right = luma(image.get_pixel((x + 1).min(width - 1), y).0);
-        let up = luma(image.get_pixel(x, y.saturating_sub(1)).0);
-        let down = luma(image.get_pixel(x, (y + 1).min(height - 1)).0);
+        self.chroma_red.push(pixel[0] - value);
+        self.chroma_blue.push(pixel[2] - value);
+        let left = luma(image.dust_pixel(x.saturating_sub(1), y));
+        let right = luma(image.dust_pixel((x + 1).min(width - 1), y));
+        let up = luma(image.dust_pixel(x, y.saturating_sub(1)));
+        let down = luma(image.dust_pixel(x, (y + 1).min(height - 1)));
         let gradient = ((right - left).abs() + (down - up).abs()) * 0.5;
         self.gradients.push(gradient);
         self.gradient_sum += gradient as f64;
@@ -2267,15 +2511,15 @@ impl DustSampleAccumulator {
     }
 }
 
-fn accumulate_patch_disc(
+fn accumulate_patch_disc<S: DustImageSource + ?Sized>(
     accumulator: &mut DustSampleAccumulator,
-    image: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    image: &S,
     center_x: f32,
     center_y: f32,
     radius: f32,
 ) -> bool {
-    let width = image.width() as f32;
-    let height = image.height() as f32;
+    let width = image.dust_width() as f32;
+    let height = image.dust_height() as f32;
     let radius = radius.max(2.0);
     if center_x - radius < 0.0
         || center_y - radius < 0.0
@@ -2348,13 +2592,13 @@ fn sample_path_positions(
     samples
 }
 
-fn candidate_patch_statistics(
-    image: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+fn candidate_patch_statistics<S: DustImageSource + ?Sized>(
+    image: &S,
     points: &[[f32; 2]],
     radius_pixels: f32,
 ) -> Option<DustPatchStatistics> {
-    let width = image.width();
-    let height = image.height();
+    let width = image.dust_width();
+    let height = image.dust_height();
     let samples = if points.len() <= 1 {
         vec![points[0]]
     } else {
@@ -2375,14 +2619,14 @@ fn candidate_patch_statistics(
     accumulator.finish()
 }
 
-fn ring_patch_statistics(
-    image: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+fn ring_patch_statistics<S: DustImageSource + ?Sized>(
+    image: &S,
     points: &[[f32; 2]],
     inner_radius: f32,
     outer_radius: f32,
 ) -> Option<DustPatchStatistics> {
-    let width = image.width().max(1);
-    let height = image.height().max(1);
+    let width = image.dust_width().max(1);
+    let height = image.dust_height().max(1);
     let mut minimum_x = f32::INFINITY;
     let mut minimum_y = f32::INFINITY;
     let mut maximum_x = f32::NEG_INFINITY;
@@ -2474,12 +2718,12 @@ fn path_is_clear_of_source(
 /// Search a nearby clean patch with the same low-frequency level and grain as
 /// the clean ring around the defect. The returned offset is `source_uv -
 /// target_uv`.
-pub fn suggest_dust_source(image: &ImageBuffer<Rgb<f32>, Vec<f32>>, spot: &DustSpot) -> [f32; 2] {
-    if image.width() < 4 || image.height() < 4 || spot.points.is_empty() {
+pub fn suggest_dust_source<S: DustImageSource + ?Sized>(image: &S, spot: &DustSpot) -> [f32; 2] {
+    if image.dust_width() < 4 || image.dust_height() < 4 || spot.points.is_empty() {
         return [0.0, 0.0];
     }
-    let width = image.width();
-    let height = image.height();
+    let width = image.dust_width();
+    let height = image.dust_height();
     let short_edge = width.min(height).max(1) as f32;
     let points: Vec<[f32; 2]> = if spot.kind == DustSpotKind::Spot {
         vec![spot.points[0]]
@@ -2920,6 +3164,118 @@ mod tests {
     }
 
     #[test]
+    fn phase4a_six_k_incremental_dust_strokes_stay_compact_and_match_full_apply() {
+        let width = 6000u32;
+        let height = 4000u32;
+        let mut clean = ImageBuffer::from_pixel(width, height, Rgb([0.32f32, 0.30, 0.27]));
+        let mut spots = Vec::with_capacity(20);
+        for index in 0..20u32 {
+            let column = index % 5;
+            let row = index / 5;
+            let x = 0.10 + column as f32 * 0.20;
+            let y = 0.14 + row as f32 * 0.24;
+            let center_x = (x * width as f32).round() as u32;
+            let center_y = (y * height as f32).round() as u32;
+            for offset_y in -18i32..=18 {
+                for offset_x in -18i32..=18 {
+                    let px = (center_x as i32 + offset_x).clamp(0, width as i32 - 1) as u32;
+                    let py = (center_y as i32 + offset_y).clamp(0, height as i32 - 1) as u32;
+                    let ripple = ((offset_x * 7 + offset_y * 11) & 31) as f32 / 992.0;
+                    clean.put_pixel(px, py, Rgb([0.62 + ripple, 0.54 + ripple, 0.46 + ripple]));
+                }
+            }
+            spots.push(DustSpot {
+                id: format!("six-k-spot-{index}"),
+                kind: DustSpotKind::Spot,
+                mode: DustSpotMode::Clone,
+                source: DustSpotSource::Manual,
+                points: vec![[x, y]],
+                radius: 12.0 / height as f32,
+                feather: 0.35,
+                opacity: 1.0,
+                source_offset: [0.008, 0.006],
+                enabled: true,
+            });
+        }
+
+        let dirty = dust_spots_dirty_rects(width, height, &[], &spots);
+        assert_eq!(
+            dirty.len(),
+            20,
+            "widely scattered spots must stay separate instead of forming one frame-sized rect"
+        );
+        for rect in &dirty {
+            let area = rect.width as u64 * rect.height as u64;
+            assert!(
+                rect.width < 200 && rect.height < 200 && area < 80_000,
+                "dirty cluster is not compact: {rect:?}"
+            );
+        }
+
+        let mut incremental = clean.clone();
+        let mut applied_spots: Vec<DustSpot> = Vec::with_capacity(20);
+        let mut timings = [0.0f64; 20];
+        let mut areas = [0u64; 20];
+        for (index, spot) in spots.iter().enumerate() {
+            applied_spots.push(spot.clone());
+            let started = std::time::Instant::now();
+            let dirty =
+                dust_spots_dirty_rects(width, height, &applied_spots[..index], &applied_spots);
+            assert_eq!(
+                dirty.len(),
+                1,
+                "each incremental stroke must touch exactly its own cluster"
+            );
+            let (patch, rect) = render_dust_patch(&clean, &applied_spots, dirty[0]);
+            assert_eq!(rect, dirty[0]);
+            copy_patch_into_target(&mut incremental, &patch, rect);
+            timings[index] = started.elapsed().as_secs_f64() * 1000.0;
+            areas[index] = rect.width as u64 * rect.height as u64;
+        }
+
+        let mut full = clean;
+        let full_rect = apply_dust_spots_f32(&mut full, &spots);
+        assert!(!full_rect.is_empty());
+        assert!(
+            incremental.as_raw() == full.as_raw(),
+            "20 incremental cluster repairs must match one full application pixel-for-pixel"
+        );
+
+        let first_average = timings[..5].iter().sum::<f64>() / 5.0;
+        let last_average = timings[15..].iter().sum::<f64>() / 5.0;
+        eprintln!(
+            "[Phase 4A incremental 6K] stroke_1={:.3}ms area={} stroke_5={:.3}ms area={} stroke_10={:.3}ms area={} stroke_20={:.3}ms area={} first_avg={:.3}ms last_avg={:.3}ms clusters={}",
+            timings[0],
+            areas[0],
+            timings[4],
+            areas[4],
+            timings[9],
+            areas[9],
+            timings[19],
+            areas[19],
+            first_average,
+            last_average,
+            dirty.len(),
+        );
+        assert!(
+            areas[19] <= areas[0].saturating_mul(2).saturating_add(64),
+            "the 20th patch area grew with history: first={} last={}",
+            areas[0],
+            areas[19]
+        );
+        assert!(
+            last_average <= first_average * 3.0 + 5.0,
+            "per-stroke cost grew with history: first_avg={first_average:.3}ms last_avg={last_average:.3}ms"
+        );
+        let limit_ms = if cfg!(debug_assertions) { 1000.0 } else { 50.0 };
+        assert!(
+            timings[19] < limit_ms,
+            "the 20th 6K stroke took {:.3} ms (limit {limit_ms} ms)",
+            timings[19]
+        );
+    }
+
+    #[test]
     fn source_search_stays_inside_the_frame() {
         let image = textured_image(80, 60);
         let mut edge = spot(vec![[0.01, 0.01]], 0.08);
@@ -3269,6 +3625,72 @@ mod tests {
         assert!(
             left < 0.28 && right > 0.42 && crossing_gradient > 0.18,
             "the repaired edge lost its two-sided structure: left={left}, right={right}, gradient={crossing_gradient}"
+        );
+    }
+
+    #[test]
+    fn phase4a_colored_negative_keeps_chroma_bounded_with_edge_dust_outliers() {
+        let width = 128u32;
+        let height = 128u32;
+        let clean = ImageBuffer::from_fn(width, height, |x, y| {
+            let structure = 0.84 + 0.24 * x as f32 / width as f32 + 0.12 * y as f32 / height as f32;
+            Rgb([0.20 * structure, 0.07 * structure, 0.018 * structure])
+        });
+        let mut dirty = clean.clone();
+        let center = [64.0f32, 64.0f32];
+        for y in 45..83u32 {
+            for x in 45..83u32 {
+                if (x as f32 + 0.5 - center[0]).hypot(y as f32 + 0.5 - center[1]) < 8.0 {
+                    dirty.put_pixel(x, y, Rgb([0.62, 0.58, 0.54]));
+                }
+            }
+        }
+        // Two uncovered, strongly coloured dust pixels sit directly outside
+        // the brush mask and touch its boundary.
+        for (x, y) in [(80u32, 64u32), (64u32, 80u32)] {
+            dirty.put_pixel(x, y, Rgb([1.6, 0.005, 0.02]));
+        }
+        let spot = heal_spot_without_source(
+            vec![[center[0] / width as f32, center[1] / height as f32]],
+            10.0 / height as f32,
+        );
+        let mut healed = dirty;
+        apply_dust_spots_f32(&mut healed, &[spot]);
+
+        let mut maximum_chroma_error = 0.0f32;
+        let mut total_chroma_error = 0.0f32;
+        let mut count = 0.0f32;
+        for y in 0..height {
+            for x in 0..width {
+                let distance = (x as f32 + 0.5 - center[0]).hypot(y as f32 + 0.5 - center[1]);
+                if distance >= 8.0 {
+                    continue;
+                }
+                let clean_pixel = clean.get_pixel(x, y).0;
+                let healed_pixel = healed.get_pixel(x, y).0;
+                let clean_mean = (clean_pixel[0] + clean_pixel[1] + clean_pixel[2]) / 3.0;
+                let healed_mean = (healed_pixel[0] + healed_pixel[1] + healed_pixel[2]) / 3.0;
+                for channel in 0..3 {
+                    let error = ((healed_pixel[channel] - healed_mean)
+                        - (clean_pixel[channel] - clean_mean))
+                        .abs();
+                    maximum_chroma_error = maximum_chroma_error.max(error);
+                    total_chroma_error += error;
+                }
+                count += 3.0;
+            }
+        }
+        let mean_chroma_error = total_chroma_error / count.max(1.0);
+        eprintln!(
+            "[dust metric] colored-negative criminisi chroma max={maximum_chroma_error:.6} mean={mean_chroma_error:.6}"
+        );
+        assert!(
+            maximum_chroma_error < 0.07,
+            "edge dust introduced a coloured patch: max chroma error {maximum_chroma_error}"
+        );
+        assert!(
+            mean_chroma_error < 0.035,
+            "edge dust biased the repaired chroma: mean chroma error {mean_chroma_error}"
         );
     }
 

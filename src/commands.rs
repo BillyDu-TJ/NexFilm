@@ -3661,7 +3661,7 @@ fn encode_prophoto_transport_sample(value: f32) -> f32 {
     }
 }
 
-fn decode_prophoto_transport_sample(encoded_norm: f32) -> f32 {
+pub(crate) fn decode_prophoto_transport_sample(encoded_norm: f32) -> f32 {
     if encoded_norm < PROPHOTO_TRANSPORT_ZERO_SPLIT {
         encoded_norm / PROPHOTO_TRANSPORT_ZERO_SPLIT - 1.0
     } else {
@@ -3947,22 +3947,6 @@ fn relative_transmission_to_transport_proxy(
             }
         });
     transport
-}
-
-fn linear_srgb_u16_to_dust_f32(
-    source: &ImageBuffer<Rgb<u16>, Vec<u16>>,
-) -> ImageBuffer<Rgb<f32>, Vec<f32>> {
-    let mut converted = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(source.width(), source.height());
-    converted
-        .as_mut()
-        .par_chunks_exact_mut(3)
-        .zip(source.as_raw().par_chunks_exact(3))
-        .for_each(|(target, pixel)| {
-            for channel in 0..3 {
-                target[channel] = pixel[channel] as f32 / 65535.0;
-            }
-        });
-    converted
 }
 
 fn dust_transport_sample(encoding: DustProxyEncoding, value: f32) -> u16 {
@@ -12295,6 +12279,7 @@ pub async fn switch_active_image(
 
     ensure_current_development_generation(&epoch, generation)?;
     *state.active_id.write().map_err(|e| e.to_string())? = Some(id.clone());
+    retain_active_dust_work_proxy(&state, &id);
     Ok(ActiveImageState {
         params: item.params.clone(),
         geom: item.geom.clone(),
@@ -12311,6 +12296,99 @@ pub async fn switch_active_image(
     })
 }
 
+struct PreparedProxy {
+    transport: ImageBuffer<Rgb<u16>, Vec<u16>>,
+    prophoto_estimate: Option<ImageBuffer<Rgb<f32>, Vec<f32>>>,
+    capture_corrected: Option<CaptureCorrectedProxyData>,
+    fallback_reason: Option<String>,
+    input_domain: InputDomainRecord,
+    /// Camera -> sRGB matrix of a camera-native working buffer.
+    camera_to_display: Option<[f32; 9]>,
+    working_basis: WorkingBasis,
+}
+
+fn retain_active_dust_work_proxy(state: &EngineState, active_id: &str) {
+    state.dust_work_proxies.retain(|key, _| key == active_id);
+}
+
+fn apply_dust_spots_to_prepared_proxy(
+    prepared: &mut PreparedProxy,
+    dust_clean: &DustWorkingProxy,
+    previous: &[DustSpot],
+    next: &[DustSpot],
+) {
+    if previous == next {
+        return;
+    }
+    let dimensions = dust_clean.clean.dimensions();
+    let dirty_rects =
+        crate::dust_removal::dust_spots_dirty_rects(dimensions.0, dimensions.1, previous, next);
+    for dirty in dirty_rects {
+        let (patch, rect) =
+            crate::dust_removal::render_dust_patch_from_source(dust_clean, next, dirty);
+        if rect.is_empty() {
+            continue;
+        }
+        match dust_clean.encoding {
+            DustProxyEncoding::ProPhotoLinear => {
+                if let Some(estimate) = prepared.prophoto_estimate.as_mut() {
+                    if estimate.dimensions() == dimensions {
+                        copy_f32_region(&patch, estimate, rect);
+                    }
+                }
+            }
+            DustProxyEncoding::RelativeTransmission => {
+                if let Some(capture) = prepared.capture_corrected.as_mut() {
+                    if capture.image.dimensions() == dimensions {
+                        copy_f32_region(&patch, &mut capture.image, rect);
+                    }
+                }
+            }
+            DustProxyEncoding::LinearSrgbU16 => {}
+        }
+        if prepared.transport.dimensions() == dimensions {
+            update_transport_region(&mut prepared.transport, &patch, dust_clean.encoding, rect);
+        }
+    }
+}
+
+fn reconcile_retained_dust_proxy(
+    item: &FilmItem,
+    prepared: &mut PreparedProxy,
+    mut dust_clean: Option<DustWorkingProxy>,
+    applied_spots: &mut Vec<DustSpot>,
+    encoding: DustProxyEncoding,
+) -> Option<DustWorkingProxy> {
+    let latest_spots = item.params.dust_spots.clone();
+    if latest_spots != *applied_spots {
+        if dust_clean.is_none() && !latest_spots.is_empty() {
+            let quality_valid = prepared
+                .capture_corrected
+                .as_ref()
+                .map(|capture| capture.quality.valid.clone());
+            dust_clean = Some(DustWorkingProxy::new(
+                prepared.transport.clone(),
+                encoding,
+                quality_valid,
+            ));
+        }
+        if let Some(clean) = dust_clean.as_mut() {
+            apply_dust_spots_to_prepared_proxy(prepared, clean, applied_spots, &latest_spots);
+            clean.applied_spots = latest_spots.clone();
+        }
+        *applied_spots = latest_spots;
+    }
+    if let Some(clean) = dust_clean.as_mut() {
+        clean.applied_spots = item.params.dust_spots.clone();
+    }
+    *applied_spots = item.params.dust_spots.clone();
+    if item.params.dust_spots.is_empty() {
+        None
+    } else {
+        dust_clean
+    }
+}
+
 #[tauri::command]
 pub async fn prepare_proxy(
     id: String,
@@ -12323,12 +12401,12 @@ pub async fn prepare_proxy(
         file_path,
         roll_id,
         source_region,
-        dust_spots,
         current_long_edge,
         initial_persisted_state,
         cached_resolution_key,
         has_prophoto_estimate,
         has_capture_corrected,
+        dust_spots_empty,
         analysis_geometry,
         previous_runtime_state,
         previous_runtime_frame_base,
@@ -12348,12 +12426,12 @@ pub async fn prepare_proxy(
             item.file_path.clone(),
             item.roll_id.clone(),
             item.params.source_region.clone(),
-            item.params.dust_spots.clone(),
             current_long_edge,
             item.pipeline_state.clone(),
             item.runtime_pipeline_key.clone(),
             item.prophoto_estimate_proxy.is_some(),
             item.relative_transmission_proxy.is_some(),
+            item.params.dust_spots.is_empty(),
             item.geom.clone(),
             item.effective_pipeline_state().clone(),
             item.runtime_frame_base,
@@ -12440,10 +12518,13 @@ pub async fn prepare_proxy(
         }
         _ => true,
     };
+    let active_frame_has_dust_source = dust_spots_empty
+        || read_lock(&state.active_id).as_deref() != Some(id.as_str())
+        || state.dust_work_proxies.contains_key(&id);
     if current_long_edge >= target_long_edge
         && cached_resolution_key.as_deref() == Some(initial_resolution_key.as_str())
         && auxiliary_ready
-        && state.dust_work_proxies.contains_key(&id)
+        && active_frame_has_dust_source
     {
         // The proxy is already the one this frame renders: a base inherited
         // from another frame can still be replaced on it right here.
@@ -12487,17 +12568,6 @@ pub async fn prepare_proxy(
     } else {
         None
     };
-
-    struct PreparedProxy {
-        transport: ImageBuffer<Rgb<u16>, Vec<u16>>,
-        prophoto_estimate: Option<ImageBuffer<Rgb<f32>, Vec<f32>>>,
-        capture_corrected: Option<CaptureCorrectedProxyData>,
-        fallback_reason: Option<String>,
-        input_domain: InputDomainRecord,
-        /// Camera -> sRGB matrix of a camera-native working buffer.
-        camera_to_display: Option<[f32; 9]>,
-        working_basis: WorkingBasis,
-    }
 
     let decode_path = file_path.clone();
     let resolved_input_domain = input_domain.clone();
@@ -12692,56 +12762,26 @@ pub async fn prepare_proxy(
         }
     }
 
+    let mut applied_spots = read_lock(&item_arc).params.dust_spots.clone();
     let dust_encoding = resolve_dust_proxy_encoding(
         prepared.capture_corrected.is_some(),
         prepared.prophoto_estimate.is_some(),
         use_smart_auto_compatibility_proxy,
         contract,
     );
-    let mut dust_clean = if let Some(estimate) = prepared.prophoto_estimate.as_ref() {
-        DustWorkingProxy::new(estimate.clone(), dust_encoding, None)
-    } else if let Some(capture) = prepared.capture_corrected.as_ref() {
-        DustWorkingProxy::new(
-            capture.image.clone(),
-            dust_encoding,
-            Some(capture.quality.valid.clone()),
-        )
+    let mut dust_clean = if applied_spots.is_empty() {
+        None
     } else {
-        DustWorkingProxy::new(
-            linear_srgb_u16_to_dust_f32(&prepared.transport),
-            dust_encoding,
-            None,
-        )
+        let quality_valid = prepared
+            .capture_corrected
+            .as_ref()
+            .map(|capture| capture.quality.valid.clone());
+        let mut clean =
+            DustWorkingProxy::new(prepared.transport.clone(), dust_encoding, quality_valid);
+        apply_dust_spots_to_prepared_proxy(&mut prepared, &clean, &[], &applied_spots);
+        clean.applied_spots = applied_spots.clone();
+        Some(clean)
     };
-    // A compatibility proxy carries a ProPhoto estimate for analysis but its
-    // WebGL texture is still the legacy u16 transport. Keep the clean buffer in
-    // the domain the dirty patch is actually uploaded in.
-    if dust_encoding == DustProxyEncoding::LinearSrgbU16 {
-        dust_clean.clean = linear_srgb_u16_to_dust_f32(&prepared.transport);
-    }
-    if !dust_spots.is_empty() {
-        match dust_encoding {
-            DustProxyEncoding::ProPhotoLinear => {
-                if let Some(estimate) = prepared.prophoto_estimate.as_mut() {
-                    crate::dust_removal::apply_dust_spots_f32(estimate, &dust_spots);
-                    prepared.transport = prophoto_estimate_to_transport_proxy(estimate);
-                }
-            }
-            DustProxyEncoding::RelativeTransmission => {
-                if let Some(capture) = prepared.capture_corrected.as_mut() {
-                    crate::dust_removal::apply_dust_spots_f32(&mut capture.image, &dust_spots);
-                    prepared.transport = relative_transmission_to_transport_proxy(capture);
-                }
-            }
-            DustProxyEncoding::LinearSrgbU16 => {
-                crate::dust_removal::apply_dust_spots_u16(&mut prepared.transport, &dust_spots);
-            }
-        }
-    }
-    dust_clean.applied_spots = dust_spots.clone();
-    state
-        .dust_work_proxies
-        .insert(id.clone(), Arc::new(RwLock::new(Some(dust_clean))));
 
     let final_resolution = if let Some(reason) = prepared.fallback_reason.clone() {
         resolve_image_pipeline(&persisted_state, roll, &profiles, &file_path, Some(reason))
@@ -12887,7 +12927,18 @@ pub async fn prepare_proxy(
             }
             _ => false,
         };
-        if loaded_long_edge > retained_long_edge || resolution_changed || missing_auxiliary {
+        let replace_proxy =
+            loaded_long_edge > retained_long_edge || resolution_changed || missing_auxiliary;
+        if replace_proxy || dust_clean.is_some() || !item.params.dust_spots.is_empty() {
+            dust_clean = reconcile_retained_dust_proxy(
+                &item,
+                &mut prepared,
+                dust_clean,
+                &mut applied_spots,
+                dust_encoding,
+            );
+        }
+        if replace_proxy {
             item.original_proxy = None;
             item.proxy_image = Some(prepared.transport);
             item.prophoto_estimate_proxy = prepared.prophoto_estimate;
@@ -12898,6 +12949,24 @@ pub async fn prepare_proxy(
             item.relative_transmission_quality =
                 prepared.capture_corrected.map(|data| data.quality);
             item.pristine_proxy = None;
+        }
+        if read_lock(&state.active_id).as_deref() == Some(id.as_str()) {
+            retain_active_dust_work_proxy(&state, &id);
+            if let Some(dust_clean) = dust_clean {
+                if let Some(proxy_arc) = state
+                    .dust_work_proxies
+                    .get(&id)
+                    .map(|entry| entry.value().clone())
+                {
+                    *write_lock(&proxy_arc) = Some(dust_clean);
+                } else {
+                    state
+                        .dust_work_proxies
+                        .insert(id.clone(), Arc::new(RwLock::new(Some(dust_clean))));
+                }
+            } else if item.params.dust_spots.is_empty() {
+                state.dust_work_proxies.remove(&id);
+            }
         }
         item.runtime_frame_base = reconciled.frame_base;
         item.runtime_frame_highlight = reconciled.frame_highlight;
@@ -14556,9 +14625,14 @@ pub async fn set_thumbnail_data(
     let epoch = claim_development_generation(&state, &id, generation)?;
     let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
     tokio::task::spawn_blocking(move || {
+        let frame_id = {
+            let item = read_lock(&item_arc);
+            ensure_current_development_generation(&epoch, generation)?;
+            item.id.clone()
+        };
+        persist_rendered_thumbnail(&frame_id, &thumbnail)?;
         let mut item = write_lock(&item_arc);
         ensure_current_development_generation(&epoch, generation)?;
-        persist_rendered_thumbnail(&item.id, &thumbnail)?;
         item.rendered_thumbnail_base64 = Some(thumbnail);
         Ok(())
     })
@@ -15670,7 +15744,7 @@ fn enqueue_dust_spots_persist(frame_id: &str, params: &TuningParams) {
 
 /// Synchronous flush used by tests and any read that must observe the newest
 /// committed dust state.
-fn flush_dust_spots_persist_queue() {
+pub fn flush_dust_spots_persist_queue() {
     if let Some(queue) = DUST_PERSIST_QUEUE.get() {
         queue.flush();
     }
@@ -15678,13 +15752,82 @@ fn flush_dust_spots_persist_queue() {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DustPatchResult {
+pub struct DustPatchTile {
     pub rect: DustPixelRect,
+    pub pixels_base64: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DustPatchResult {
     pub proxy_width: u32,
     pub proxy_height: u32,
-    pub pixels_base64: String,
-    pub clean_pixels_base64: String,
+    pub patches: Vec<DustPatchTile>,
     pub spots: Vec<DustSpot>,
+}
+
+type RenderedDustPatch = (ImageBuffer<Rgb<f32>, Vec<f32>>, DustPixelRect);
+
+fn render_dust_patches_from_source<S: crate::dust_removal::DustImageSource>(
+    source: &S,
+    spots: &[DustSpot],
+    dirty_rects: Vec<DustPixelRect>,
+) -> Vec<RenderedDustPatch> {
+    let mut rendered = Vec::with_capacity(dirty_rects.len());
+    for dirty in dirty_rects {
+        let (patch, rect) =
+            crate::dust_removal::render_dust_patch_from_source(source, spots, dirty);
+        if !rect.is_empty() {
+            rendered.push((patch, rect));
+        }
+    }
+    rendered
+}
+
+fn render_added_dust_patches_from_working(
+    item: &FilmItem,
+    encoding: DustProxyEncoding,
+    width: u32,
+    height: u32,
+    added_spots: &[DustSpot],
+) -> Option<Vec<RenderedDustPatch>> {
+    let dimensions = (width, height);
+    let dirty_rects = crate::dust_removal::dust_spots_dirty_rects(width, height, &[], added_spots);
+    match encoding {
+        DustProxyEncoding::ProPhotoLinear => {
+            let source = item.prophoto_estimate_proxy.as_ref()?;
+            if source.dimensions() != dimensions {
+                return None;
+            }
+            Some(render_dust_patches_from_source(
+                source,
+                added_spots,
+                dirty_rects,
+            ))
+        }
+        DustProxyEncoding::RelativeTransmission => {
+            let source = item.relative_transmission_proxy.as_ref()?;
+            if source.dimensions() != dimensions {
+                return None;
+            }
+            Some(render_dust_patches_from_source(
+                source,
+                added_spots,
+                dirty_rects,
+            ))
+        }
+        DustProxyEncoding::LinearSrgbU16 => {
+            let source = item.proxy_image.as_ref()?;
+            if source.dimensions() != dimensions {
+                return None;
+            }
+            Some(render_dust_patches_from_source(
+                source,
+                added_spots,
+                dirty_rects,
+            ))
+        }
+    }
 }
 
 fn apply_dust_spots_to_working_proxy(
@@ -15694,29 +15837,29 @@ fn apply_dust_spots_to_working_proxy(
 ) -> Result<DustPatchResult, String> {
     let spots = crate::dust_removal::sanitize_dust_spots(spots);
     let previous = proxy.applied_spots.clone();
-    let dirty = crate::dust_removal::dust_spots_dirty_rect(
-        proxy.clean.width(),
-        proxy.clean.height(),
-        &previous,
-        &spots,
-    );
-    let (patch, rect) = if dirty.is_empty() {
-        (
-            ImageBuffer::<Rgb<f32>, Vec<f32>>::new(0, 0),
-            DustPixelRect {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            },
-        )
-    } else {
-        crate::dust_removal::render_dust_patch(&proxy.clean, &spots, dirty)
-    };
     let encoding = proxy.encoding;
-    if !rect.is_empty() {
+    let width = proxy.clean.width();
+    let height = proxy.clean.height();
+    let pure_append = spots.len() > previous.len() && spots[..previous.len()] == previous;
+    let rendered = if pure_append {
+        let added_spots = &spots[previous.len()..];
+        match render_added_dust_patches_from_working(item, encoding, width, height, added_spots) {
+            Some(rendered) => rendered,
+            None => {
+                let dirty_rects =
+                    crate::dust_removal::dust_spots_dirty_rects(width, height, &previous, &spots);
+                render_dust_patches_from_source(proxy, &spots, dirty_rects)
+            }
+        }
+    } else {
+        let dirty_rects =
+            crate::dust_removal::dust_spots_dirty_rects(width, height, &previous, &spots);
+        render_dust_patches_from_source(proxy, &spots, dirty_rects)
+    };
+    let mut patches = Vec::with_capacity(rendered.len());
+    for (patch, rect) in rendered {
         if let Some(image) = item.proxy_image.as_mut() {
-            if image.dimensions() == (proxy.clean.width(), proxy.clean.height()) {
+            if image.dimensions() == (width, height) {
                 update_transport_region(image, &patch, encoding, rect);
             }
         }
@@ -15725,44 +15868,106 @@ fn apply_dust_spots_to_working_proxy(
             DustProxyEncoding::ProPhotoLinear | DustProxyEncoding::RelativeTransmission
         ) {
             if let Some(image) = item.prophoto_estimate_proxy.as_mut() {
-                if image.dimensions() == (proxy.clean.width(), proxy.clean.height()) {
+                if image.dimensions() == (width, height) {
                     copy_f32_region(&patch, image, rect);
                 }
             }
             if let Some(image) = item.relative_transmission_proxy.as_mut() {
-                if image.dimensions() == (proxy.clean.width(), proxy.clean.height()) {
+                if image.dimensions() == (width, height) {
                     copy_f32_region(&patch, image, rect);
                 }
             }
         }
+        let bytes = encode_dust_patch_pixels(
+            &patch,
+            encoding,
+            proxy.quality_valid.as_deref(),
+            width,
+            rect,
+        );
+        patches.push(DustPatchTile {
+            rect,
+            pixels_base64: general_purpose::STANDARD.encode(bytes),
+        });
     }
     item.params.dust_spots = spots.clone();
     item.rendered_thumbnail_base64 = None;
     proxy.applied_spots = spots.clone();
-    let bytes = if rect.is_empty() {
-        Vec::new()
-    } else {
-        encode_dust_patch_pixels(
-            &patch,
-            encoding,
-            proxy.quality_valid.as_deref(),
-            proxy.clean.width(),
-            rect,
-        )
-    };
     Ok(DustPatchResult {
-        rect,
-        proxy_width: proxy.clean.width(),
-        proxy_height: proxy.clean.height(),
-        pixels_base64: general_purpose::STANDARD.encode(bytes),
-        clean_pixels_base64: String::new(),
+        proxy_width: width,
+        proxy_height: height,
+        patches,
         spots,
     })
 }
 
-/// Commit the full spot array and return only the union of the affected
-/// rectangles as linearly encoded RGBA16 texels. `ui/main.js` uploads this
-/// patch with `texSubImage2D` and then regenerates mipmaps.
+fn dust_proxy_encoding_for_item(item: &FilmItem) -> DustProxyEncoding {
+    let effective = item.effective_pipeline_state();
+    let contract = effective.contract;
+    let use_compatibility_proxy = contract == ProcessingContract::SmartAutoProPhotoV11
+        && is_smart_auto_compatibility(effective);
+    resolve_dust_proxy_encoding(
+        item.relative_transmission_proxy.is_some(),
+        item.prophoto_estimate_proxy.is_some(),
+        use_compatibility_proxy,
+        contract,
+    )
+}
+
+fn get_or_create_dust_working_proxy(
+    state: &EngineState,
+    id: &str,
+    item_arc: &Arc<RwLock<FilmItem>>,
+) -> Option<Arc<RwLock<Option<DustWorkingProxy>>>> {
+    if let Some(existing) = state
+        .dust_work_proxies
+        .get(id)
+        .map(|entry| entry.value().clone())
+    {
+        if existing.read().ok().is_some_and(|guard| guard.is_some()) {
+            return Some(existing);
+        }
+    }
+    let (clean, encoding, quality_valid) = {
+        let item = read_lock(item_arc);
+        if !item.params.dust_spots.is_empty() {
+            return None;
+        }
+        let clean = item.proxy_image.as_ref()?.clone();
+        let encoding = dust_proxy_encoding_for_item(&item);
+        let quality_valid = if encoding == DustProxyEncoding::RelativeTransmission {
+            item.relative_transmission_quality
+                .as_ref()
+                .map(|quality| quality.valid.clone())
+        } else {
+            None
+        };
+        (clean, encoding, quality_valid)
+    };
+    let proxy = DustWorkingProxy::new(clean, encoding, quality_valid);
+    if let Some(existing) = state
+        .dust_work_proxies
+        .get(id)
+        .map(|entry| entry.value().clone())
+    {
+        {
+            let mut guard = write_lock(&existing);
+            if guard.is_none() {
+                *guard = Some(proxy);
+            }
+        }
+        return Some(existing);
+    }
+    let proxy_arc = Arc::new(RwLock::new(Some(proxy)));
+    state
+        .dust_work_proxies
+        .insert(id.to_string(), proxy_arc.clone());
+    Some(proxy_arc)
+}
+
+/// Commit the full spot array and return only compact affected clusters as
+/// linearly encoded RGBA16 texels. `ui/main.js` uploads each cluster with
+/// `texSubImage2D` and then refreshes mipmaps once.
 #[tauri::command]
 pub async fn set_dust_spots(
     id: String,
@@ -15772,10 +15977,7 @@ pub async fn set_dust_spots(
 ) -> Result<DustPatchResult, String> {
     let epoch = claim_development_generation(&state, &id, generation)?;
     let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
-    let proxy_arc = state
-        .dust_work_proxies
-        .get(&id)
-        .map(|entry| entry.value().clone())
+    let proxy_arc = get_or_create_dust_working_proxy(&state, &id, &item_arc)
         .ok_or_else(|| "DUST_PROXY_NOT_READY".to_string())?;
     tokio::task::spawn_blocking(move || {
         let mut item = write_lock(&item_arc);
@@ -15798,11 +16000,8 @@ pub async fn suggest_dust_source(
     spot: DustSpot,
     state: State<'_, EngineState>,
 ) -> Result<[f32; 2], String> {
-    let _ = state.items.get(&id).ok_or("Image ID not found")?;
-    let proxy_arc = state
-        .dust_work_proxies
-        .get(&id)
-        .map(|entry| entry.value().clone())
+    let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
+    let proxy_arc = get_or_create_dust_working_proxy(&state, &id, &item_arc)
         .ok_or_else(|| "DUST_PROXY_NOT_READY".to_string())?;
     tokio::task::spawn_blocking(move || {
         let proxy_guard = read_lock(&proxy_arc);
@@ -15815,10 +16014,7 @@ pub async fn suggest_dust_source(
         else {
             return Ok([0.0, 0.0]);
         };
-        Ok(crate::dust_removal::suggest_dust_source(
-            &proxy.clean,
-            &spot,
-        ))
+        Ok(crate::dust_removal::suggest_dust_source(proxy, &spot))
     })
     .await
     .map_err(|error| format!("Dust source worker failed: {error}"))?
@@ -44077,7 +44273,8 @@ mod dust_persistence_tests {
         });
         let mut item = dust_test_item();
         item.proxy_image = Some(clean_u16.clone());
-        let mut proxy = DustWorkingProxy::new(clean_f32, DustProxyEncoding::LinearSrgbU16, None);
+        let mut proxy =
+            DustWorkingProxy::new(clean_u16.clone(), DustProxyEncoding::LinearSrgbU16, None);
         let spot = DustSpot {
             id: "undo-spot".to_string(),
             kind: DustSpotKind::Spot,
@@ -44093,7 +44290,8 @@ mod dust_persistence_tests {
 
         let first =
             apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &[spot.clone()]).unwrap();
-        assert!(!first.rect.is_empty());
+        assert_eq!(first.patches.len(), 1);
+        assert!(!first.patches[0].rect.is_empty());
         assert_eq!(proxy.applied_spots, vec![spot.clone()]);
         assert_ne!(
             item.proxy_image.as_ref().unwrap(),
@@ -44106,12 +44304,14 @@ mod dust_persistence_tests {
         // dirty rect and the canvas keeps the old repair.
         item.params.dust_spots.clear();
         let restored = apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &[]).unwrap();
-        assert!(!restored.rect.is_empty());
+        assert_eq!(restored.patches.len(), 1);
+        let restored_rect = restored.patches[0].rect;
+        assert!(!restored_rect.is_empty());
         assert!(proxy.applied_spots.is_empty());
         assert!(item.params.dust_spots.is_empty());
         let proxy_image = item.proxy_image.as_ref().unwrap();
-        for y in restored.rect.y..restored.rect.y + restored.rect.height {
-            for x in restored.rect.x..restored.rect.x + restored.rect.width {
+        for y in restored_rect.y..restored_rect.y + restored_rect.height {
+            for x in restored_rect.x..restored_rect.x + restored_rect.width {
                 assert_eq!(
                     proxy_image.get_pixel(x, y),
                     clean_u16.get_pixel(x, y),
@@ -44119,6 +44319,385 @@ mod dust_persistence_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn working_proxy_returns_separate_compact_patches_for_disjoint_spots() {
+        let width = 320u32;
+        let height = 240u32;
+        let clean_f32 = ImageBuffer::from_fn(width, height, |x, y| {
+            let value = 0.24 + x as f32 / width as f32 * 0.12 + y as f32 / height as f32 * 0.08;
+            Rgb([value, value * 0.93, value * 0.85])
+        });
+        let clean_u16 = ImageBuffer::from_fn(width, height, |x, y| {
+            let pixel = clean_f32.get_pixel(x, y).0;
+            Rgb([
+                dust_transport_sample(DustProxyEncoding::LinearSrgbU16, pixel[0]),
+                dust_transport_sample(DustProxyEncoding::LinearSrgbU16, pixel[1]),
+                dust_transport_sample(DustProxyEncoding::LinearSrgbU16, pixel[2]),
+            ])
+        });
+        let mut item = dust_test_item();
+        item.proxy_image = Some(clean_u16.clone());
+        let mut proxy =
+            DustWorkingProxy::new(clean_u16.clone(), DustProxyEncoding::LinearSrgbU16, None);
+        let left = sample_spot("left", 0.18);
+        let right = sample_spot("right", 0.82);
+        let result = apply_dust_spots_to_working_proxy(
+            &mut item,
+            &mut proxy,
+            &[left.clone(), right.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            result.patches.len(),
+            2,
+            "disjoint spots must return two compact uploads"
+        );
+        for tile in &result.patches {
+            let area = tile.rect.width as u64 * tile.rect.height as u64;
+            assert!(
+                tile.rect.width < 100 && tile.rect.height < 100 && area < 10_000,
+                "a single spot patch grew beyond its local cluster: {:?}",
+                tile.rect
+            );
+        }
+        let mut expected = clean_u16;
+        crate::dust_removal::apply_dust_spots_u16(&mut expected, &[left, right]);
+        let actual = item.proxy_image.as_ref().unwrap();
+        let maximum_difference = actual
+            .as_raw()
+            .iter()
+            .zip(expected.as_raw())
+            .map(|(left, right)| left.abs_diff(*right))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            maximum_difference <= 1,
+            "incremental working-proxy pixels drifted from the full u16 repair: max_difference={maximum_difference}"
+        );
+    }
+
+    #[test]
+    fn phase4a_thirty_append_strokes_stay_constant_and_undo_restores_twenty_ninths() {
+        let width = 6000u32;
+        let height = 4000u32;
+        let clean_u16 = ImageBuffer::from_fn(width, height, |x, y| {
+            let ripple = (((x / 7 + y / 11 + ((x * 3) ^ (y * 5))) & 63) as u16) * 64;
+            let base = 12000 + ripple;
+            Rgb([base + 2000, base + 700, base])
+        });
+
+        let mut item = dust_test_item();
+        item.proxy_image = Some(clean_u16.clone());
+        let mut proxy =
+            DustWorkingProxy::new(clean_u16.clone(), DustProxyEncoding::LinearSrgbU16, None);
+        let mut spots = Vec::with_capacity(30);
+        let mut first_ms = f64::INFINITY;
+        let mut last_ms = f64::INFINITY;
+        let mut first_area = 0u64;
+        let mut last_area = 0u64;
+
+        let build_spot = |index: usize| -> DustSpot {
+            let (center_x, center_y) = if index < 20 {
+                let column = index % 5;
+                let row = index / 5;
+                (
+                    width as f32 * (0.36 + column as f32 * 0.095),
+                    height as f32 * (0.18 + row as f32 * 0.19),
+                )
+            } else {
+                let clustered = index - 20;
+                let column = clustered % 5;
+                let row = clustered / 5;
+                (1500.0 + column as f32 * 6.0, 1200.0 + row as f32 * 6.0)
+            };
+            DustSpot {
+                id: format!("append-{index}"),
+                kind: DustSpotKind::Spot,
+                mode: DustSpotMode::Clone,
+                source: DustSpotSource::Manual,
+                points: vec![[center_x / width as f32, center_y / height as f32]],
+                radius: 64.0 / height as f32,
+                feather: 0.0,
+                opacity: 1.0,
+                source_offset: [0.05, 0.03],
+                enabled: true,
+            }
+        };
+
+        // Measure the first stroke from the empty state repeatedly so scheduler
+        // noise cannot dominate the comparison, then leave the frame empty.
+        let first_only = [build_spot(0)];
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let result =
+                apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &first_only).unwrap();
+            first_ms = first_ms.min(started.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(result.patches.len(), 1);
+            first_area = result.patches[0].rect.width as u64 * result.patches[0].rect.height as u64;
+            apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &[]).unwrap();
+        }
+        assert_eq!(item.proxy_image.as_ref().unwrap(), &clean_u16);
+
+        for index in 0..29 {
+            spots.push(build_spot(index));
+            let result = apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &spots).unwrap();
+            assert_eq!(result.patches.len(), 1, "stroke {index} must stay compact");
+        }
+        let before_last = item.proxy_image.clone().unwrap();
+        spots.push(build_spot(29));
+
+        // The 30th stroke overlaps nine earlier cluster spots. Reapply/undo it
+        // three times and keep the best sample while checking every undo.
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let result = apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &spots).unwrap();
+            last_ms = last_ms.min(started.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(
+                result.patches.len(),
+                1,
+                "the 30th stroke must only upload its own compact dirty cluster"
+            );
+            last_area = result.patches[0].rect.width as u64 * result.patches[0].rect.height as u64;
+            assert_eq!(proxy.applied_spots.len(), 30);
+
+            let undo_spots = &spots[..29];
+            let undone =
+                apply_dust_spots_to_working_proxy(&mut item, &mut proxy, undo_spots).unwrap();
+            assert_eq!(undone.patches.len(), 1);
+            let actual = item.proxy_image.as_ref().unwrap();
+            let mut maximum_difference = 0u16;
+            let mut mismatch_count = 0usize;
+            let mut first_mismatch = None;
+            for (index, (actual_value, expected_value)) in
+                actual.as_raw().iter().zip(before_last.as_raw()).enumerate()
+            {
+                let difference = actual_value.abs_diff(*expected_value);
+                if difference > 0 {
+                    mismatch_count += 1;
+                    if first_mismatch.is_none() {
+                        let pixel = index / 3;
+                        first_mismatch = Some((
+                            pixel as u32 % width,
+                            pixel as u32 / width,
+                            index % 3,
+                            *actual_value,
+                            *expected_value,
+                        ));
+                    }
+                    maximum_difference = maximum_difference.max(difference);
+                }
+            }
+            assert!(
+                maximum_difference <= 1,
+                "undoing the 30th spot must restore the 29-spot state: max={maximum_difference} count={mismatch_count} first={first_mismatch:?}"
+            );
+            assert_eq!(proxy.applied_spots.len(), 29);
+        }
+        eprintln!(
+            "[Phase 4A append 6K] stroke_1={first_ms:.3}ms area={first_area} stroke_30={last_ms:.3}ms area={last_area}"
+        );
+        assert!(
+            last_area <= first_area.saturating_mul(2).saturating_add(64),
+            "the 30th dirty cluster grew with the overlapping history: first={first_area} last={last_area}"
+        );
+        assert!(
+            last_ms <= first_ms * 5.0 + 3.0,
+            "the 30th stroke expanded with overlap history: first={first_ms:.3}ms last={last_ms:.3}ms"
+        );
+    }
+
+    #[test]
+    fn append_fast_path_samples_the_repaired_working_image() {
+        let width = 96u32;
+        let height = 80u32;
+        let clean = ImageBuffer::from_fn(width, height, |x, y| {
+            let ripple = (((x * 7 + y * 13) & 31) as u16) * 128;
+            Rgb([14000 + ripple, 12000 + ripple, 10000 + ripple])
+        });
+        let first_center = [48.0f32, 40.0];
+        let second_center = [58.0f32, 40.0];
+        assert_ne!(clean.get_pixel(48, 40), clean.get_pixel(72, 48));
+
+        let first = DustSpot {
+            id: "working-source-first".to_string(),
+            kind: DustSpotKind::Spot,
+            mode: DustSpotMode::Clone,
+            source: DustSpotSource::Manual,
+            points: vec![[
+                first_center[0] / width as f32,
+                first_center[1] / height as f32,
+            ]],
+            radius: 8.0 / height as f32,
+            feather: 0.0,
+            opacity: 1.0,
+            source_offset: [24.0 / width as f32, 8.0 / height as f32],
+            enabled: true,
+        };
+        let second = DustSpot {
+            id: "working-source-second".to_string(),
+            kind: DustSpotKind::Spot,
+            mode: DustSpotMode::Clone,
+            source: DustSpotSource::Manual,
+            points: vec![[
+                second_center[0] / width as f32,
+                second_center[1] / height as f32,
+            ]],
+            radius: 8.0 / height as f32,
+            feather: 0.0,
+            opacity: 1.0,
+            source_offset: [(first_center[0] - second_center[0]) / width as f32, 0.0],
+            enabled: true,
+        };
+        let mut item = dust_test_item();
+        item.proxy_image = Some(clean);
+        let mut proxy = DustWorkingProxy::new(
+            item.proxy_image.clone().unwrap(),
+            DustProxyEncoding::LinearSrgbU16,
+            None,
+        );
+        apply_dust_spots_to_working_proxy(&mut item, &mut proxy, std::slice::from_ref(&first))
+            .unwrap();
+        let repaired_source = *item.proxy_image.as_ref().unwrap().get_pixel(48, 40);
+        let result =
+            apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &[first, second]).unwrap();
+        assert_eq!(result.patches.len(), 1);
+        assert_eq!(
+            *item.proxy_image.as_ref().unwrap().get_pixel(58, 40),
+            repaired_source,
+            "pure append must copy from the already repaired working image for adjacent strokes"
+        );
+    }
+
+    #[test]
+    fn dust_work_proxies_keep_only_the_active_frame_and_lazy_create_for_empty_spots() {
+        let clean = ImageBuffer::from_pixel(24, 18, Rgb([18000u16, 16000, 14000]));
+        let state = EngineState::new();
+
+        let mut empty_item = dust_test_item();
+        empty_item.id = "lazy-frame".to_string();
+        empty_item.proxy_image = Some(clean.clone());
+        let empty_arc = Arc::new(RwLock::new(empty_item));
+        state
+            .items
+            .insert("lazy-frame".to_string(), empty_arc.clone());
+
+        let mut history_item = dust_test_item();
+        history_item.id = "history-frame".to_string();
+        history_item.proxy_image = Some(clean.clone());
+        history_item.params.dust_spots = vec![sample_spot("history", 0.5)];
+        let history_arc = Arc::new(RwLock::new(history_item));
+        state
+            .items
+            .insert("history-frame".to_string(), history_arc.clone());
+
+        assert!(
+            get_or_create_dust_working_proxy(&state, "history-frame", &history_arc).is_none(),
+            "frames with historical spots must be prepared with a real clean source"
+        );
+        let lazy_arc = get_or_create_dust_working_proxy(&state, "lazy-frame", &empty_arc)
+            .expect("empty-dust frame should lazily create a working proxy");
+        {
+            let guard = write_lock(&lazy_arc);
+            let proxy = guard.as_ref().expect("lazy working proxy");
+            assert_eq!(proxy.clean, clean);
+            assert!(proxy.applied_spots.is_empty());
+            assert_eq!(proxy.encoding, DustProxyEncoding::LinearSrgbU16);
+        }
+
+        let other_arc = Arc::new(RwLock::new(Some(DustWorkingProxy::new(
+            clean,
+            DustProxyEncoding::LinearSrgbU16,
+            None,
+        ))));
+        state
+            .dust_work_proxies
+            .insert("other-frame".to_string(), other_arc);
+        retain_active_dust_work_proxy(&state, "lazy-frame");
+        assert!(state.dust_work_proxies.contains_key("lazy-frame"));
+        assert!(
+            !state.dust_work_proxies.contains_key("other-frame"),
+            "switching frames must release inactive working proxies"
+        );
+        assert_eq!(state.dust_work_proxies.len(), 1);
+
+        let source = include_str!("commands.rs");
+        let switch_start = source
+            .find("pub async fn switch_active_image(")
+            .expect("switch_active_image is missing");
+        let switch_end = source[switch_start..]
+            .find("pub async fn prepare_proxy(")
+            .map(|offset| switch_start + offset)
+            .expect("prepare_proxy is missing");
+        assert!(
+            source[switch_start..switch_end].contains("retain_active_dust_work_proxy(&state, &id)")
+        );
+    }
+
+    #[test]
+    fn prepare_proxy_retained_upgrade_keeps_spots_added_during_decode() {
+        let width = 160u32;
+        let height = 120u32;
+        let clean_f32 = ImageBuffer::from_fn(width, height, |x, y| {
+            let ripple = ((x * 13 + y * 17) % 23) as f32 / 2300.0;
+            let value = 0.30 + x as f32 / width as f32 * 0.16 + ripple;
+            Rgb([value, value * 0.94, value * 0.86])
+        });
+        let clean_u16 = ImageBuffer::from_fn(width, height, |x, y| {
+            let pixel = clean_f32.get_pixel(x, y).0;
+            Rgb([
+                dust_transport_sample(DustProxyEncoding::LinearSrgbU16, pixel[0]),
+                dust_transport_sample(DustProxyEncoding::LinearSrgbU16, pixel[1]),
+                dust_transport_sample(DustProxyEncoding::LinearSrgbU16, pixel[2]),
+            ])
+        });
+        let mut prepared = PreparedProxy {
+            transport: clean_u16.clone(),
+            prophoto_estimate: None,
+            capture_corrected: None,
+            fallback_reason: None,
+            input_domain: resolve_input_domain("dust-upgrade.tif", None),
+            camera_to_display: None,
+            working_basis: WorkingBasis::ProPhotoEstimate,
+        };
+        let mut dust_clean =
+            DustWorkingProxy::new(clean_u16.clone(), DustProxyEncoding::LinearSrgbU16, None);
+        let old_spot = sample_spot("decoded-before", 0.24);
+        let late_spot = sample_spot("painted-during-decode", 0.76);
+        let mut applied_spots = vec![old_spot.clone()];
+        apply_dust_spots_to_prepared_proxy(&mut prepared, &dust_clean, &[], &applied_spots);
+        dust_clean.applied_spots = applied_spots.clone();
+
+        let mut item = dust_test_item();
+        item.params.dust_spots = vec![old_spot.clone(), late_spot.clone()];
+        let proxy_arc = Arc::new(RwLock::new(None));
+        let dust_clean = reconcile_retained_dust_proxy(
+            &item,
+            &mut prepared,
+            Some(dust_clean),
+            &mut applied_spots,
+            DustProxyEncoding::LinearSrgbU16,
+        )
+        .expect("retained dust proxy");
+        item.proxy_image = Some(prepared.transport);
+        *write_lock(&proxy_arc) = Some(dust_clean);
+
+        let mut expected = clean_u16.clone();
+        crate::dust_removal::apply_dust_spots_u16(&mut expected, &[old_spot.clone(), late_spot]);
+        let mut old_only = clean_u16;
+        crate::dust_removal::apply_dust_spots_u16(&mut old_only, std::slice::from_ref(&old_spot));
+        assert_ne!(
+            expected, old_only,
+            "the late spot must actually change decoded pixels"
+        );
+        assert_eq!(item.proxy_image.as_ref().unwrap(), &expected);
+        assert_eq!(item.params.dust_spots.len(), 2);
+        assert_eq!(applied_spots, item.params.dust_spots);
+        let work_proxy = write_lock(&proxy_arc);
+        let work_proxy = work_proxy.as_ref().expect("retained working proxy");
+        assert_eq!(work_proxy.applied_spots, item.params.dust_spots);
+        assert_eq!(item.proxy_image.as_ref().unwrap(), &expected);
     }
 
     #[test]

@@ -73,6 +73,11 @@ assert.ok(
     finishSource.includes("dustMode === 'clone'") && finishSource.includes('await suggestDustSource(spot)'),
     'only Clone may request a fallback source; default Heal must stay source-free'
 );
+assert.ok(
+    finishSource.indexOf('await suggestDustSource(spot)')
+        < finishSource.indexOf('targetId !== activeId || token !== currentImageRequestToken'),
+    'Clone must discard a suggested source if the image changed while it was in flight'
+);
 
 const enqueueStart = main.indexOf('function enqueueDustCommit(');
 const enqueueEnd = main.indexOf('async function commitDustSpots(', enqueueStart);
@@ -80,11 +85,67 @@ const enqueueSource = main.slice(enqueueStart, enqueueEnd);
 assert.ok(enqueueStart >= 0 && enqueueEnd > enqueueStart, 'dust commit queue is missing');
 assert.ok(main.includes('let dustCommitRevision = 0;'), 'dust commit revision counter is missing');
 assert.ok(
-    enqueueSource.includes('const commitRevision = ++dustCommitRevision;')
-    && enqueueSource.includes('commitRevision === dustCommitRevision')
-    && enqueueSource.indexOf('applyDustPatchResult(result)')
-        < enqueueSource.indexOf('commitRevision === dustCommitRevision'),
+    main.includes('let dustCommitInFlight = null;')
+    && main.includes('let pendingDustCommit = null;')
+    && main.includes('let dustCommitDrainPromise = null;')
+    && !main.includes('dustCommitChain'),
+    'dust commits must use a single-flight coalescing queue instead of an unbounded chain'
+);
+const performStart = main.indexOf('async function performDustCommit(');
+const scheduleStart = main.indexOf('function scheduleDustCommitDrain(');
+const performSource = main.slice(performStart, scheduleStart);
+const scheduleSource = main.slice(scheduleStart, enqueueStart);
+assert.ok(
+    performSource.includes("invoke('set_dust_spots'")
+    && performSource.includes('commitRevision === dustCommitRevision')
+    && performSource.indexOf('applyDustPatchResult(result)')
+        < performSource.indexOf('commitRevision === dustCommitRevision'),
     'stale dust IPC results must still upload their patch but never overwrite newer spots'
+);
+assert.ok(
+    (main.match(/invoke\('set_dust_spots'/g) || []).length === 1,
+    'there must be only one set_dust_spots IPC call site'
+);
+assert.ok(
+    scheduleSource.includes('while (pendingDustCommit)')
+    && scheduleSource.includes('if (dustCommitInFlight)')
+    && scheduleSource.includes('const commit = pendingDustCommit;')
+    && scheduleSource.includes('pendingDustCommit = null;')
+    && scheduleSource.includes('const inFlight = performDustCommit(commit);')
+    && scheduleSource.includes('dustCommitInFlight = inFlight;'),
+    'an in-flight IPC must be followed by at most one coalesced pending snapshot'
+);
+assert.ok(
+    enqueueSource.includes('pendingDustCommit = {')
+    && ['targetId', 'token', 'generation', 'snapshot', 'commitRevision']
+        .every(key => enqueueSource.includes(key))
+    && enqueueSource.includes('return scheduleDustCommitDrain();'),
+    'new strokes during an in-flight IPC must overwrite the pending snapshot and target metadata'
+);
+const flushStart = main.indexOf('async function flushDustCommitQueue(');
+const flushEnd = main.indexOf('async function commitDustSpots(', flushStart);
+const flushSource = main.slice(flushStart, flushEnd);
+assert.ok(
+    flushStart >= 0 && flushEnd > flushStart
+    && flushSource.includes('dustCommitInFlight')
+    && flushSource.includes('pendingDustCommit')
+    && flushSource.includes('await waiter'),
+    'flushDustCommitQueue must wait for both the in-flight and pending dust commits'
+);
+assert.ok(
+    performSource.includes('requestDustThumbnailRefresh()')
+    && !performSource.includes('requestThumbnailSync()'),
+    'dust commit completion must use the debounced thumbnail refresh'
+);
+const dustThumbnailStart = main.indexOf('function requestDustThumbnailRefresh(');
+const dustThumbnailEnd = main.indexOf('async function performDustCommit(', dustThumbnailStart);
+const dustThumbnailSource = main.slice(dustThumbnailStart, dustThumbnailEnd);
+assert.ok(
+    dustThumbnailSource.includes('void requestThumbnailSync') === false
+    && dustThumbnailSource.includes('requestThumbnailSync();')
+    && dustThumbnailSource.includes('}, 1200);')
+    && dustThumbnailSource.includes('targetId !== activeId'),
+    'thumbnail refresh must debounce continuous dust strokes for 1200 ms'
 );
 
 const selectStart = main.indexOf('async function selectImage(');
@@ -93,7 +154,7 @@ const selectSource = main.slice(selectStart, selectEnd);
 assert.ok(selectStart >= 0 && selectEnd > selectStart, 'image selection flow is missing');
 assert.ok(
     selectSource.includes('cancelDustGesture();')
-    && selectSource.includes('await dustCommitChain.catch(() => {})'),
+    && selectSource.includes('await flushDustCommitQueue();'),
     'switching images must clear the dust gesture and await the final dust commit'
 );
 
@@ -101,7 +162,8 @@ const restoreStart = main.indexOf('async function restoreEditHistory(');
 const restoreEnd = main.indexOf('async function ', restoreStart + 1);
 const restoreSource = main.slice(restoreStart, restoreEnd);
 assert.ok(
-    restoreSource.indexOf('await commitDustSpots(nextDustSpots);')
+    restoreSource.includes('await flushDustCommitQueue();')
+    && restoreSource.indexOf('await commitDustSpots(nextDustSpots);')
         < restoreSource.indexOf("invoke('restore_image_edit_state'")
     && restoreSource.indexOf('await commitDustSpots(nextDustSpots);')
         < restoreSource.indexOf('await updateBackendParams(imageId, nextState.params);'),
@@ -114,9 +176,13 @@ const patchFunction = main.slice(patchStart, patchEnd);
 assert.ok(patchStart >= 0 && patchEnd > patchStart, 'dirty patch upload helper is missing');
 assert.ok(patchFunction.includes('gl.texSubImage2D'), 'dust dirty patch must use texSubImage2D');
 assert.ok(
-    patchFunction.includes('requestPreviewMipmapRebuild')
-        && patchFunction.includes('zoomLevel < 1'),
-    'dust patches must rebuild mipmaps immediately only when minified'
+    patchFunction.includes('previewMipmapDirty = true;')
+    && patchFunction.includes('isPreviewTextureMinified()')
+    && patchFunction.includes('previewLevelZeroFilter()')
+    && patchFunction.includes('previewMipmapFilterLowered = true;')
+    && patchFunction.includes('schedulePreviewMipmapRebuild()')
+    && !patchFunction.includes('zoomLevel < 1'),
+    'uploaded patches must sample level 0 when minified and schedule a 300 ms mipmap rebuild'
 );
 const mipmapStart = main.indexOf('function rebuildPreviewMipmapNow(');
 const mipmapEnd = main.indexOf('function uploadDustPatch(', mipmapStart);
@@ -124,7 +190,120 @@ const mipmapSource = main.slice(mipmapStart, mipmapEnd);
 assert.ok(mipmapStart >= 0 && mipmapEnd > mipmapStart, 'mipmap debounce helpers are missing');
 assert.ok(mipmapSource.includes('gl.generateMipmap'), 'dust patches must regenerate mipmaps');
 assert.ok(mipmapSource.includes('previewTextureMipmap'), 'mipmap capability must be respected');
-assert.ok(mipmapSource.includes('}, 250);'), 'zoomed-in mipmap rebuild must be debounced');
+assert.ok(
+    main.includes('let previewMipmapFilterLowered = false;')
+    && mipmapSource.includes('gl.LINEAR_MIPMAP_LINEAR')
+    && mipmapSource.includes('previewMipmapDirty = false;')
+    && mipmapSource.includes('const wasLowered = previewMipmapFilterLowered;')
+    && mipmapSource.includes('previewMipmapFilterLowered = false;')
+    && mipmapSource.includes('if (wasLowered || isPreviewTextureMinified()) requestRender();')
+    && mipmapSource.includes('}, 300);'),
+    'the 300 ms rebuild must restore LINEAR_MIPMAP_LINEAR and only redraw when the filter was lowered or the texture is minified'
+);
+const scaleStart = main.indexOf('function previewTextureScaleFor(');
+const scaleEnd = main.indexOf('function previewLevelZeroFilter(', scaleStart);
+const scaleSource = main.slice(scaleStart, scaleEnd);
+assert.ok(
+    scaleSource.includes('const previewTextureScale = Math.max(proxyWidth, proxyHeight, 1)')
+    && scaleSource.includes('/ Math.max(renderWidth, renderHeight, 1)')
+    && scaleSource.includes('return previewTextureScale;')
+    && scaleSource.includes('return previewTextureScale() > 1.0;')
+    && scaleSource.includes('if (zoomLevel > 1 && proxyWidth > 0 && proxyHeight > 0)')
+    && scaleSource.includes('previewCanvas.getBoundingClientRect?.()')
+    && scaleSource.includes('window.devicePixelRatio || 1')
+    && scaleSource.includes('Math.ceil(displayedWidth)')
+    && scaleSource.includes('Math.ceil(displayedHeight)'),
+    'mipmap decisions must use the real proxy/render ratio including the displayed zoom and DPR'
+);
+const ensureMipmapStart = main.indexOf('function ensurePreviewMipmapForRender(');
+const ensureMipmapEnd = main.indexOf('function uploadDustPatch(', ensureMipmapStart);
+const ensureMipmapSource = main.slice(ensureMipmapStart, ensureMipmapEnd);
+assert.ok(
+    ensureMipmapSource.includes('previewMipmapDirty')
+    && ensureMipmapSource.includes('isPreviewTextureMinified()')
+    && ensureMipmapSource.includes('gl.TEXTURE_MIN_FILTER')
+    && ensureMipmapSource.includes('previewLevelZeroFilter()')
+    && ensureMipmapSource.includes('previewMipmapFilterLowered = true;')
+    && ensureMipmapSource.includes('schedulePreviewMipmapRebuild()'),
+    'render entry must force level-0 sampling when zooming out inside the debounce window'
+);
+assert.ok(
+    scaleSource.includes('previewLevelZeroFilter()') === false
+    && !main.includes('zoomLevel < 1'),
+    'zooming must no longer use the old zoomLevel < 1 mipmap heuristic'
+);
+
+const applyStart = main.indexOf('function applyDustPatchResult(');
+const applyEnd = main.indexOf('async function suggestDustSource(', applyStart);
+const applySource = main.slice(applyStart, applyEnd);
+assert.ok(
+    applySource.includes('const patches = dustPatchTiles(result);')
+    && applySource.includes('for (const tile of patches)')
+    && applySource.includes('updateDustPixelCopy(proxyPixels, rect, working);')
+    && applySource.includes('uploadDustPatch(rect, working)')
+    && applySource.includes('patches.some(tile => !rectInTexture(tile?.rect))'),
+    'dust patch results must upload every compact tile'
+);
+assert.ok(
+    applySource.indexOf('uploadDustPatch(rect, working)')
+        < applySource.indexOf('proxyCache.delete(activeId)')
+    && applySource.indexOf('proxyCache.delete(activeId)')
+        < applySource.indexOf('renderWebGL({ skipInstantThumbnail: true, skipHistogram: true });'),
+    'all tiles must upload before dropping the proxy cache and rendering once'
+);
+assert.equal(
+    (applySource.match(/uploadDustPatch\(rect, working\)/g) || []).length,
+    1,
+    'multi-tile upload must stay inside a single loop'
+);
+assert.ok(
+    (applySource.match(/renderWebGL\(\{ skipInstantThumbnail: true, skipHistogram: true \}\);/g) || []).length === 1
+    && !applySource.includes('renderWebGL();'),
+    'multi-tile patches must issue exactly one render after all uploads, skipping histogram and instant thumbnail readback'
+);
+
+const renderStart = main.indexOf('function renderWebGL(options = {})');
+const renderEnd = main.indexOf('// WebGL already owns', renderStart);
+const renderSource = main.slice(renderStart, renderEnd);
+assert.ok(
+    renderStart >= 0 && renderEnd > renderStart
+    && renderSource.includes('skipInstantThumbnail = false')
+    && renderSource.includes('skipHistogram = false')
+    && renderSource.includes('!skipHistogram && !sliderDragActive')
+    && renderSource.includes('if (!skipInstantThumbnail) scheduleInstantThumbnailUpdate({ immediate: true });'),
+    'renderWebGL must skip histogram FBO readback and instant thumbnail capture for dust patch frames'
+);
+
+const resolutionScheduleStart = main.indexOf('function schedulePreviewResolutionRefresh(');
+const resolutionScheduleEnd = main.indexOf(
+    'async function refreshActivePreviewResolution()',
+    resolutionScheduleStart
+);
+const resolutionScheduleSource = main.slice(resolutionScheduleStart, resolutionScheduleEnd);
+assert.ok(
+    resolutionScheduleStart >= 0 && resolutionScheduleEnd > resolutionScheduleStart
+    && resolutionScheduleSource.includes('function schedulePreviewResolutionRefresh(delay = 350)')
+    && resolutionScheduleSource.includes('if (dustPainting || dustCommitInFlight || pendingDustCommit)')
+    && resolutionScheduleSource.includes('schedulePreviewResolutionRefresh(600);')
+    && resolutionScheduleSource.includes('}, delay);')
+    && !resolutionScheduleSource.includes('}, 180);'),
+    'preview resolution upgrades must debounce for 350 ms and defer for 600 ms while dust is being painted or committed'
+);
+
+const refreshStart = main.indexOf('async function refreshActivePreviewResolution()');
+const refreshEnd = main.indexOf('function queueProxyPrewarm(', refreshStart);
+const refreshSource = main.slice(refreshStart, refreshEnd);
+assert.ok(
+    refreshSource.includes('dustPainting')
+    && refreshSource.includes('dustCommitInFlight')
+    && refreshSource.includes('pendingDustCommit')
+    && refreshSource.includes('await flushDustCommitQueue();')
+    && refreshSource.indexOf('await flushDustCommitQueue();')
+        < refreshSource.indexOf('await loadProxyImage(token, current_geom, {')
+    && /await flushDustCommitQueue\(\);[\s\S]{0,240}token !== currentImageRequestToken \|\| targetId !== activeId/
+        .test(refreshSource),
+    'resolution upgrades must converge dust commits before replacing the GPU texture'
+);
 
 assert.ok(!main.includes('proxyCleanPixels'), 'the unused clean-source copy must be removed');
 assert.ok(!main.includes('cleanPixelsBase64'), 'the unused clean-pixel IPC payload must not be decoded');

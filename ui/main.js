@@ -578,7 +578,7 @@ previewViewport.addEventListener('wheel', (e) => {
     panX = next.panX;
     panY = next.panY;
     updateCanvasTransform();
-    if (zoomLevel < 1 && previewMipmapDirty) requestRender();
+    if (previewMipmapDirty) requestRender();
     updateZoomHud({ transient: true });
     schedulePreviewResolutionRefresh();
 }, { passive: false });
@@ -1510,6 +1510,7 @@ function setImportManagementBusy(busy) {
 
 function resetWorkingLibrary() {
     clearPreviewSamplingRefreshTimer();
+    cancelDustThumbnailRefresh();
     currentImageRequestToken++;
     pendingSelectId = null;
     developOperationRevision++;
@@ -1881,7 +1882,7 @@ async function restoreEditHistory(direction) {
     historyRestoreInProgress = true;
     try {
         await flushPendingBackendSync();
-        await dustCommitChain;
+        await flushDustCommitQueue();
         if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
         const currentState = captureEditState();
         const previousDustSnapshot = JSON.stringify(currentDustSpots);
@@ -2409,6 +2410,7 @@ let thumbnailCaptureTimeout = null;
 let lastThumbnailCaptureAt = 0;
 let thumbnailPersistTimeout = null;
 let pendingThumbnailPersist = null;
+let dustThumbnailRefreshTimer = null;
 
 function captureActiveCanvasThumbnail() {
     if (!webGLContextAvailable()
@@ -2692,8 +2694,31 @@ async function updateBackendParams(
 // ==========================================
 // DUST & SCRATCH
 // ==========================================
-let dustCommitChain = Promise.resolve();
+let dustCommitInFlight = null;
+let pendingDustCommit = null;
+let dustCommitDrainPromise = null;
 let dustCommitRevision = 0;
+let dustActiveGesture = null;
+let settleDustActiveGesture = null;
+
+function beginDustGestureCompletion() {
+  if (settleDustActiveGesture) {
+    const previous = settleDustActiveGesture;
+    settleDustActiveGesture = null;
+    dustActiveGesture = null;
+    previous();
+  }
+  dustActiveGesture = new Promise(resolve => {
+    const settle = () => {
+      if (settleDustActiveGesture === settle) {
+        settleDustActiveGesture = null;
+        dustActiveGesture = null;
+      }
+      resolve();
+    };
+    settleDustActiveGesture = settle;
+  });
+}
 
 function cloneDustSpots(spots = currentDustSpots) {
     return JSON.parse(JSON.stringify(Array.isArray(spots) ? spots : []));
@@ -3122,9 +3147,12 @@ function setDustMode(enabled) {
         clearDevelopSamplingTools();
         refreshDustAccentColor();
     } else {
+      const hadPainting = Boolean(dustPainting);
         dustPainting = null;
         dustPendingSourceOffset = null;
         dustPointer = null;
+        histogramReadbackReady = false;
+      if (hadPainting && settleDustActiveGesture) settleDustActiveGesture();
     }
     btnDust?.classList.toggle('active', isDustMode);
     btnDust?.setAttribute('aria-pressed', String(isDustMode));
@@ -3166,14 +3194,78 @@ function updateDustPixelCopy(target, rect, patch) {
     }
 }
 
+function previewTextureScaleFor(renderWidth, renderHeight) {
+    const previewTextureScale = Math.max(proxyWidth, proxyHeight, 1)
+        / Math.max(renderWidth, renderHeight, 1);
+    return previewTextureScale;
+}
+
+function previewTextureScale() {
+    if (!gl) return 1.0;
+    let renderWidth = Math.max(1, gl.drawingBufferWidth || gl.canvas?.width || 1);
+    let renderHeight = Math.max(1, gl.drawingBufferHeight || gl.canvas?.height || 1);
+    if (activeProxyIsFull && proxyWidth > 0 && proxyHeight > 0) {
+        // The CSS zoom wraps the canvas before the next WebGL resize. Ask the
+        // same render-target helper renderWebGL() uses so a zoom-out inside the
+        // 300 ms debounce window switches to level 0 before that draw.
+        const sourcePass = currentPreviewSourcePass();
+        const target = previewRenderTarget(
+            sourcePass.sourcePassWidth,
+            sourcePass.sourcePassHeight
+        );
+        if (target?.width > 0 && target?.height > 0) {
+            renderWidth = target.width;
+            renderHeight = target.height;
+        }
+    }
+    if (zoomLevel > 1 && proxyWidth > 0 && proxyHeight > 0) {
+        const canvasRect = previewCanvas.getBoundingClientRect?.();
+        const layoutWidth = Math.max(
+            1,
+            previewCanvas.clientWidth || canvasWrapper?.clientWidth || 1
+        );
+        const layoutHeight = Math.max(
+            1,
+            previewCanvas.clientHeight || canvasWrapper?.clientHeight || 1
+        );
+        const pixelRatio = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+        const displayedWidth = Math.max(
+            Number(canvasRect?.width) || 0,
+            layoutWidth * zoomLevel
+        ) * pixelRatio;
+        const displayedHeight = Math.max(
+            Number(canvasRect?.height) || 0,
+            layoutHeight * zoomLevel
+        ) * pixelRatio;
+        // getBoundingClientRect() already includes the CSS zoom. Combine it
+        // with DPR and round up so a 472% inspection view sitting at 1:1
+        // display pixels is not misclassified as minified by subpixel rounding.
+        renderWidth = Math.max(renderWidth, Math.ceil(displayedWidth));
+        renderHeight = Math.max(renderHeight, Math.ceil(displayedHeight));
+    }
+    return previewTextureScaleFor(renderWidth, renderHeight);
+}
+
+function isPreviewTextureMinified() {
+    return previewTextureScale() > 1.0;
+}
+
+function previewLevelZeroFilter() {
+    return previewTextureLinear ? gl.LINEAR : gl.NEAREST;
+}
+
 function rebuildPreviewMipmapNow() {
     if (previewMipmapTimer !== null) {
         clearTimeout(previewMipmapTimer);
         previewMipmapTimer = null;
     }
-    previewMipmapDirty = false;
-    if (!gl || !tex || !previewTextureLinear || !previewTextureMipmap) return false;
+    if (!gl || !tex || !previewTextureLinear || !previewTextureMipmap) {
+        previewMipmapDirty = false;
+        previewMipmapFilterLowered = false;
+        return false;
+    }
     if (!webGLContextAvailable()) return false;
+    const wasLowered = previewMipmapFilterLowered;
     clearPreviewGlErrors();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -3183,29 +3275,43 @@ function rebuildPreviewMipmapNow() {
         previewTextureMipmap = false;
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         clearPreviewGlErrors();
+        previewMipmapDirty = false;
+        previewMipmapFilterLowered = false;
         return false;
     }
+    if (previewTextureLinear && previewTextureMipmap) {
+        gl.texParameteri(
+            gl.TEXTURE_2D,
+            gl.TEXTURE_MIN_FILTER,
+            gl.LINEAR_MIPMAP_LINEAR
+        );
+    }
+    previewMipmapFilterLowered = false;
+    previewMipmapDirty = false;
+    if (wasLowered || isPreviewTextureMinified()) requestRender();
     return true;
 }
 
-function requestPreviewMipmapRebuild({ immediate = false } = {}) {
+function schedulePreviewMipmapRebuild() {
     if (!previewTextureLinear || !previewTextureMipmap) return;
-    previewMipmapDirty = true;
-    if (immediate || zoomLevel < 1) {
-        rebuildPreviewMipmapNow();
-        return;
-    }
     if (previewMipmapTimer !== null) clearTimeout(previewMipmapTimer);
     previewMipmapTimer = setTimeout(() => {
         previewMipmapTimer = null;
         if (previewMipmapDirty) rebuildPreviewMipmapNow();
-    }, 250);
+    }, 300);
 }
 
 function ensurePreviewMipmapForRender() {
-    // Mipmaps matter when the proxy is minified. At 100%+ they cost a full
-    // 4K–6K RGBA16F rebuild per brush stroke and are not sampled at all.
-    if (previewMipmapDirty && zoomLevel < 1) rebuildPreviewMipmapNow();
+    if (!previewMipmapDirty || !isPreviewTextureMinified()) return;
+    if (gl && tex) {
+        clearPreviewGlErrors();
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        const levelZeroFilter = previewLevelZeroFilter();
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, levelZeroFilter);
+        if (levelZeroFilter === gl.LINEAR) previewMipmapFilterLowered = true;
+    }
+    if (previewMipmapTimer === null) schedulePreviewMipmapRebuild();
 }
 
 function uploadDustPatch(rect, patch) {
@@ -3244,20 +3350,35 @@ function uploadDustPatch(rect, patch) {
         console.warn('Dust patch upload failed', uploadError, rect);
         return false;
     }
-    requestPreviewMipmapRebuild({ immediate: zoomLevel < 1 });
+    previewMipmapDirty = true;
+    if (isPreviewTextureMinified()) {
+        const levelZeroFilter = previewLevelZeroFilter();
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, levelZeroFilter);
+        if (levelZeroFilter === gl.LINEAR) previewMipmapFilterLowered = true;
+    }
+    schedulePreviewMipmapRebuild();
     proxyTextureRevision += 1;
     return true;
 }
 
+function dustPatchTiles(result) {
+    if (Array.isArray(result?.patches) && result.patches.length) {
+        return result.patches;
+    }
+    const rect = result?.rect;
+    const pixels = result?.pixelsBase64 ?? result?.pixels_base64;
+    return rect && pixels ? [{ rect, pixelsBase64: pixels }] : [];
+}
+
 function applyDustPatchResult(result) {
-    if (!result?.rect || !result.rect.width || !result.rect.height) return;
-    const rect = result.rect;
+    const patches = dustPatchTiles(result);
+    if (!patches.length) return;
     const resultProxyWidth = Number(result.proxyWidth ?? result.proxy_width);
     const resultProxyHeight = Number(result.proxyHeight ?? result.proxy_height);
-    const rectInTexture = Number.isFinite(rect.x)
-        && Number.isFinite(rect.y)
-        && Number.isFinite(rect.width)
-        && Number.isFinite(rect.height)
+    const rectInTexture = rect => Number.isFinite(rect?.x)
+        && Number.isFinite(rect?.y)
+        && Number.isFinite(rect?.width)
+        && Number.isFinite(rect?.height)
         && rect.x >= 0
         && rect.y >= 0
         && rect.width >= 1
@@ -3266,7 +3387,7 @@ function applyDustPatchResult(result) {
         && rect.y + rect.height <= proxyHeight;
     if (resultProxyWidth !== proxyWidth
         || resultProxyHeight !== proxyHeight
-        || !rectInTexture) {
+        || patches.some(tile => !rectInTexture(tile?.rect))) {
         // A zoom-driven proxy upgrade can land between the Rust commit and
         // this upload. Reusing the old dimensions makes texSubImage2D fail with
         // GL_INVALID_VALUE, or worse, writes into the wrong domain. Reload the
@@ -3274,19 +3395,28 @@ function applyDustPatchResult(result) {
         void reloadDevelopProxy(current_geom, { showLoading: false });
         return;
     }
-    const working = patchUint16FromBase64(result.pixelsBase64 ?? result.pixels_base64);
-    if (!working) return;
-    updateDustPixelCopy(proxyPixels, rect, working);
-    if (!uploadDustPatch(rect, working)) {
-        void reloadDevelopProxy(current_geom, { showLoading: false });
-        return;
+    let uploaded = false;
+    for (const tile of patches) {
+        const rect = tile.rect;
+        const working = patchUint16FromBase64(tile.pixelsBase64 ?? tile.pixels_base64);
+        if (!working || working.length < rect.width * rect.height * 4) {
+            void reloadDevelopProxy(current_geom, { showLoading: false });
+            return;
+        }
+        updateDustPixelCopy(proxyPixels, rect, working);
+        if (!uploadDustPatch(rect, working)) {
+            void reloadDevelopProxy(current_geom, { showLoading: false });
+            return;
+        }
+        uploaded = true;
     }
+    if (uploaded) proxyCache.delete(activeId);
     // The base-pass key contains proxyTextureRevision and the Detail stage
     // signature contains the base-pass key. Dropping the preview entry is a
     // cheap belt-and-braces guarantee that an expanded Detail cache cannot
     // keep showing the pre-repair texture after this upload.
     detailStageCache.delete('preview');
-    renderWebGL();
+    renderWebGL({ skipInstantThumbnail: true, skipHistogram: true });
 }
 
 async function suggestDustSource(spot) {
@@ -3308,50 +3438,131 @@ async function suggestDustSource(spot) {
     }
 }
 
+function cancelDustThumbnailRefresh() {
+    if (dustThumbnailRefreshTimer !== null) {
+        clearTimeout(dustThumbnailRefreshTimer);
+        dustThumbnailRefreshTimer = null;
+    }
+}
+
+function requestDustThumbnailRefresh() {
+    cancelDustThumbnailRefresh();
+    const targetId = activeId;
+    const token = currentImageRequestToken;
+    dustThumbnailRefreshTimer = setTimeout(() => {
+        dustThumbnailRefreshTimer = null;
+        if (!targetId || targetId !== activeId || token !== currentImageRequestToken) return;
+        requestThumbnailSync();
+    }, 1200);
+}
+
+async function performDustCommit(commit) {
+    const {
+        targetId,
+        token,
+        generation,
+        snapshot,
+        commitRevision,
+        retry,
+    } = commit;
+    if (!targetId) return null;
+    try {
+        const result = await invoke('set_dust_spots', {
+            id: targetId,
+            spots: snapshot,
+            generation,
+        });
+        if (targetId !== activeId || token !== currentImageRequestToken) return result;
+        applyDustPatchResult(result);
+        if (commitRevision === dustCommitRevision) {
+            currentDustSpots = cloneDustSpots(result.spots);
+            updateDustPanelState();
+        }
+        requestDustThumbnailRefresh();
+        return result;
+    } catch (error) {
+        if (String(error).includes('STALE_DEVELOPMENT_OPERATION')) return null;
+        if (retry && String(error).includes('DUST_PROXY_NOT_READY')) {
+            showToast(i18nText('develop.dustProxyReload'), 'info');
+            try {
+                await ensureProxyPrepared(targetId);
+                if (targetId === activeId
+                    && commitRevision === dustCommitRevision
+                    && !pendingDustCommit) {
+                    pendingDustCommit = {
+                        ...commit,
+                        snapshot: cloneDustSpots(snapshot),
+                        retry: false,
+                    };
+                }
+                return null;
+            } catch (reloadError) {
+                console.error('Dust proxy reload failed', reloadError);
+            }
+        }
+        showToast(i18nText('develop.dustSaveFailed', {
+            error: diagnosticErrorText(error),
+        }), 'error');
+        return null;
+    }
+}
+
+function scheduleDustCommitDrain() {
+    if (dustCommitDrainPromise) return dustCommitDrainPromise;
+    dustCommitDrainPromise = (async () => {
+        let lastResult = null;
+        while (pendingDustCommit) {
+            if (dustCommitInFlight) {
+                await dustCommitInFlight.catch(() => null);
+                continue;
+            }
+            const commit = pendingDustCommit;
+            pendingDustCommit = null;
+            if (!commit?.targetId || commit.targetId !== activeId) continue;
+            const inFlight = performDustCommit(commit);
+            dustCommitInFlight = inFlight;
+            try {
+                lastResult = await inFlight;
+            } finally {
+                if (dustCommitInFlight === inFlight) dustCommitInFlight = null;
+            }
+        }
+        return lastResult;
+    })().finally(() => {
+        dustCommitDrainPromise = null;
+        if (pendingDustCommit) void scheduleDustCommitDrain();
+    });
+    return dustCommitDrainPromise;
+}
+
 function enqueueDustCommit(spots, { retry = true } = {}) {
     const commitRevision = ++dustCommitRevision;
     const targetId = activeId;
     const token = currentImageRequestToken;
     const generation = developOperationRevision;
     const snapshot = cloneDustSpots(spots);
-    const run = async () => {
-        if (!targetId) return null;
-        try {
-            const result = await invoke('set_dust_spots', {
-                id: targetId,
-                spots: snapshot,
-                generation,
-            });
-            if (targetId !== activeId || token !== currentImageRequestToken) return result;
-            applyDustPatchResult(result);
-            if (commitRevision === dustCommitRevision) {
-                currentDustSpots = cloneDustSpots(result.spots);
-                updateDustPanelState();
-            }
-            requestThumbnailSync();
-            return result;
-        } catch (error) {
-            if (String(error).includes('STALE_DEVELOPMENT_OPERATION')) return null;
-            if (retry && String(error).includes('DUST_PROXY_NOT_READY')) {
-                showToast(i18nText('develop.dustProxyReload'), 'info');
-                try {
-                    await ensureProxyPrepared(targetId);
-                    if (targetId === activeId && token === currentImageRequestToken) {
-                        await enqueueDustCommit(snapshot, { retry: false });
-                    }
-                    return null;
-                } catch (reloadError) {
-                    console.error('Dust proxy reload failed', reloadError);
-                }
-            }
-            showToast(i18nText('develop.dustSaveFailed', {
-                error: diagnosticErrorText(error),
-            }), 'error');
-            return null;
-        }
+    if (!targetId) return Promise.resolve(null);
+    pendingDustCommit = {
+        targetId,
+        token,
+        generation,
+        snapshot,
+        commitRevision,
+        retry,
     };
-    dustCommitChain = dustCommitChain.then(run, run);
-    return dustCommitChain;
+    return scheduleDustCommitDrain();
+}
+
+async function flushDustCommitQueue() {
+    if (dustActiveGesture) {
+        await dustActiveGesture.catch(() => {});
+    }
+    while (dustCommitInFlight || pendingDustCommit || dustCommitDrainPromise) {
+        if (!dustCommitDrainPromise && pendingDustCommit) scheduleDustCommitDrain();
+        const waiter = dustCommitDrainPromise || dustCommitInFlight;
+        if (!waiter) break;
+        await waiter.catch(() => {});
+    }
 }
 
 async function commitDustSpots(spots = currentDustSpots) {
@@ -3362,9 +3573,11 @@ async function commitDustSpots(spots = currentDustSpots) {
 }
 
 function cancelDustGesture() {
+    const hadPainting = Boolean(dustPainting);
     dustPainting = null;
     dustPendingSourceOffset = null;
     dustPointer = null;
+    if (hadPainting && settleDustActiveGesture) settleDustActiveGesture();
     drawDustOverlay();
 }
 
@@ -3389,6 +3602,7 @@ function handleDustMouseDown(event) {
     }
     dustOverlay.classList.remove('is-source-picker');
     pushUndoState();
+    beginDustGestureCompletion();
     const id = dustSpotId();
     dustPainting = {
         id,
@@ -3430,47 +3644,59 @@ function handleDustMouseMove(event) {
 async function finishDustGesture() {
     if (!isDustMode) return;
     if (!dustPainting) return;
+    const settleGesture = settleDustActiveGesture;
+    const targetId = activeId;
+    const token = currentImageRequestToken;
     const painting = dustPainting;
     dustPainting = null;
-    const brushRadiusPixels = dustRadiusNormalized()
-        * Math.max(1, Math.min(proxyWidth, proxyHeight));
-    const simplified = painting.points.length > 2
-        ? simplifyDustPolyline(painting.points, brushRadiusPixels * 0.12)
-        : painting.points;
-    const points = simplified.length > 1 ? simplified : [simplified[0]];
-    const kind = points.length > 1 ? 'stroke' : 'spot';
-    const spot = {
-        id: painting.id,
-        kind,
-        mode: dustMode,
-        source: 'manual',
-        points,
-        radius: dustRadiusNormalized(),
-        feather: dustFeatherPercent / 100,
-        opacity: dustOpacityPercent / 100,
-        source_offset: dustPendingSourceOffset
-            ? [
-                dustPendingSourceOffset[0] - points[0][0],
-                dustPendingSourceOffset[1] - points[0][1],
-            ]
-            : [0, 0],
-        enabled: true,
-    };
-    dustPendingSourceOffset = null;
-    currentDustSpots = [...currentDustSpots, spot];
-    updateDustPanelState();
-    if (dustMode === 'clone'
-        && !spot.source_offset[0]
-        && !spot.source_offset[1]) {
-        const suggested = await suggestDustSource(spot);
-        if (suggested) {
-            spot.source_offset = suggested;
-            currentDustSpots = currentDustSpots.map(candidate =>
-                candidate.id === spot.id ? spot : candidate
-            );
+    try {
+        const brushRadiusPixels = dustRadiusNormalized()
+            * Math.max(1, Math.min(proxyWidth, proxyHeight));
+        const simplified = painting.points.length > 2
+            ? simplifyDustPolyline(painting.points, brushRadiusPixels * 0.12)
+            : painting.points;
+        const points = simplified.length > 1 ? simplified : [simplified[0]];
+        const kind = points.length > 1 ? 'stroke' : 'spot';
+        const spot = {
+            id: painting.id,
+            kind,
+            mode: dustMode,
+            source: 'manual',
+            points,
+            radius: dustRadiusNormalized(),
+            feather: dustFeatherPercent / 100,
+            opacity: dustOpacityPercent / 100,
+            source_offset: dustPendingSourceOffset
+                ? [
+                    dustPendingSourceOffset[0] - points[0][0],
+                    dustPendingSourceOffset[1] - points[0][1],
+                ]
+                : [0, 0],
+            enabled: true,
+        };
+        dustPendingSourceOffset = null;
+        currentDustSpots = [...currentDustSpots, spot];
+        updateDustPanelState();
+        if (dustMode === 'clone'
+            && !spot.source_offset[0]
+            && !spot.source_offset[1]) {
+            const suggested = await suggestDustSource(spot);
+            if (targetId !== activeId || token !== currentImageRequestToken) {
+                currentDustSpots = currentDustSpots.filter(candidate => candidate.id !== spot.id);
+                updateDustPanelState();
+                return;
+            }
+            if (suggested) {
+                spot.source_offset = suggested;
+                currentDustSpots = currentDustSpots.map(candidate =>
+                    candidate.id === spot.id ? spot : candidate
+                );
+            }
         }
+        await commitDustSpots();
+    } finally {
+        settleGesture?.();
     }
-    await commitDustSpots();
 }
 
 function handleDustMouseUp(event) {
@@ -3601,6 +3827,7 @@ let previewTextureHalfFloat = true;
 let previewTextureLinear = true;
 let previewTextureMipmap = true;
 let previewMipmapDirty = false;
+let previewMipmapFilterLowered = false;
 let previewMipmapTimer = null;
 let previewSamplingQuietAt = 0;
 let previewSamplingRefreshTimer = null;
@@ -7092,7 +7319,11 @@ function previewRenderTarget(sourceWidth, sourceHeight) {
     });
 }
 
-function renderWebGL() {
+function renderWebGL(options = {}) {
+    const {
+        skipInstantThumbnail = false,
+        skipHistogram = false,
+    } = options && typeof options === 'object' ? options : {};
     renderRequested = false;
     if (!webGLContextAvailable() || !activeId) return;
     if (activeWebGLFrameUsesPlaceholder()) return;
@@ -7120,7 +7351,7 @@ function renderWebGL() {
     // scopes, but doing it during a range drag makes the preview feel sticky.
     // Keep the preview GPU-only until the pointer is released, then force one
     // readback in the next frame.
-    const shouldRefreshViz = !sliderDragActive && !scopeThresholdDrag
+    const shouldRefreshViz = !skipHistogram && !sliderDragActive && !scopeThresholdDrag
         && (!histogramReadbackReady || now - lastHistogramReadAt >= 33);
     if (shouldRefreshViz) {
         // Scope readback always measures the clean image without the clipping
@@ -7169,7 +7400,7 @@ function renderWebGL() {
     // draw call, before the compositor is allowed to discard the back buffer.
     // Keep every visible representation of the active frame live while the
     // user drags. The capture scheduler coalesces this to at most 4 updates/s.
-    scheduleInstantThumbnailUpdate({ immediate: true });
+    if (!skipInstantThumbnail) scheduleInstantThumbnailUpdate({ immediate: true });
 }
 
 // WebGL already owns the active texture and Rust owns the decoded proxy cache.
@@ -7640,6 +7871,7 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
         currentCameraNativeDisplay = cameraNativeDisplay;
         proxyTextureRevision += 1;
         previewMipmapDirty = false;
+        previewMipmapFilterLowered = false;
         if (previewMipmapTimer !== null) {
             clearTimeout(previewMipmapTimer);
             previewMipmapTimer = null;
@@ -10932,6 +11164,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
     const myToken = ++currentImageRequestToken;
     pendingSelectId = id;
     cancelDustGesture();
+    cancelDustThumbnailRefresh();
     const activeFrameMissing = skipSave
         || (Boolean(activeId) && missingFileId === activeId);
     activeFrameKeepsRollAnchorNegative = false;
@@ -10947,7 +11180,7 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
         try {
             await flushPendingBackendSync();
             if (myToken !== currentImageRequestToken) return;
-            await dustCommitChain.catch(() => {});
+            await flushDustCommitQueue();
             if (myToken !== currentImageRequestToken) return;
             await geometrySyncChain.catch(() => {});
             if (myToken !== currentImageRequestToken) return;
@@ -13038,15 +13271,19 @@ function maximumPreviewProxyLongEdge() {
     return Math.max(1, Math.min(PREVIEW_PROXY_MAX_LONG_EDGE, gpuLimit));
 }
 
-function schedulePreviewResolutionRefresh() {
+function schedulePreviewResolutionRefresh(delay = 350) {
     const target = activePreviewProxyTarget();
-    if (!target) return;
-    previewResolutionTarget = Math.max(previewResolutionTarget, target);
+    if (target) previewResolutionTarget = Math.max(previewResolutionTarget, target);
+    if (previewResolutionTarget <= 0) return;
     if (previewResolutionTimer !== null) clearTimeout(previewResolutionTimer);
     previewResolutionTimer = setTimeout(() => {
         previewResolutionTimer = null;
+        if (dustPainting || dustCommitInFlight || pendingDustCommit) {
+            schedulePreviewResolutionRefresh(600);
+            return;
+        }
         void refreshActivePreviewResolution();
-    }, 180);
+    }, delay);
 }
 
 async function refreshActivePreviewResolution() {
@@ -13056,6 +13293,11 @@ async function refreshActivePreviewResolution() {
     const targetLongEdge = previewResolutionTarget || activePreviewProxyTarget();
     previewResolutionTarget = 0;
     if (!targetLongEdge) return;
+    if (dustPainting || dustCommitInFlight || pendingDustCommit) {
+        previewResolutionTarget = targetLongEdge;
+        schedulePreviewResolutionRefresh(600);
+        return;
+    }
 
     let upgraded = false;
     let interrupted = false;
@@ -13080,6 +13322,18 @@ async function refreshActivePreviewResolution() {
                     previewResolutionAttempts.delete(targetId);
                 }
                 return;
+            }
+
+            if (dustPainting
+                || dustActiveGesture
+                || dustCommitInFlight
+                || pendingDustCommit
+                || dustCommitDrainPromise) {
+                await flushDustCommitQueue();
+                if (token !== currentImageRequestToken || targetId !== activeId) {
+                    interrupted = true;
+                    return;
+                }
             }
 
             proxyCache.delete(targetId);

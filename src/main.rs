@@ -178,11 +178,16 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!());
 
-    if let Err(error) = app_result {
-        show_fatal_error(&format!(
+    match app_result {
+        Ok(app) => app.run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                nexfilm_engine::commands::flush_dust_spots_persist_queue();
+            }
+        }),
+        Err(error) => show_fatal_error(&format!(
             "NexFilm stopped because of an application error:\n\n{error}"
-        ));
+        )),
     }
 }

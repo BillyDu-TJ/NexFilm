@@ -891,7 +891,9 @@ setTimeout(async () => {
         await wait(220);
         switchedPreparationCalls[0].resolve(8192);
         await firstResolutionUpgrade;
-        await wait(240);
+        // The adaptive-resolution debounce is 350 ms before the new frame's
+        // upgrade is dispatched.
+        await wait(420);
         results.resolutionSwitchedToB = switchedPreparationCalls
             .some(call => call.id === 'resolution-b');
         const secondResolutionCall = switchedPreparationCalls
