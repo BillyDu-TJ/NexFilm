@@ -52,6 +52,18 @@ Upon entering the Develop workspace, the toolbar above the main canvas presents 
 5. **Batch Application on Copy Stands (Batch Apply)**: When shooting a full roll on a rigid copy stand where negative positioning remains identical across frames, calibrate the Film Area on your initial frame and save it. Then click **Batch Apply** in the toolbar to broadcast the boundary to all remaining frames in the roll. Target frames inherit the geometry while independently re-measuring localized film base values to compensate for minor light table falloff.
 6. **Film-format aspect locks and whole-area dragging**: The Film Area toolbar offers **3:2**, **1:1**, and **6:7** locks. With a lock active, dragging a corner or edge handle keeps that gate aspect instead of letting one side move independently; choose **Free** for unconstrained adjustment. Drag from inside the polygon to move the entire area without changing its shape, which is useful when a copy-stand frame shifts by a few pixels.
 
+### Local AI Three-Stage Film-Gate Detection and EXIF Orientation
+
+NexFilm's **Auto Area** runs entirely on-device with weights embedded in the application and no network access. Detection proceeds in three stages: 135 sprocket rows establish the pitch and a 1-D side network scores each short-edge position along the strip; format-prior candidate boxes are then checked by a local corner neural verifier to accept high-confidence gates; otherwise Sobel gradient projections and contour search provide fallback candidates ranked by the local box scorer. Source EXIF orientation is applied before detection, so the four normalized corners always map to the current upright preview. Click **Save Area** to confirm manual corner or box adjustments, and use **Batch Apply** when scans share a fixed copy-stand position.
+
+### 1×N Strip Auto-Split Workbench
+
+Open the split workbench from **Tools → Strip Auto-Crop** or the **Library** context menu to process one or more 1×N strip scans. **Detect Frames** finds candidate frames automatically, while **Add Frame**, **Delete Frame**, and **Clear** allow manual correction. Optional guides, frame aspect, safe inset, and tilt refine each split; **Apply to the other strips in this roll** reuses a consistent layout, and each subframe can also be saved as a 16-bit TIFF. **Confirm Split** creates virtual subframes sharing the source file through `source_region`, each with independent geometry, grade, and dust repairs while the original scan stays untouched. **Restore Original** rolls back the split and restores the parent strip.
+
+### Sanitized Film-Area Annotation Export
+
+Choose **Tools → Export Annotations** to export manually confirmed gate quadrilaterals for local model evaluation or training. Frame selection mirrors the strip workbench: the active frame in Develop, otherwise the Library selection, or an empty list that lets the Rust backend export every confirmed frame in the library. After choosing a destination folder, NexFilm writes sanitized previews under `previews/`, labels under `annotations/labels/`, and a manifest with upright normalized points, `user_confirmed` provenance, polarity, and format. Roll IDs and filenames are anonymized, and output inside `test_picture/` is explicitly refused.
+
 ## Geometric Transformations: Rotation, Perspective, and Distortion Correction {#geometry-and-perspective}
 
 Even with bubble levels on reprographic copy stands, subtle tilt or camera pitch misalignments can occur between the camera sensor plane and the film plane. Furthermore, macro lenses at 1:1 reproduction ratios can introduce minor geometric distortion. NexFilm provides comprehensive geometric alignment tools:

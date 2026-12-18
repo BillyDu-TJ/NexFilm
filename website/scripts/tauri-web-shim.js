@@ -494,7 +494,13 @@
     d_min_offset: 0.0,
     d_max_offset: 0.0,
     film_mode: 'Color',
-    lut_path: 'assets/luts/Kodak Portra Endura.cube.gz',
+    film_polarity: 'negative',
+    inversion_enabled: true,
+    lut_path: 'builtin:color-print/kodak-portra-endura',
+    lut_domain: 'cineon_log',
+    paper_tint: 0.0,
+    print_contrast: 0.0,
+    source_region: null,
     lut_opacity: 0.75,
     working_colorspace: 'linear-srgb',
     curve_rgb: [[0, 0], [1, 1]],
@@ -717,17 +723,21 @@
 
       case 'auto_detect_film_border':
         return {
-          crop_rect: { x: 0.04, y: 0.04, width: 0.92, height: 0.92 },
-          angle: 0.0,
-          flip_h: false,
-          flip_v: false,
-          rotate_90_count: 0
+          points: [[0.04, 0.04], [0.96, 0.04], [0.96, 0.96], [0.04, 0.96]],
+          confidence: 'high',
+          status: 'detected_gate'
         };
+
+      case 'get_source_orientation':
+        return 1;
 
       case 'analyze_proxy_base_color':
         return [0.16, 0.44, 0.76];
 
       case 'analyze_proxy_density_limits':
+        if (args?.positiveOptimize) {
+          return { d_min: [0, 0, 0], d_max: [2.7, 2.7, 2.7] };
+        }
         return {
           d_min: [0.16, 0.44, 0.76],
           d_max: [1.86, 2.14, 2.46]
@@ -750,9 +760,9 @@
       case 'set_dust_spots':
         activeParamsState.dust_spots = Array.isArray(args.spots) ? args.spots : [];
         return {
-          rect: { x: 0, y: 0, width: 0, height: 0 },
-          pixelsBase64: '',
-          cleanPixelsBase64: '',
+          proxyWidth: 640,
+          proxyHeight: 400,
+          patches: [],
           spots: activeParamsState.dust_spots
         };
 
@@ -784,6 +794,15 @@
       case 'batch_export_images':
         showPreviewNotice('当前为网页交互预览，下载桌面版即可无损导出 16-bit TIFF/DNG', 'Web demo: Download desktop app for 16-bit TIFF/DNG export.');
         return { exported_count: 4 };
+
+      case 'export_film_gate_annotations':
+        showPreviewNotice('当前为网页交互预览，下载桌面版即可导出脱敏胶片范围标注', 'Web demo: Download desktop app to export sanitized film-area annotations.');
+        return null;
+
+      case 'detect_strip_frames':
+      case 'split_strip_frame':
+        showPreviewNotice('当前为网页交互预览，下载桌面版即可使用长条自动拆帧工作台', 'Web demo: Download desktop app to use strip auto-split.');
+        return null;
 
       case 'open_file_dialog':
       case 'open_lut_dialog':

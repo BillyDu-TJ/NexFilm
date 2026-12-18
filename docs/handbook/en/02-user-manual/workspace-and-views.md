@@ -19,6 +19,7 @@ NexFilm Engine is built around a unified, darkroom-centric single-window interfa
 The application menu bar handles system-wide environment preferences and diagnostic tools:
 - **Preferences**: Allows instant, on-the-fly switching between interface languages (Simplified Chinese `zh-CN` and English `en`) as well as between Darkroom Dark and Light UI themes. Theme and language switches take effect immediately without requiring an engine restart, preserving all active slider positions, curve control points, and canvas viewport coordinates.
 - **View**: Offers direct routing commands across the four core application views alongside the reset view command.
+- **Tools**: Provides three fixed entries—**Strip Auto-Crop** (strip-splitting workbench), **Calibrate Film** (film base / leader calibration), and **Export Annotations** (sanitized annotation export for confirmed film areas). In Develop the active frame takes priority; otherwise Library selection is used, and an empty selection asks the backend to export every confirmed frame in the library.
 - **Help**: Provides version and about information for NexFilm Engine.
 
 Anchored to the right side of the primary header, three global asynchronous task triggers remain permanently accessible across all application screens:
@@ -46,6 +47,8 @@ The core capabilities of the software are segmented into four orthogonal views. 
 </table>
 
 State transitions between views operate with instantaneous reactive synchronisation. Double-clicking any thumbnail in the Library opens the Develop view focused directly on that frame. Conversely, any printer light tweak, curve modification, or crop adjustment made in the Develop view is committed immediately to the local database and reflected in the thumbnail displays across the Library and Filmstrip.
+
+The **Library** right-click menu exposes **Switch to Negative**, **Switch to Positive**, **Strip Auto-Crop**, and **Calibrate Film** for the clicked frame or current multi-selection. In **Develop**, the **Dust & Scratch** button in the top geometry toolbar opens an exclusive manual repair panel and exits Crop, Straighten, and Film Area edit modes. Closing the panel, switching frames, or starting an export drains active strokes and pending commits first.
 
 ## Filmstrip Architecture and Multi-Frame Comparison {#filmstrip-navigation}
 

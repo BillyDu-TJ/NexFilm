@@ -799,6 +799,9 @@ mod tests {
         target: &str,
     ) -> tauri_plugin_updater::Updater {
         app.updater_builder()
+            // Loopback fixtures must never traverse a developer machine's
+            // HTTP(S)_PROXY environment when executing the offline test suite.
+            .no_proxy()
             .target(target)
             .pubkey(TEST_PUBLIC_KEY)
             .endpoints(vec![endpoint.parse().expect("parse updater endpoint")])

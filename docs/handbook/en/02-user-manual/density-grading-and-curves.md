@@ -14,16 +14,18 @@ aliases: ["develop-workspace"]
 
 ## Film Modes, Auto Inversion, and Whole-Roll Batch Inversion {#mode-invert-and-batch}
 
-NexFilm's darkroom inversion engine physically decouples the unique chemistry of monochrome emulsions from multi-layer color couplers. Upon entering the Develop workspace, the mode selector and inversion controls at the top of the inspector govern how raw negative transmission data maps into positive print tones:
+NexFilm's darkroom engine physically separates negative, positive, and monochrome paths. The three-state **Negative | Positive | B&W** capsule at the top of the inspector selects which physical route processes the source pixels:
 
-- **Color Mode**:
-  Engineered specifically for chromogenic color negative films featuring integral orange dye couplers. The engine engages a three-channel logarithmic decoupling pipeline: it calculates unexposed film base density, shifts this reference value to zero density, and reconstructs the positive image using spectral dye uncoupling matrices.
-- **B&W Mode**:
-  Switching to B&W collapses three-channel RGB data into a single optical density channel and turns off color mask subtraction. This mode is made for silver gelatin emulsions such as Ilford HP5 Plus, Kodak Tri-X, and Fomapan, and it avoids the color stains that can appear on black-and-white negatives when the color channels are balanced independently.
+- **Negative**:
+  For chromogenic color negative films with integral orange dye couplers. `Decode ≠ Develop` keeps decoding and development distinct: imports remain in the uninverted decoded preview until the user explicitly clicks **Auto Invert**, which runs three-channel logarithmic decoupling, orange film-base subtraction, and negative density mapping. Uninverted originals can still be previewed or exported in their current decoded state.
+- **Positive**:
+  For reversal, slide, and already printed film. This path skips negative inversion and mask subtraction and maps source-linear transmission directly through physical transmission density to a display positive. D-Min / D-Max, Printer Lights, curves, look, and detail adjust the positive directly, with no negative inversion required.
+- **B&W**:
+  Collapses the three channels into a single optical density channel and disables color-mask subtraction, focusing on the tonal mapping of silver gelatin emulsions such as Ilford HP5 Plus and Kodak Tri-X.
 
 The Actions panel provides three primary triggers:
 1. **Auto Invert**:
-   Targets the active individual frame. The solver analyzes density distributions strictly within the designated Film Area, measures localized film base offsets, calculates optimal density boundaries, and commits all resulting color and curve parameters to the frame history.
+   Available for the active negative frame and triggered manually. The solver analyzes density distributions strictly within the designated Film Area, measures localized film base offsets, calculates optimal density boundaries, and commits the resulting color and curve parameters to the frame history.
 2. **Auto Invert Roll**:
    This option remains hidden or disabled by default. **It unlocks exclusively after completing Calibrate Film Base / Leader within the Library grid**. Because the active roll possesses authentic physical anchors for both the unexposed base and the exposed leader, Auto Invert Roll measures the brightest frame across the entire roll as a unified highlight anchor. It then processes all remaining frames under identical physical baselines, skipping calibration references to prevent intra-roll density shifts.
 3. **Reset**:
@@ -117,6 +119,14 @@ The detail module features sharpening and local contrast controls:
 > Releasing the key returns the canvas to standard color rendering without interrupting scopes or thumbnail caches.
 
 All sharpening, texture, and clarity parameters standardize their physical convolution radii to an image long edge of `2560 px`. Consequently, the sharpening balance viewed on the 2560 preview proxy translates with total pixel parity to multi-megapixel master exports.
+
+### 4. Manual Dust and Scratch Repair (Source-Linear Domain)
+
+The **Dust & Scratch** button in the Develop toolbar opens an exclusive retouch panel and exits Crop, Straighten, and Film Area modes. Repairs are stored per frame as normalized source-space `dust_spots` and applied after geometry/source cropping but before density inversion and **Tone Curve / Detail**, directly in the source-linear domain. They are non-destructive and can be cleared without touching the source scan. Preview, 16-bit export, and contact sheets share the same repair set, and pending stroke commits are drained before switching images or starting an export.
+
+- **Heal / Clone**: **Heal** blends content-aware texture and colour by default without a source point; **Clone** copies from an explicit source. Hold <kbd>Alt</kbd> and click to pick a clone source temporarily. Drag to repair continuous scratches, press <kbd>Esc</kbd> to cancel the current stroke, and press it again to leave Dust mode.
+- **Brush and inspection**: **Size**, **Feather**, and **Opacity** control the brush; **Visualize Spots** overlays high-contrast dust edges with an adjustable **Threshold**; the panel reports the spot count and **Clear All Spots** removes every repair on the frame.
+- **Shortcuts**: Current shortcuts are <kbd>Q</kbd>/<kbd>J</kbd> to toggle mode, <kbd>[</kbd>/<kbd>]</kbd> for brush size (<kbd>Shift</kbd> adjusts feather), <kbd>A</kbd> to toggle spot visualization, and <kbd>Alt</kbd> to temporarily pick a clone source. The older `H` pin-overlay shortcut was removed with the pin view.
 
 ## Scopes System and Highlight / Shadow Clipping Alerts {#scopes-and-clipping}
 

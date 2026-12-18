@@ -640,6 +640,11 @@ pub(crate) fn libraw_flip_from_tiff_orientation(orientation: u16) -> u16 {
     (MAP[(orientation & 7) as usize] - b'0') as u16
 }
 
+pub(crate) fn tiff_orientation_from_libraw_flip(flip: u16) -> u16 {
+    const MAP: [u16; 8] = [1, 2, 4, 3, 5, 8, 6, 7];
+    MAP[(flip & 7) as usize]
+}
+
 pub(crate) fn decode_capture_corrected_input(
     mosaic: &RawMosaic,
     dark: Option<&RawMosaic>,
@@ -1138,6 +1143,7 @@ mod non_macos {
         fn libraw_get_rgb_cam(data: *mut LibRawData, row: c_int, column: c_int) -> f32;
         fn libraw_get_iwidth(data: *mut LibRawData) -> c_int;
         fn libraw_get_iheight(data: *mut LibRawData) -> c_int;
+        fn nexfilm_raw_orientation(data: *mut LibRawData) -> c_int;
         fn nexfilm_raw_mosaic_info(
             data: *mut LibRawData,
             output: *mut NexFilmRawMosaicInfo,
@@ -1247,6 +1253,19 @@ mod non_macos {
             return Err("LibRaw returned empty image dimensions".to_string());
         }
         Ok((width as u32, height as u32))
+    }
+
+    pub(crate) fn raw_orientation<P: AsRef<Path>>(path: P) -> Result<u16, String> {
+        let processor = Processor(unsafe { libraw_init(0) });
+        if processor.0.is_null() {
+            return Err("Failed to initialize LibRaw".to_string());
+        }
+        open_file(processor.0, path.as_ref())?;
+        let flip = unsafe { nexfilm_raw_orientation(processor.0) };
+        if flip < 0 {
+            return Err("LibRaw returned an invalid orientation".to_string());
+        }
+        Ok(super::tiff_orientation_from_libraw_flip(flip as u16))
     }
 
     /// Unpack one already-opened file and copy its CFA buffer.
@@ -1472,8 +1491,8 @@ mod non_macos {
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use non_macos::{
     libraw_decode_raw_mosaic, libraw_extract_camera_rgb_with_policy,
-    libraw_read_raw_container_source, raw_dimensions, read_white_balance, DecodeOptions,
-    ImageFormat, RawProcessor,
+    libraw_read_raw_container_source, raw_dimensions, raw_orientation, read_white_balance,
+    DecodeOptions, ImageFormat, RawProcessor,
 };
 
 #[cfg(target_os = "macos")]
@@ -1696,6 +1715,33 @@ mod macos {
             });
         }
         Ok((width as u32, height as u32))
+    }
+
+    pub(crate) fn raw_orientation<P: AsRef<Path>>(path: P) -> Result<u16, String> {
+        use std::ffi::CString;
+        let path = path.as_ref();
+        let path_text = path
+            .to_str()
+            .ok_or_else(|| format!("Invalid RAW path encoding: {}", path.display()))?;
+        let c_path = CString::new(path_text)
+            .map_err(|error| format!("RAW path contains a null byte: {error}"))?;
+        let data = unsafe { ffi::libraw_init(0) };
+        if data.is_null() {
+            return Err("Failed to initialize LibRaw".to_string());
+        }
+        let result = (|| {
+            let status = unsafe { ffi::libraw_open_file(data, c_path.as_ptr()) };
+            if status != 0 {
+                return Err(format!("LibRaw could not open the RAW header ({status})"));
+            }
+            let flip = unsafe { (*data).sizes.flip };
+            if flip < 0 {
+                return Err("LibRaw returned an invalid orientation".to_string());
+            }
+            Ok(super::tiff_orientation_from_libraw_flip(flip as u16))
+        })();
+        unsafe { ffi::libraw_close(data) };
+        result
     }
 
     /// Multipliers LibRaw resolved while opening the file; see the non-macOS
@@ -1972,9 +2018,13 @@ mod macos {
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use macos::{
     libraw_decode_raw_mosaic, libraw_extract_camera_rgb_with_policy,
-    libraw_read_raw_container_source, raw_dimensions, read_white_balance, DecodeOptions,
-    ImageFormat, RawProcessor,
+    libraw_read_raw_container_source, raw_dimensions, raw_orientation, read_white_balance,
+    DecodeOptions, ImageFormat, RawProcessor,
 };
+
+pub(crate) fn probe_raw_orientation<P: AsRef<Path>>(path: P) -> Result<u16, String> {
+    raw_orientation(path)
+}
 
 // ---------------------------------------------------------------------------
 // Dual-source dispatch (docs/raw-backend-dual-source-plan.md).
@@ -2141,6 +2191,14 @@ mod contract_tests {
             assert_eq!(libraw_flip_from_tiff_orientation(orientation + 8), flip);
         }
         assert_eq!(libraw_flip_from_tiff_orientation(0), 5);
+    }
+
+    #[test]
+    fn libraw_flip_round_trips_to_tiff_orientation() {
+        for orientation in 1u16..=8 {
+            let flip = libraw_flip_from_tiff_orientation(orientation);
+            assert_eq!(tiff_orientation_from_libraw_flip(flip), orientation);
+        }
     }
 
     #[test]

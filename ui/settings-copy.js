@@ -128,6 +128,7 @@
     function createCopyPayload(params, geom, settings, extra = {}) {
         const selectedSettings = normalizeSettings(settings);
         if (selectedSettings.length === 0) throw new Error('At least one setting is required.');
+        const sourcePolarity = extra?.film_polarity || params?.film_polarity || 'negative';
 
         const selectedParams = {};
         const selectedGeom = {};
@@ -145,11 +146,12 @@
         const result = {
             settings: selectedSettings,
             params: selectedParams,
-            geom: selectedGeom
+            geom: selectedGeom,
+            extra: {
+                ...selectedExtra,
+                film_polarity: sourcePolarity
+            }
         };
-        if (Object.keys(selectedExtra).length > 0) {
-            result.extra = selectedExtra;
-        }
         return result;
     }
 
@@ -158,7 +160,9 @@
         const nextGeom = cloneSettingsValue(geom);
         const nextExtra = cloneSettingsValue(extra) || {};
         let selectedSettings = normalizeSettings(payload?.settings || payload?.modules);
-        const sourcePolarity = payload?.extra?.film_polarity || 'negative';
+        const sourcePolarity = payload?.extra?.film_polarity
+            || payload?.params?.film_polarity
+            || 'negative';
         const targetPolarity = nextParams.film_polarity || 'negative';
         const polarityMismatch = sourcePolarity !== targetPolarity;
         if (polarityMismatch) {

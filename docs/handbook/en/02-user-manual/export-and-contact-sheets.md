@@ -40,6 +40,8 @@ The technical specifications, data linearity models, and target applications for
 > [!IMPORTANT] Distinguishing Linear DNG from Camera RAW DNG
 > **Linear DNG is a finished positive master**: inversion, printer lights, and perspective corrections are baked in, while linear dynamic range is retained. **Camera RAW DNG is an unmodified archival container**: it contains no color corrections, inversion, or crop. Output color space and output sharpening do not apply to Camera RAW DNG, and the option is available only when the source is a native camera RAW file (scanner TIFFs cannot be exported as Camera RAW DNG).
 
+Export does not require every frame to be inverted: a negative that has not run Auto Invert can be exported in its current decoded state (original negative export), while positive and developed frames export the current finished render. Virtual subframes created by **Strip Auto-Crop** share one source file through `source_region`; Camera RAW DNG copies the camera mosaic and cannot represent virtual subframes, so export virtual subframes as **16-bit TIFF** or **Linear DNG** instead. Preview, 16-bit export, and contact sheets share the same non-destructive dust repair set.
+
 ## Seven Output ICC Color Spaces and Gamut Mapping {#color-spaces-and-icc}
 
 Color spaces determine how the exported numbers turn into visible color on a display or in ink. NexFilm includes seven standard output spaces, from ordinary screens to cinema archival work, and writes the matching ICC profile into the file:
@@ -105,6 +107,8 @@ When exporting dozens of frames, consistent file naming is essential for catalog
 - `{Date}_{Film}_{Camera}_{Seq}` → Resolves to `2024-11-05_Portra400_LeicaM6_001.tif` (exhaustive archival template);
 - `{Roll}_{Original}_{Seq}` → Resolves to `2024_Tokyo_DSC_1024_001.png` (source provenance template).
 
+When several virtual subframes share one source filename, the exporter automatically appends a stable two-digit subframe index (for example `strip_02.tif`, `strip_03.tif`) to prevent collisions between frames split from the same strip; `{Seq}` continues to follow export order within the roll.
+
 **Filename Sanitization**:
 The template engine replaces invalid filesystem characters (`< > : " / \ | ? *`) and control codes with underscores. It also detects Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`) and prefixes them with an underscore so the files can be written safely on both platforms.
 
@@ -140,6 +144,7 @@ Because 120 film lacks perforations, the engine identifies frame dimensions and 
 ### 3. Layout Aesthetics and Unprocessed Frame Handling
 - **Darkroom Presentation**: Contact sheets sit on a warm matte photographic paper ground (`#E9E9E7`) with pure black negative strips. The footer displays a clean vector lockup of the **NEXFILM** logo alongside Roll ID, Camera, Film Stock, and Date headers.
 - **Handling Uninverted Frames**: If some frames in a roll have not yet been graded in Develop, the engine does not drop raw negative scans into the contact sheet. Those slots show a neutral grey field with a **NOT DEVELOPED** label, so the sheet stays consistent and unfinished work remains visible.
+- **Synchronised Dust Repairs**: Per-frame contact sheet rendering reuses the frame's `dust_spots` repair patches, keeping manual dust and scratch repairs consistent with Develop preview and 16-bit exports.
 
 Generated contact sheets save automatically as `contact_sheet_{roll_id}_{camera}.jpg` in your destination folder.
 

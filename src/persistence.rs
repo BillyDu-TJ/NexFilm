@@ -1106,23 +1106,22 @@ pub fn save_rolls(connection: &mut Connection, rolls: &[Roll]) -> rusqlite::Resu
 pub fn save_rolls_and_pipeline_states(
     connection: &mut Connection,
     rolls: &[Roll],
-    pipeline_states: &[(String, String, PipelineState)],
+    pipeline_states: &[(String, String, String, PipelineState)],
 ) -> rusqlite::Result<()> {
     let transaction = connection.transaction()?;
     replace_rolls(&transaction, rolls)?;
-    for (roll_id, file_path, pipeline_state) in pipeline_states {
+    for (frame_id, _roll_id, _file_path, pipeline_state) in pipeline_states {
         let serialized = serde_json::to_string(pipeline_state)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         transaction.execute(
             "UPDATE image_states
              SET pipeline_state = ?1, math_version = ?2, updated_at = ?3
-             WHERE roll_id = ?4 AND file_path = ?5",
+             WHERE frame_id = ?4",
             rusqlite::params![
                 serialized,
                 math_version_for_contract(pipeline_state.contract),
                 now_timestamp(),
-                roll_id,
-                file_path,
+                frame_id,
             ],
         )?;
     }
@@ -1135,11 +1134,11 @@ pub fn save_rolls_and_pipeline_states(
 pub fn save_rolls_and_pipeline_states_reset_thumbnails(
     connection: &mut Connection,
     rolls: &[Roll],
-    pipeline_states: &[(String, String, PipelineState)],
+    pipeline_states: &[(String, String, String, PipelineState)],
 ) -> rusqlite::Result<()> {
     let transaction = connection.transaction()?;
     replace_rolls(&transaction, rolls)?;
-    for (roll_id, file_path, pipeline_state) in pipeline_states {
+    for (frame_id, _roll_id, _file_path, pipeline_state) in pipeline_states {
         let serialized = serde_json::to_string(pipeline_state)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         transaction.execute(
@@ -1147,13 +1146,12 @@ pub fn save_rolls_and_pipeline_states_reset_thumbnails(
              SET pipeline_state = ?1, rendered_thumb_base64 = NULL,
                  thumbnail_base64 = embedded_thumb_base64, math_version = ?2,
                  updated_at = ?3
-             WHERE roll_id = ?4 AND file_path = ?5",
+             WHERE frame_id = ?4",
             rusqlite::params![
                 serialized,
                 math_version_for_contract(pipeline_state.contract),
                 now_timestamp(),
-                roll_id,
-                file_path,
+                frame_id,
             ],
         )?;
     }
@@ -1650,24 +1648,23 @@ pub fn save_rolls_profile_selection_and_pipeline_states(
     connection: &mut Connection,
     rolls: &[Roll],
     profile_id: Option<&str>,
-    pipeline_states: &[(String, String, PipelineState)],
+    pipeline_states: &[(String, String, String, PipelineState)],
 ) -> rusqlite::Result<()> {
     let transaction = connection.transaction()?;
     replace_rolls(&transaction, rolls)?;
     set_last_used_calibration_profile(&transaction, profile_id)?;
-    for (roll_id, file_path, pipeline_state) in pipeline_states {
+    for (frame_id, _roll_id, _file_path, pipeline_state) in pipeline_states {
         let serialized = serde_json::to_string(pipeline_state)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         transaction.execute(
             "UPDATE image_states
              SET pipeline_state = ?1, math_version = ?2, updated_at = ?3
-             WHERE roll_id = ?4 AND file_path = ?5",
+             WHERE frame_id = ?4",
             rusqlite::params![
                 serialized,
                 math_version_for_contract(pipeline_state.contract),
                 now_timestamp(),
-                roll_id,
-                file_path,
+                frame_id,
             ],
         )?;
     }
@@ -1946,7 +1943,7 @@ pub fn relocate_roll_image(
 ) -> rusqlite::Result<()> {
     let transaction = connection.transaction()?;
     let updated = relocate_image_state(&transaction, roll_id, old_path, new_path)?;
-    if updated != 1 {
+    if updated == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     replace_rolls(&transaction, updated_rolls)?;
@@ -2768,9 +2765,16 @@ mod tests {
         connection
             .execute(
                 "INSERT INTO image_states
-                 (roll_id, file_path, thumbnail_base64, embedded_thumb_base64, rendered_thumb_base64)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params!["roll-a", "frame.dng", "positive", "negative", "positive"],
+                 (frame_id, roll_id, file_path, thumbnail_base64, embedded_thumb_base64, rendered_thumb_base64)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    "frame-1",
+                    "roll-a",
+                    "frame.dng",
+                    "positive",
+                    "negative",
+                    "positive"
+                ],
             )
             .unwrap();
 
@@ -2778,6 +2782,7 @@ mod tests {
             &mut connection,
             std::slice::from_ref(&roll),
             &[(
+                "frame-1".to_string(),
                 "roll-a".to_string(),
                 "frame.dng".to_string(),
                 PipelineState::default(),
@@ -2794,6 +2799,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(thumbnails, ("negative".to_string(), None));
+    }
+
+    #[test]
+    fn pipeline_updates_are_scoped_by_frame_id_for_shared_sources() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        init_schema(&connection).unwrap();
+        let roll = sample_roll("roll-a", &["strip.tif", "strip.tif"]);
+        save_rolls(&mut connection, std::slice::from_ref(&roll)).unwrap();
+        for (frame_id, exposure) in [("frame-1", 0.0f32), ("frame-2", 0.0f32)] {
+            let mut params = TuningParams::default();
+            params.exposure.exposure = exposure;
+            connection
+                .execute(
+                    "INSERT INTO image_states (frame_id, roll_id, file_path, params)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        frame_id,
+                        "roll-a",
+                        "strip.tif",
+                        serde_json::to_string(&params).unwrap()
+                    ],
+                )
+                .unwrap();
+        }
+        let mut first = PipelineState::default();
+        first.processing_report.render_route = "first-only".to_string();
+
+        save_rolls_and_pipeline_states(
+            &mut connection,
+            std::slice::from_ref(&roll),
+            &[(
+                "frame-1".to_string(),
+                "roll-a".to_string(),
+                "strip.tif".to_string(),
+                first.clone(),
+            )],
+        )
+        .unwrap();
+
+        let routes: Vec<String> = connection
+            .prepare("SELECT pipeline_state FROM image_states WHERE roll_id = 'roll-a' ORDER BY frame_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| {
+                let state: PipelineState = serde_json::from_str(&row.unwrap()).unwrap();
+                state.processing_report.render_route
+            })
+            .collect();
+        assert_eq!(routes[0], "first-only");
+        assert_ne!(routes[1], "first-only");
     }
 
     fn sample_calibration_profile(id: &str) -> CalibrationConfigProfile {
@@ -3731,6 +3787,167 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn v123_to_v130_migration_preserves_development_dust_and_lut_reference() {
+        let connection = Connection::open_in_memory().unwrap();
+        configure_connection(&connection).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE image_states (
+                    roll_id TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    thumbnail_base64 TEXT,
+                    embedded_thumb_base64 TEXT,
+                    rendered_thumb_base64 TEXT,
+                    params TEXT,
+                    geom TEXT,
+                    base_color TEXT,
+                    pipeline_state TEXT NOT NULL DEFAULT '{}',
+                    math_version INTEGER NOT NULL DEFAULT 3,
+                    raw_decode_version INTEGER NOT NULL DEFAULT 6,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (roll_id, file_path)
+                );
+                CREATE TABLE rolls (
+                    roll_id TEXT PRIMARY KEY,
+                    date TEXT NOT NULL,
+                    roll_format TEXT NOT NULL,
+                    film_stock TEXT NOT NULL,
+                    camera TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    image_paths TEXT NOT NULL,
+                    density_anchors TEXT NOT NULL DEFAULT '{}',
+                    scanner_profile_id TEXT,
+                    sort_order INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+
+        let legacy_lut_path = r"C:\old\assets\luts\Kodak 2383.cube";
+        let mut developed = TuningParams::default();
+        developed.density.d_min = [0.21, 0.22, 0.23];
+        developed.density.d_max = [1.73, 1.82, 1.91];
+        developed.lut.lut_path = Some(legacy_lut_path.to_string());
+        let undeveloped = TuningParams::default();
+        let legacy_params_json = |params: &TuningParams| {
+            let mut value = serde_json::to_value(params).unwrap();
+            let object = value.as_object_mut().unwrap();
+            for key in [
+                "film_polarity",
+                "inversion_enabled",
+                "source_region",
+                "dust_spots",
+            ] {
+                object.remove(key);
+            }
+            serde_json::to_string(&value).unwrap()
+        };
+
+        for (file_path, params) in [
+            ("developed.dng", &developed),
+            ("undeveloped.dng", &undeveloped),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO image_states (
+                        roll_id, file_path, thumbnail_base64, embedded_thumb_base64,
+                        rendered_thumb_base64, params, geom, base_color, pipeline_state,
+                        math_version, raw_decode_version
+                     ) VALUES ('roll-v123', ?1, 'thumb', 'thumb', NULL, ?2, ?3, ?4, '{}', ?5, ?6)",
+                    rusqlite::params![
+                        file_path,
+                        legacy_params_json(params),
+                        serde_json::to_string(&GeometryState::default()).unwrap(),
+                        serde_json::to_string(&BaseColor::default()).unwrap(),
+                        MATH_VERSION,
+                        RAW_DECODE_VERSION,
+                    ],
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO rolls (
+                    roll_id, date, roll_format, film_stock, camera, notes,
+                    image_paths, density_anchors, sort_order, updated_at
+                 ) VALUES ('roll-v123', '', '135', 'Test', '', '',
+                    '[\"developed.dng\",\"undeveloped.dng\"]', '{}', 0, 0)",
+                [],
+            )
+            .unwrap();
+
+        init_schema(&connection).unwrap();
+
+        let rows = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT frame_id, file_path, film_polarity, inversion_enabled,
+                            dust_spots, params
+                     FROM image_states ORDER BY file_path",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !row.0.trim().is_empty()));
+        assert_ne!(rows[0].0, rows[1].0);
+
+        let developed_row = rows.iter().find(|row| row.1 == "developed.dng").unwrap();
+        let undeveloped_row = rows.iter().find(|row| row.1 == "undeveloped.dng").unwrap();
+        let developed_params: TuningParams = serde_json::from_str(&developed_row.5).unwrap();
+        let undeveloped_params: TuningParams = serde_json::from_str(&undeveloped_row.5).unwrap();
+        for row in [developed_row, undeveloped_row] {
+            assert_eq!(row.2, "negative");
+            assert_eq!(row.4, "[]");
+        }
+        assert_eq!(developed_row.3, 1);
+        assert!(developed_params.inversion_enabled);
+        assert_eq!(undeveloped_row.3, 0);
+        assert!(!undeveloped_params.inversion_enabled);
+
+        let roll_frame_ids: String = connection
+            .query_row(
+                "SELECT frame_ids FROM rolls WHERE roll_id = 'roll-v123'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let roll_frame_ids: Vec<String> = serde_json::from_str(&roll_frame_ids).unwrap();
+        assert_eq!(
+            roll_frame_ids,
+            vec![developed_row.0.clone(), undeveloped_row.0.clone()]
+        );
+
+        let persisted_lut_path = developed_params.lut.lut_path.as_deref().unwrap();
+        assert_eq!(persisted_lut_path, legacy_lut_path);
+        let resolved = crate::lut_catalog::resolve_lut_reference(persisted_lut_path).unwrap();
+        assert_eq!(
+            resolved.file_name().and_then(|name| name.to_str()),
+            Some("Kodak 2383.cube.gz")
+        );
+        assert!(resolved.is_file());
+        let resolved_lut = crate::lut_catalog::resolve_lut(persisted_lut_path).unwrap();
+        assert_eq!(resolved_lut.path, resolved);
+        assert_eq!(
+            resolved_lut.stage,
+            Some(crate::lut_catalog::LutStage::Print)
+        );
     }
 
     #[test]

@@ -9422,9 +9422,7 @@ async fn import_images_with_guard(
                 let embedded_thumbnail_base64 =
                     decode_import_preview_result(path, IMPORT_PREVIEW_LONG_EDGE)?;
                 let id = uuid::Uuid::new_v4().to_string();
-                let mut params = TuningParams::default();
-                params.film_polarity = target_polarity;
-                params.inversion_enabled = false;
+                let params = TuningParams::for_polarity(target_polarity);
                 let geom = crate::app_state::GeometryState::default();
 
                 Ok(FilmItem {
@@ -9515,20 +9513,62 @@ fn activate_library_roll(state: &EngineState, roll: &Roll) -> Result<Vec<String>
         .iter()
         .map(|path| normalize_path(path))
         .collect();
-    let roll_frame_ids: HashSet<&str> = roll.frame_ids.iter().map(String::as_str).collect();
     let is_loose_roll = roll.format == "Loose" || roll.roll_id == "LOOSE_DEFAULT";
     let mut activated_ids = Vec::new();
-    for entry in state.items.iter() {
-        let mut item = write_lock(entry.value());
-        let belongs_to_roll = if roll_frame_ids.is_empty() {
-            roll_paths.contains(&normalize_path(&item.file_path))
-        } else {
-            roll_frame_ids.contains(item.id.as_str())
-        };
-        if item.roll_id == roll.roll_id && belongs_to_roll {
+    if !roll.frame_ids.is_empty() {
+        for frame_id in &roll.frame_ids {
+            let Some(entry) = state.items.get(frame_id) else {
+                continue;
+            };
+            let mut item = write_lock(entry.value());
+            if item.roll_id == roll.roll_id {
+                item.in_library = true;
+                item.is_loose = is_loose_roll;
+                activated_ids.push(item.id.clone());
+            }
+        }
+    } else {
+        let mut matched = state
+            .items
+            .iter()
+            .filter_map(|entry| {
+                let item = read_lock(entry.value());
+                let rank = roll
+                    .image_paths
+                    .iter()
+                    .position(|path| normalize_path(path) == normalize_path(&item.file_path));
+                (item.roll_id == roll.roll_id
+                    && (roll_paths.contains(&normalize_path(&item.file_path)) || rank.is_some()))
+                .then(|| (rank.unwrap_or(usize::MAX), item.id.clone()))
+            })
+            .collect::<Vec<_>>();
+        matched.sort();
+        for (_, id) in matched {
+            let Some(entry) = state.items.get(&id) else {
+                continue;
+            };
+            let mut item = write_lock(entry.value());
+            if item.roll_id != roll.roll_id {
+                continue;
+            }
             item.in_library = true;
             item.is_loose = is_loose_roll;
             activated_ids.push(item.id.clone());
+        }
+    }
+    // Entering the Library/Filmstrip must follow the Roll's logical frame
+    // order, not whichever order SQLite or the DashMap happened to return.
+    if !activated_ids.is_empty() {
+        let mut order = write_lock(&state.item_order);
+        let insertion = activated_ids
+            .iter()
+            .filter_map(|id| order.iter().position(|existing| existing == id))
+            .min()
+            .unwrap_or(order.len());
+        order.retain(|id| !activated_ids.iter().any(|activated| activated == id));
+        let insertion = insertion.min(order.len());
+        for (offset, id) in activated_ids.iter().enumerate() {
+            order.insert(insertion + offset, id.clone());
         }
     }
     Ok(activated_ids)
@@ -9724,19 +9764,57 @@ fn replace_roll_strip_group(
     roll.frame_ids = frame_ids;
 }
 
+/// Lightweight source dimensions for the subframe workbench. Reads only the
+/// container header (TIFF/RAW IFD0) when possible and otherwise falls back to
+/// the same bounded downsampled preview the Develop workbench displays.
+fn strip_source_dimensions(file_path: &str) -> Result<(u32, u32), String> {
+    let orientation = read_raw_tiff_orientation(file_path);
+    if let Ok((width, height)) = image::image_dimensions(file_path) {
+        if width > 0 && height > 0 {
+            let (width, height) = if matches!(orientation, 5 | 6 | 7 | 8) {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            return Ok((width, height));
+        }
+    }
+    let encoded = decode_develop_preview_base64(file_path, 2560)
+        .ok_or_else(|| format!("Could not read strip dimensions for {file_path}"))?;
+    let oriented = orient_base64_preview_if_needed(&encoded, orientation, 2560).unwrap_or(encoded);
+    let image = decode_base64_image(&oriented)
+        .ok_or_else(|| format!("Could not decode strip preview for {file_path}"))?;
+    Ok((image.width(), image.height()))
+}
+
+/// Decode the strip analysis image through the same bounded preview path as
+/// `get_embedded_preview` (long edge <= 2560, EXIF orientation applied), so
+/// detector coordinates align 1:1 with the workbench canvas.
+fn decode_strip_analysis_image(file_path: &str) -> Result<image::DynamicImage, String> {
+    const STRIP_ANALYSIS_EDGE: u32 = 2560;
+    let orientation = read_raw_tiff_orientation(file_path);
+    let encoded = decode_develop_preview_base64(file_path, STRIP_ANALYSIS_EDGE)
+        .ok_or_else(|| format!("Could not decode a bounded strip preview for {file_path}"))?;
+    let oriented = orient_base64_preview_if_needed(&encoded, orientation, STRIP_ANALYSIS_EDGE)
+        .unwrap_or(encoded);
+    decode_base64_image(&oriented)
+        .ok_or_else(|| format!("Could not decode strip preview pixels for {file_path}"))
+}
+
 #[tauri::command]
 pub async fn detect_strip_frames(
     frame_id: String,
     safe_inset: Option<f32>,
     use_existing: Option<bool>,
+    frame_aspect: Option<f32>,
     state: State<'_, EngineState>,
 ) -> Result<StripDetectionView, String> {
     let parent_id = strip_parent_id(&state, &frame_id)?;
-    let parent_entry = state
-        .items
-        .get(&parent_id)
-        .ok_or_else(|| format!("Parent strip is no longer available: {parent_id}"))?;
     let (file_path, roll_id) = {
+        let parent_entry = state
+            .items
+            .get(&parent_id)
+            .ok_or_else(|| format!("Parent strip is no longer available: {parent_id}"))?;
         let item = read_lock(parent_entry.value());
         (item.file_path.clone(), item.roll_id.clone())
     };
@@ -9768,11 +9846,11 @@ pub async fn detect_strip_frames(
         };
         frames.sort_by_key(|frame| frame.frame_index);
         if !frames.is_empty() {
-            let (source_width, source_height) = {
-                let item = read_lock(parent_entry.value());
-                let fallback = decode_image_buffer(&item.file_path, DecodeMode::DevelopProxy)?;
-                fallback.dimensions()
-            };
+            let dimensions_path = file_path.clone();
+            let (source_width, source_height) =
+                tokio::task::spawn_blocking(move || strip_source_dimensions(&dimensions_path))
+                    .await
+                    .map_err(|error| format!("Strip dimension worker failed: {error}"))??;
             return Ok(StripDetectionView {
                 parent_frame_id: parent_id,
                 roll_id,
@@ -9794,16 +9872,18 @@ pub async fn detect_strip_frames(
         }
     }
 
-    let pitch_ratio = crate::strip_split::strip_pitch_ratio(&roll_format);
     let rebate_inset = crate::strip_split::format_rebate_inset(&roll_format);
     let requested_inset = safe_inset.unwrap_or(0.015);
+    let aspect_override = frame_aspect.filter(|value| value.is_finite() && *value > 0.05);
+    let detection_path = file_path.clone();
     let detection = tokio::task::spawn_blocking(move || {
-        let image = decode_image_buffer(&file_path, DecodeMode::DevelopProxy)?;
-        let detection = crate::strip_split::detect_strip_frames_with_insets(
-            &image::DynamicImage::ImageRgb16(image),
-            pitch_ratio,
+        let image = decode_strip_analysis_image(&detection_path)?;
+        let detection = crate::strip_split::detect_strip_frames_with_format(
+            &image,
+            Some(roll_format.as_str()),
             requested_inset,
             requested_inset + rebate_inset,
+            aspect_override,
         )?;
         Ok::<_, String>((detection, file_path))
     })
@@ -9880,100 +9960,252 @@ fn strip_candidate_id(item: &FilmItem, roll_id: &str) -> Option<String> {
     (ratio >= 2.8 || ratio <= 0.36).then(|| item.id.clone())
 }
 
-#[tauri::command]
-pub async fn split_strip_frame(
-    frame_id: String,
+fn source_region_iou(left: &SourceRegion, right: &SourceRegion) -> f32 {
+    let left_x2 = left.x + left.width;
+    let left_y2 = left.y + left.height;
+    let right_x2 = right.x + right.width;
+    let right_y2 = right.y + right.height;
+    let overlap_width = (left_x2.min(right_x2) - left.x.max(right.x)).max(0.0);
+    let overlap_height = (left_y2.min(right_y2) - left.y.max(right.y)).max(0.0);
+    let intersection = overlap_width * overlap_height;
+    let union = left.width * left.height + right.width * right.height - intersection;
+    if union > 1.0e-6 {
+        intersection / union
+    } else {
+        0.0
+    }
+}
+
+struct SplitStripContext {
+    parent_id: String,
+    parent_entry: Arc<RwLock<FilmItem>>,
+    roll_id: String,
+    file_path: String,
+    embedded_thumbnail: String,
+    parent_polarity: FilmPolarity,
+    parent_film_mode: FilmMode,
+    pipeline_state: PipelineState,
+    is_loose: bool,
+    old_child_ids: Vec<String>,
+    old_children: Vec<(String, FilmItem, Option<SourceRegion>)>,
+    rolls: Vec<Roll>,
+}
+
+struct SplitStripCommit {
+    parent_id: String,
+    parent_entry: Arc<RwLock<FilmItem>>,
+    old_child_ids: Vec<String>,
+    children: Vec<FilmItem>,
+    rolls: Vec<Roll>,
+}
+
+fn prepare_split_strip_frame(
+    state: &EngineState,
+    frame_id: &str,
     frames: Vec<SourceRegion>,
-    state: State<'_, EngineState>,
-) -> Result<Vec<FilmstripItem>, String> {
+) -> Result<(SplitStripContext, Vec<SourceRegion>), String> {
     if frames.is_empty() {
         return Err("At least one subframe is required.".to_string());
     }
-    let parent_id = strip_parent_id(&state, &frame_id)?;
-    let _mutation = state.roll_mutation.lock().await;
+    let parent_id = strip_parent_id(state, frame_id)?;
     let parent_entry = state
         .items
         .get(&parent_id)
         .ok_or_else(|| format!("Parent strip is no longer available: {parent_id}"))?
         .clone();
-    let (roll_id, file_path, embedded_thumbnail, parent_params, pipeline_state, is_loose) = {
+    let (
+        roll_id,
+        file_path,
+        embedded_thumbnail,
+        parent_polarity,
+        parent_film_mode,
+        pipeline_state,
+        is_loose,
+    ) = {
         let item = read_lock(&parent_entry);
         (
             item.roll_id.clone(),
             item.file_path.clone(),
             item.embedded_thumbnail_base64.clone(),
-            item.params.clone(),
+            item.params.film_polarity,
+            item.params.film_mode.clone(),
             item.pipeline_state.clone(),
             item.is_loose,
         )
     };
-    let old_child_ids = existing_strip_children(&state, &parent_id);
-    let mut rolls = read_lock(&state.rolls).clone();
+    let old_child_ids = existing_strip_children(state, &parent_id);
+    let old_children = old_child_ids
+        .iter()
+        .filter_map(|child_id| {
+            let entry = state.items.get(child_id)?;
+            let item = read_lock(entry.value());
+            Some((
+                child_id.clone(),
+                item.clone(),
+                item.params.source_region.clone(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let rolls = read_lock(&state.rolls).clone();
+    Ok((
+        SplitStripContext {
+            parent_id,
+            parent_entry,
+            roll_id,
+            file_path,
+            embedded_thumbnail,
+            parent_polarity,
+            parent_film_mode,
+            pipeline_state,
+            is_loose,
+            old_child_ids,
+            old_children,
+            rolls,
+        },
+        frames,
+    ))
+}
+
+fn build_split_strip_children(
+    context: &SplitStripContext,
+    frames: Vec<SourceRegion>,
+) -> Result<(Vec<FilmItem>, Vec<String>, Vec<Roll>), String> {
+    let mut rolls = context.rolls.clone();
     let roll = rolls
         .iter_mut()
-        .find(|roll| roll.roll_id == roll_id)
-        .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
+        .find(|roll| roll.roll_id == context.roll_id)
+        .ok_or_else(|| format!("Roll not found: {}", context.roll_id))?;
     let mut children = Vec::with_capacity(frames.len());
     let mut replacements = Vec::with_capacity(frames.len());
+    let source_orientation = read_raw_tiff_orientation(&context.file_path);
+    let mut used_old = vec![false; context.old_children.len()];
     for (index, mut region) in frames.into_iter().enumerate() {
         let frame_index = index as u32 + 1;
-        region.parent_frame_id = Some(parent_id.clone());
+        region.parent_frame_id = Some(context.parent_id.clone());
         region.frame_index = Some(frame_index);
-        let id = uuid::Uuid::new_v4().to_string();
-        let mut params = parent_params.clone();
-        params.source_region = Some(region.clone());
-        params.inversion_enabled = false;
-        params.density = crate::app_state::DensityParams::default();
-        let thumbnail = crate::source_region::crop_base64_thumbnail(&embedded_thumbnail, &region)
-            .unwrap_or_else(|| FALLBACK_THUMB.to_string());
-        let child = FilmItem {
-            id: id.clone(),
-            roll_id: roll_id.clone(),
-            file_path: file_path.clone(),
-            embedded_thumbnail_base64: thumbnail,
-            rendered_thumbnail_base64: None,
-            original_proxy: None,
-            proxy_image: None,
-            prophoto_estimate_proxy: None,
-            relative_transmission_proxy: None,
-            relative_transmission_quality: None,
-            pristine_proxy: None,
-            base_color: BaseColor::default(),
-            runtime_pipeline_state: None,
-            runtime_density_provenance: None,
-            runtime_pipeline_key: None,
-            runtime_frame_base: None,
-            runtime_frame_highlight: None,
-            pipeline_state: pipeline_state.clone(),
-            params,
-            geom: GeometryState::default(),
-            is_loose,
-            in_library: true,
+        let thumbnail = crop_parent_embedded_thumbnail(
+            &context.embedded_thumbnail,
+            &region,
+            source_orientation,
+        )
+        .unwrap_or_else(|| FALLBACK_THUMB.to_string());
+        // Re-splitting an already split strip must not destroy edits made to
+        // existing subframes. Match by frame index first, then by the largest
+        // IoU overlap with the old source region.
+        let best_match = context
+            .old_children
+            .iter()
+            .enumerate()
+            .filter(|(old_index, _)| !used_old[*old_index])
+            .filter_map(|(old_index, (_, _, old_region))| {
+                let old_region = old_region.as_ref()?;
+                let index_match = old_region.frame_index == Some(frame_index);
+                let iou = source_region_iou(old_region, &region);
+                let eligible = index_match || iou > 0.15;
+                eligible.then_some((iou + if index_match { 0.25 } else { 0.0 }, old_index))
+            })
+            .max_by(|left, right| left.0.total_cmp(&right.0));
+        let child = if let Some((_, old_index)) = best_match {
+            used_old[old_index] = true;
+            let (old_id, old_item, _) = &context.old_children[old_index];
+            let mut reused = old_item.clone();
+            reused.id = old_id.clone();
+            reused.roll_id = context.roll_id.clone();
+            reused.file_path = context.file_path.clone();
+            reused.is_loose = context.is_loose;
+            reused.in_library = true;
+            reused.params.source_region = Some(region.clone());
+            reused.embedded_thumbnail_base64 = thumbnail;
+            reused.rendered_thumbnail_base64 = None;
+            reused.original_proxy = None;
+            reused.proxy_image = None;
+            reused.prophoto_estimate_proxy = None;
+            reused.relative_transmission_proxy = None;
+            reused.relative_transmission_quality = None;
+            reused.pristine_proxy = None;
+            reused.runtime_pipeline_state = None;
+            reused.runtime_density_provenance = None;
+            reused.runtime_pipeline_key = None;
+            reused.runtime_frame_base = None;
+            reused.runtime_frame_highlight = None;
+            reused
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut params = TuningParams::for_polarity(context.parent_polarity);
+            params.film_mode = context.parent_film_mode.clone();
+            params.source_region = Some(region.clone());
+            FilmItem {
+                id,
+                roll_id: context.roll_id.clone(),
+                file_path: context.file_path.clone(),
+                embedded_thumbnail_base64: thumbnail,
+                rendered_thumbnail_base64: None,
+                original_proxy: None,
+                proxy_image: None,
+                prophoto_estimate_proxy: None,
+                relative_transmission_proxy: None,
+                relative_transmission_quality: None,
+                pristine_proxy: None,
+                base_color: BaseColor::default(),
+                runtime_pipeline_state: None,
+                runtime_density_provenance: None,
+                runtime_pipeline_key: None,
+                runtime_frame_base: None,
+                runtime_frame_highlight: None,
+                pipeline_state: context.pipeline_state.clone(),
+                params,
+                geom: GeometryState::default(),
+                is_loose: context.is_loose,
+                in_library: true,
+            }
         };
-        replacements.push((id, file_path.clone()));
+        replacements.push((child.id.clone(), context.file_path.clone()));
         children.push(child);
     }
-    replace_roll_strip_group(roll, &parent_id, &old_child_ids, &replacements);
-    let persisted_rolls = rolls.clone();
-    let persisted_remove_ids = old_child_ids.clone();
-    let children = tokio::task::spawn_blocking(move || {
-        let mut connection = persistence::open_connection()
-            .map_err(|error| format!("Failed to open image database: {error}"))?;
-        persistence::replace_virtual_frames_and_rolls(
-            &mut connection,
-            &persisted_remove_ids,
-            &children,
-            &persisted_rolls,
-        )
-        .map_err(|error| format!("Failed to persist virtual subframes: {error}"))?;
-        update_rolls_compatibility_mirror(&persisted_rolls);
-        Ok::<_, String>(children)
-    })
-    .await
-    .map_err(|error| format!("Virtual subframe worker failed: {error}"))??;
+    replace_roll_strip_group(
+        roll,
+        &context.parent_id,
+        &context.old_child_ids,
+        &replacements,
+    );
+    let remove_ids = context
+        .old_children
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !used_old[*index])
+        .map(|(_, (id, _, _))| id.clone())
+        .collect::<Vec<_>>();
+    Ok((children, remove_ids, rolls))
+}
 
+fn commit_split_strip_frame(
+    context: &SplitStripContext,
+    frames: Vec<SourceRegion>,
+    connection: &mut rusqlite::Connection,
+) -> Result<SplitStripCommit, String> {
+    let (children, remove_ids, rolls) = build_split_strip_children(context, frames)?;
+    persistence::replace_virtual_frames_and_rolls(connection, &remove_ids, &children, &rolls)
+        .map_err(|error| format!("Failed to persist virtual subframes: {error}"))?;
+    Ok(SplitStripCommit {
+        parent_id: context.parent_id.clone(),
+        parent_entry: context.parent_entry.clone(),
+        old_child_ids: context.old_child_ids.clone(),
+        children,
+        rolls,
+    })
+}
+
+fn apply_split_strip_commit(state: &EngineState, commit: SplitStripCommit) -> Vec<FilmstripItem> {
+    let SplitStripCommit {
+        parent_id,
+        parent_entry,
+        old_child_ids,
+        children,
+        rolls,
+    } = commit;
     for child_id in &old_child_ids {
         state.items.remove(child_id);
+        state.dust_work_proxies.remove(child_id);
     }
     {
         let mut parent = write_lock(&parent_entry);
@@ -9992,6 +10224,16 @@ pub async fn split_strip_frame(
         .iter()
         .map(|child| child.id.clone())
         .collect::<Vec<_>>();
+    {
+        let mut active = write_lock(&state.active_id);
+        if let Some(active_id) = active.as_deref() {
+            if old_child_ids.iter().any(|child| child == active_id)
+                && !child_ids.iter().any(|child| child == active_id)
+            {
+                *active = child_ids.first().cloned();
+            }
+        }
+    }
     let insertion_anchor = {
         let order = read_lock(&state.item_order);
         order
@@ -10016,11 +10258,46 @@ pub async fn split_strip_frame(
             .insert(child.id.clone(), Arc::new(RwLock::new(child)));
     }
     *write_lock(&state.rolls) = rolls;
-    Ok(child_ids
+    child_ids
         .iter()
         .filter_map(|id| state.items.get(id))
         .map(|entry| filmstrip_item(&read_lock(entry.value())))
-        .collect())
+        .collect()
+}
+
+#[cfg(test)]
+fn split_strip_frame_with_connection(
+    state: &EngineState,
+    frame_id: &str,
+    frames: Vec<SourceRegion>,
+    connection: &mut rusqlite::Connection,
+) -> Result<Vec<FilmstripItem>, String> {
+    let (context, frames) = prepare_split_strip_frame(state, frame_id, frames)?;
+    let commit = commit_split_strip_frame(&context, frames, connection)?;
+    Ok(apply_split_strip_commit(state, commit))
+}
+
+#[tauri::command]
+pub async fn split_strip_frame(
+    frame_id: String,
+    frames: Vec<SourceRegion>,
+    state: State<'_, EngineState>,
+) -> Result<Vec<FilmstripItem>, String> {
+    if frames.is_empty() {
+        return Err("At least one subframe is required.".to_string());
+    }
+    let _mutation = state.roll_mutation.lock().await;
+    let (context, frames) = prepare_split_strip_frame(state.inner(), &frame_id, frames)?;
+    let commit = tokio::task::spawn_blocking(move || {
+        let mut connection = persistence::open_connection()
+            .map_err(|error| format!("Failed to open image database: {error}"))?;
+        let commit = commit_split_strip_frame(&context, frames, &mut connection)?;
+        update_rolls_compatibility_mirror(&commit.rolls);
+        Ok::<_, String>(commit)
+    })
+    .await
+    .map_err(|error| format!("Strip split worker failed: {error}"))??;
+    Ok(apply_split_strip_commit(state.inner(), commit))
 }
 
 #[tauri::command]
@@ -10095,6 +10372,7 @@ pub async fn restore_strip_parent(
 pub async fn export_strip_subframes_as_tiff(
     frame_id: String,
     frames: Vec<SourceRegion>,
+    output_dir: Option<String>,
     state: State<'_, EngineState>,
 ) -> Result<Vec<String>, String> {
     if frames.is_empty() {
@@ -10106,16 +10384,29 @@ pub async fn export_strip_subframes_as_tiff(
         .get(&parent_id)
         .ok_or_else(|| format!("Parent strip is no longer available: {parent_id}"))?;
     let file_path = read_lock(parent_entry.value()).file_path.clone();
-    let folder = tokio::task::spawn_blocking(|| {
-        FileDialog::new()
-            .set_title("Export Subframes as 16-bit TIFF")
-            .pick_folder()
-    })
-    .await
-    .map_err(|error| format!("Dialog error: {error:?}"))?
-    .ok_or_else(|| "Cancelled".to_string())?;
+    let folder = match output_dir
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        Some(existing) => std::path::PathBuf::from(existing),
+        None => tokio::task::spawn_blocking(|| {
+            FileDialog::new()
+                .set_title("Export Subframes as 16-bit TIFF")
+                .pick_folder()
+        })
+        .await
+        .map_err(|error| format!("Dialog error: {error:?}"))?
+        .ok_or_else(|| "Cancelled".to_string())?,
+    };
     tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&folder)
+            .map_err(|error| format!("Failed to create {}: {error}", folder.display()))?;
         let source = decode_export_source(&file_path)?;
+        let profile = export_profile_for_output(
+            ExportFormat::TiffLinear,
+            crate::color_science::DENSITY_CAPTURE_PROFILE,
+        )
+        .ok_or_else(|| "Could not build the TIFF colour profile".to_string())?;
         let stem = std::path::Path::new(&file_path)
             .file_stem()
             .unwrap_or_default()
@@ -10130,9 +10421,14 @@ pub async fn export_strip_subframes_as_tiff(
                 output = folder.join(format!("{stem}_subframe_{suffix}.tif"));
             }
             let crop = crate::source_region::crop_u16(&source, &region);
-            image::DynamicImage::ImageRgb16(crop)
-                .save_with_format(&output, image::ImageFormat::Tiff)
-                .map_err(|error| format!("Failed to write {}: {error}", output.display()))?;
+            write_export_image_with_profile(
+                crop,
+                &output,
+                ExportFormat::TiffLinear,
+                100,
+                None,
+                Some(&profile),
+            )?;
             written.push(output.to_string_lossy().to_string());
         }
         Ok::<_, String>(written)
@@ -12060,16 +12356,16 @@ pub async fn get_embedded_preview(
         }
         (item.file_path.clone(), item.params.source_region.clone())
     };
+    let orientation = read_raw_tiff_orientation(&file_path);
 
     tokio::task::spawn_blocking(move || {
         decode_develop_preview_base64(&file_path, 2560)
             .and_then(|encoded| {
-                source_region
-                    .as_ref()
-                    .and_then(|region| {
-                        crate::source_region::crop_base64_thumbnail(&encoded, region)
-                    })
-                    .or(Some(encoded))
+                let encoded = orient_base64_preview_if_needed(&encoded, orientation, 2560)?;
+                match source_region.as_ref() {
+                    Some(region) => crate::source_region::crop_base64_thumbnail(&encoded, region),
+                    None => Some(encoded),
+                }
             })
             .unwrap_or_else(|| FALLBACK_THUMB.to_string())
     })
@@ -12311,6 +12607,18 @@ fn retain_active_dust_work_proxy(state: &EngineState, active_id: &str) {
     state.dust_work_proxies.retain(|key, _| key == active_id);
 }
 
+fn prepare_proxy_decode_long_edge(
+    target_long_edge: u32,
+    current_long_edge: u32,
+    active_frame_has_dust_source: bool,
+) -> u32 {
+    if active_frame_has_dust_source {
+        target_long_edge
+    } else {
+        target_long_edge.max(current_long_edge)
+    }
+}
+
 fn apply_dust_spots_to_prepared_proxy(
     prepared: &mut PreparedProxy,
     dust_clean: &DustWorkingProxy,
@@ -12389,6 +12697,98 @@ fn reconcile_retained_dust_proxy(
     }
 }
 
+fn remove_mismatched_dust_work_proxy(
+    state: &EngineState,
+    id: &str,
+    expected_dimensions: Option<(u32, u32)>,
+) {
+    let Some(proxy_arc) = state
+        .dust_work_proxies
+        .get(id)
+        .map(|entry| entry.value().clone())
+    else {
+        return;
+    };
+    let matches = expected_dimensions.is_some_and(|dimensions| {
+        read_lock(&proxy_arc)
+            .as_ref()
+            .is_some_and(|proxy| proxy.clean.dimensions() == dimensions)
+    });
+    if !matches {
+        state.dust_work_proxies.remove(id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_prepared_proxy_and_dust_source(
+    state: &EngineState,
+    id: &str,
+    item: &mut FilmItem,
+    mut prepared: PreparedProxy,
+    mut dust_clean: Option<DustWorkingProxy>,
+    applied_spots: &mut Vec<DustSpot>,
+    dust_encoding: DustProxyEncoding,
+    loaded_long_edge: u32,
+    retained_long_edge: u32,
+    resolution_changed: bool,
+    missing_auxiliary: bool,
+) -> bool {
+    let active_frame = read_lock(&state.active_id).as_deref() == Some(id);
+    let active_frame_missing_dust_source = active_frame
+        && !item.params.dust_spots.is_empty()
+        && !state.dust_work_proxies.contains_key(id);
+    let replace_proxy = loaded_long_edge > retained_long_edge
+        || resolution_changed
+        || missing_auxiliary
+        || (loaded_long_edge == retained_long_edge && active_frame_missing_dust_source);
+    if replace_proxy || dust_clean.is_some() || !item.params.dust_spots.is_empty() {
+        dust_clean = reconcile_retained_dust_proxy(
+            item,
+            &mut prepared,
+            dust_clean,
+            applied_spots,
+            dust_encoding,
+        );
+    }
+    if replace_proxy {
+        item.original_proxy = None;
+        item.proxy_image = Some(prepared.transport);
+        item.prophoto_estimate_proxy = prepared.prophoto_estimate;
+        item.relative_transmission_proxy = prepared
+            .capture_corrected
+            .as_ref()
+            .map(|data| data.image.clone());
+        item.relative_transmission_quality = prepared.capture_corrected.map(|data| data.quality);
+        item.pristine_proxy = None;
+    }
+    if active_frame {
+        retain_active_dust_work_proxy(state, id);
+        let final_dimensions = item.proxy_image.as_ref().map(|image| image.dimensions());
+        if let Some(dust_clean) = dust_clean {
+            if final_dimensions == Some(dust_clean.clean.dimensions()) {
+                if let Some(proxy_arc) = state
+                    .dust_work_proxies
+                    .get(id)
+                    .map(|entry| entry.value().clone())
+                {
+                    *write_lock(&proxy_arc) = Some(dust_clean);
+                } else {
+                    state
+                        .dust_work_proxies
+                        .insert(id.to_string(), Arc::new(RwLock::new(Some(dust_clean))));
+                }
+            } else {
+                remove_mismatched_dust_work_proxy(state, id, final_dimensions);
+            }
+        } else if item.params.dust_spots.is_empty() || final_dimensions.is_none() {
+            state.dust_work_proxies.remove(id);
+        } else {
+            remove_mismatched_dust_work_proxy(state, id, final_dimensions);
+        }
+    }
+    replace_proxy
+}
+
 #[tauri::command]
 pub async fn prepare_proxy(
     id: String,
@@ -12443,8 +12843,15 @@ pub async fn prepare_proxy(
             ),
         )
     };
+    let active_frame_has_dust_source = dust_spots_empty
+        || read_lock(&state.active_id).as_deref() != Some(id.as_str())
+        || state.dust_work_proxies.contains_key(&id);
     let decode_target_long_edge = crate::source_region::region_adjusted_decode_target(
-        target_long_edge,
+        prepare_proxy_decode_long_edge(
+            target_long_edge,
+            current_long_edge,
+            active_frame_has_dust_source,
+        ),
         source_region.as_ref(),
     );
     let mut persisted_state = initial_persisted_state.clone();
@@ -12518,9 +12925,6 @@ pub async fn prepare_proxy(
         }
         _ => true,
     };
-    let active_frame_has_dust_source = dust_spots_empty
-        || read_lock(&state.active_id).as_deref() != Some(id.as_str())
-        || state.dust_work_proxies.contains_key(&id);
     if current_long_edge >= target_long_edge
         && cached_resolution_key.as_deref() == Some(initial_resolution_key.as_str())
         && auxiliary_ready
@@ -12769,7 +13173,7 @@ pub async fn prepare_proxy(
         use_smart_auto_compatibility_proxy,
         contract,
     );
-    let mut dust_clean = if applied_spots.is_empty() {
+    let dust_clean = if applied_spots.is_empty() {
         None
     } else {
         let quality_valid = prepared
@@ -12927,47 +13331,19 @@ pub async fn prepare_proxy(
             }
             _ => false,
         };
-        let replace_proxy =
-            loaded_long_edge > retained_long_edge || resolution_changed || missing_auxiliary;
-        if replace_proxy || dust_clean.is_some() || !item.params.dust_spots.is_empty() {
-            dust_clean = reconcile_retained_dust_proxy(
-                &item,
-                &mut prepared,
-                dust_clean,
-                &mut applied_spots,
-                dust_encoding,
-            );
-        }
-        if replace_proxy {
-            item.original_proxy = None;
-            item.proxy_image = Some(prepared.transport);
-            item.prophoto_estimate_proxy = prepared.prophoto_estimate;
-            item.relative_transmission_proxy = prepared
-                .capture_corrected
-                .as_ref()
-                .map(|data| data.image.clone());
-            item.relative_transmission_quality =
-                prepared.capture_corrected.map(|data| data.quality);
-            item.pristine_proxy = None;
-        }
-        if read_lock(&state.active_id).as_deref() == Some(id.as_str()) {
-            retain_active_dust_work_proxy(&state, &id);
-            if let Some(dust_clean) = dust_clean {
-                if let Some(proxy_arc) = state
-                    .dust_work_proxies
-                    .get(&id)
-                    .map(|entry| entry.value().clone())
-                {
-                    *write_lock(&proxy_arc) = Some(dust_clean);
-                } else {
-                    state
-                        .dust_work_proxies
-                        .insert(id.clone(), Arc::new(RwLock::new(Some(dust_clean))));
-                }
-            } else if item.params.dust_spots.is_empty() {
-                state.dust_work_proxies.remove(&id);
-            }
-        }
+        commit_prepared_proxy_and_dust_source(
+            &state,
+            &id,
+            &mut item,
+            prepared,
+            dust_clean,
+            &mut applied_spots,
+            dust_encoding,
+            loaded_long_edge,
+            retained_long_edge,
+            resolution_changed,
+            missing_auxiliary,
+        );
         item.runtime_frame_base = reconciled.frame_base;
         item.runtime_frame_highlight = reconciled.frame_highlight;
         // The retired marker is never written back: the input class decides only
@@ -13685,8 +14061,43 @@ pub async fn apply_film_base(
 #[tauri::command]
 pub async fn analyze_proxy_density_limits(
     id: String,
+    positive_optimize: Option<bool>,
     state: State<'_, EngineState>,
 ) -> Result<AutoColorLimits, String> {
+    if positive_optimize.unwrap_or(false) {
+        let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
+        return tokio::task::spawn_blocking(move || {
+            let (proxy, quality, geom) = {
+                let item = read_lock(&item_arc);
+                if !item.params.film_polarity.is_positive() {
+                    return Err(
+                        "Positive Auto Optimize only applies to positive frames.".to_string()
+                    );
+                }
+                if let Some(relative) = item.relative_transmission_proxy.as_ref() {
+                    (
+                        relative.clone(),
+                        item.relative_transmission_quality.clone(),
+                        item.geom.clone(),
+                    )
+                } else if let Some(prophoto) = item.prophoto_estimate_proxy.as_ref() {
+                    (prophoto.clone(), None, item.geom.clone())
+                } else if let Some(legacy) = item.proxy_image.as_ref() {
+                    let converted =
+                        ImageBuffer::from_fn(legacy.width(), legacy.height(), |x, y| {
+                            let pixel = legacy.get_pixel(x, y).0;
+                            Rgb(pixel.map(|value| value as f32 / 65535.0))
+                        });
+                    (converted, None, item.geom.clone())
+                } else {
+                    return Err("PROXY_NOT_READY".to_string());
+                }
+            };
+            compute_positive_auto_density_limits(&proxy, quality.as_ref(), &geom)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
     let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
     tokio::task::spawn_blocking(move || {
         let (
@@ -13835,9 +14246,144 @@ pub async fn analyze_proxy_density_limits(
     .map_err(|error| error.to_string())?
 }
 
+/// Constrained positive dynamic-range analysis. It reads the prepared proxy
+/// without mutating frame state or measuring a film base. The highlight
+/// endpoint stays at physical zero so a bright sky or sunset never gets
+/// normalized to white; only the dense-shadow endpoint is gently trimmed from
+/// a robust luminance percentile inside a narrow safe window.
+fn compute_positive_auto_density_limits(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    geom: &GeometryState,
+) -> Result<AutoColorLimits, String> {
+    const POSITIVE_AUTO_MAX_DENSITY_FLOOR: f32 = 2.70;
+    const POSITIVE_AUTO_SHADOW_MARGIN: f32 = 0.18;
+    let samples = collect_film_area_rgb32(proxy, quality, geom, true);
+    if samples.len() < 64 {
+        return Err("The selected film area contains too little positive image data.".to_string());
+    }
+    let mut densities = samples
+        .into_iter()
+        .filter_map(|pixel| {
+            let luma = pixel[0] * 0.2126 + pixel[1] * 0.7152 + pixel[2] * 0.0722;
+            (luma.is_finite() && luma > 1.0e-4).then(|| -luma.log10())
+        })
+        .filter(|density| density.is_finite())
+        .collect::<Vec<_>>();
+    if densities.len() < 64 {
+        return Err("The selected film area has no usable positive density range.".to_string());
+    }
+    densities.sort_unstable_by(|left, right| left.total_cmp(right));
+    let percentile = |fraction: f32| -> f32 {
+        let position = (densities.len() - 1) as f32 * fraction;
+        let lower = position.floor() as usize;
+        let upper = position.ceil() as usize;
+        let weight = position - lower as f32;
+        densities[lower] * (1.0 - weight) + densities[upper] * weight
+    };
+    let high = percentile(0.95);
+    let d_max = (high + POSITIVE_AUTO_SHADOW_MARGIN).clamp(
+        POSITIVE_AUTO_MAX_DENSITY_FLOOR,
+        POSITIVE_TRANSMISSION_DENSITY_RANGE,
+    );
+    Ok(AutoColorLimits {
+        d_min: [0.0; 3],
+        d_max: [d_max; 3],
+        base_density: [0.0; 3],
+        pipeline_state: None,
+    })
+}
+
 /// Apply the fixed mapping for every frame in one Roll. The UI prepares each
 /// proxy before calling this command, so decoding and rendering stay on the
 /// blocking worker while progress events keep the Develop view responsive.
+fn auto_invert_roll_frame_arcs(
+    state: &EngineState,
+    roll_id: &str,
+    requested_frame_id: Option<&str>,
+) -> Vec<(String, Arc<RwLock<FilmItem>>)> {
+    let Some(roll) = read_lock(&state.rolls)
+        .iter()
+        .find(|roll| roll.roll_id == roll_id)
+        .cloned()
+    else {
+        return Vec::new();
+    };
+    let hidden_parent_ids = state
+        .items
+        .iter()
+        .filter_map(|entry| {
+            let item = read_lock(entry.value());
+            (item.roll_id == roll_id)
+                .then(|| {
+                    item.params
+                        .source_region
+                        .as_ref()
+                        .and_then(|region| region.parent_frame_id.clone())
+                })
+                .flatten()
+        })
+        .collect::<HashSet<_>>();
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    if !roll.frame_ids.is_empty() {
+        for id in &roll.frame_ids {
+            if hidden_parent_ids.contains(id) || !seen.insert(id.clone()) {
+                continue;
+            }
+            let Some(entry) = state.items.get(id) else {
+                continue;
+            };
+            let item = read_lock(entry.value());
+            if item.roll_id == roll_id && !item.params.film_polarity.is_positive() {
+                if requested_frame_id.is_none_or(|requested| requested == id) {
+                    result.push((id.clone(), entry.value().clone()));
+                }
+            }
+        }
+        return result;
+    }
+    let normalized_roll_paths = roll
+        .image_paths
+        .iter()
+        .map(|path| path.replace('\\', "/").to_lowercase())
+        .collect::<Vec<_>>();
+    let mut fallback = state
+        .items
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.key().clone();
+            if hidden_parent_ids.contains(&id) {
+                return None;
+            }
+            let item = read_lock(entry.value());
+            let normalized_path = item.file_path.replace('\\', "/").to_lowercase();
+            let listed_in_roll = normalized_roll_paths.is_empty()
+                || normalized_roll_paths
+                    .iter()
+                    .any(|path| path == &normalized_path);
+            (item.roll_id == roll_id && listed_in_roll && !item.params.film_polarity.is_positive())
+                .then(|| {
+                    let rank = normalized_roll_paths
+                        .iter()
+                        .position(|candidate| candidate == &normalized_path)
+                        .unwrap_or(usize::MAX);
+                    (rank, id, entry.value().clone())
+                })
+        })
+        .collect::<Vec<_>>();
+    fallback.sort_by_key(|(rank, id, _)| (*rank, id.clone()));
+    for (_, id, item_arc) in fallback {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if requested_frame_id.is_none_or(|requested| requested == id) {
+            result.push((id, item_arc));
+        }
+    }
+    result
+}
+
 #[tauri::command]
 pub async fn auto_invert_roll(
     roll_id: String,
@@ -13851,58 +14397,9 @@ pub async fn auto_invert_roll(
     state
         .roll_batch_cancellations
         .insert(roll_id.clone(), cancellation.clone());
-    let active_id = read_lock(&state.active_id).clone();
-    let roll_image_paths = state
-        .rolls
-        .read()
-        .ok()
-        .and_then(|rolls| {
-            rolls
-                .iter()
-                .find(|roll| roll.roll_id == roll_id)
-                .map(|roll| roll.image_paths.clone())
-        })
-        .unwrap_or_default();
-    let normalized_roll_paths = roll_image_paths
-        .iter()
-        .map(|path| path.replace('\\', "/").to_lowercase())
-        .collect::<Vec<_>>();
     let requested_frame_id = frame_id.clone();
     let emit_progress = emit_progress.unwrap_or(true);
-    let item_arcs = state
-        .items
-        .iter()
-        .filter_map(|entry| {
-            let item = read_lock(entry.value());
-            let normalized_path = item.file_path.replace('\\', "/").to_lowercase();
-            let listed_in_roll = normalized_roll_paths.is_empty()
-                || normalized_roll_paths
-                    .iter()
-                    .any(|path| path == &normalized_path);
-            (item.roll_id == roll_id && listed_in_roll && !item.params.film_polarity.is_positive())
-                .then(|| (entry.key().clone(), entry.value().clone()))
-        })
-        .filter(|(id, _)| {
-            requested_frame_id
-                .as_deref()
-                .is_none_or(|requested| requested == id)
-        })
-        .collect::<Vec<_>>();
-    let mut item_arcs = item_arcs;
-    item_arcs.sort_by_key(|(id, item_arc)| {
-        let item = read_lock(item_arc);
-        let active_rank = if active_id.as_deref() == Some(id.as_str()) {
-            0usize
-        } else {
-            1usize
-        };
-        let path = item.file_path.replace('\\', "/").to_lowercase();
-        let sequence_rank = normalized_roll_paths
-            .iter()
-            .position(|candidate| candidate == &path)
-            .unwrap_or(usize::MAX);
-        (active_rank, sequence_rank)
-    });
+    let item_arcs = auto_invert_roll_frame_arcs(&state, &roll_id, requested_frame_id.as_deref());
     let total = item_arcs.len();
     if total == 0 {
         state.roll_batch_cancellations.remove(&roll_id);
@@ -14945,7 +15442,9 @@ fn read_raw_tiff_orientation(path: &str) -> u16 {
         let mut header = [0u8; 8];
         file.read_exact(&mut header)?;
         let little_endian = match &header[..4] {
-            [b'I', b'I', 42, 0] => true,
+            // Panasonic RW2 uses the TIFF little-endian container with magic
+            // 0x0055 (85) instead of the standard 42.
+            [b'I', b'I', 42, 0] | [b'I', b'I', 85, 0] => true,
             [b'M', b'M', 0, 42] => false,
             _ => return Ok(None),
         };
@@ -14975,7 +15474,120 @@ fn read_raw_tiff_orientation(path: &str) -> u16 {
         }
         Ok(None)
     };
-    read().ok().flatten().unwrap_or(1)
+    read()
+        .ok()
+        .flatten()
+        .or_else(|| crate::raw_backend::probe_raw_orientation(path).ok())
+        .unwrap_or(1)
+}
+
+fn rotate_rgb_by_exif_orientation(image: &image::RgbImage, orientation: u16) -> image::RgbImage {
+    if !matches!(orientation, 3 | 6 | 8) {
+        return image.clone();
+    }
+    let (width, height) = image.dimensions();
+    let (output_width, output_height) = if orientation != 3 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut output = image::RgbImage::new(output_width, output_height);
+    for y in 0..height {
+        for x in 0..width {
+            let (target_x, target_y) = match orientation {
+                3 => (width - 1 - x, height - 1 - y),
+                6 => (height - 1 - y, x),
+                8 => (y, width - 1 - x),
+                _ => (x, y),
+            };
+            output.put_pixel(target_x, target_y, *image.get_pixel(x, y));
+        }
+    }
+    output
+}
+
+fn inverse_exif_orientation(orientation: u16) -> u16 {
+    match orientation {
+        6 => 8,
+        8 => 6,
+        3 => 3,
+        other => other,
+    }
+}
+
+fn rotate_dynamic_by_exif_orientation(
+    thumbnail: &image::DynamicImage,
+    orientation: u16,
+) -> image::DynamicImage {
+    if !matches!(orientation, 3 | 6 | 8) {
+        return thumbnail.clone();
+    }
+    image::DynamicImage::ImageRgb8(rotate_rgb_by_exif_orientation(
+        &thumbnail.to_rgb8(),
+        orientation,
+    ))
+}
+
+fn gate_polarity(polarity: FilmPolarity) -> crate::film_border::FilmGatePolarity {
+    if polarity.is_positive() {
+        crate::film_border::FilmGatePolarity::Positive
+    } else {
+        crate::film_border::FilmGatePolarity::Negative
+    }
+}
+
+fn orient_detection_thumbnail_for_source(
+    thumbnail: &image::DynamicImage,
+    orientation: u16,
+    geom: Option<&GeometryState>,
+) -> image::DynamicImage {
+    let upright = rotate_dynamic_by_exif_orientation(thumbnail, orientation);
+    match geom {
+        Some(geom) => orient_detection_thumbnail(&upright, geom),
+        None => upright,
+    }
+}
+
+fn decode_base64_image(encoded: &str) -> Option<image::DynamicImage> {
+    let payload = encoded
+        .strip_prefix("data:")
+        .and_then(|value| value.split_once(',').map(|(_, payload)| payload))
+        .unwrap_or(encoded);
+    let bytes = general_purpose::STANDARD.decode(payload).ok()?;
+    image::load_from_memory(&bytes).ok()
+}
+
+fn orient_base64_preview_if_needed(
+    encoded: &str,
+    orientation: u16,
+    max_edge: u32,
+) -> Option<String> {
+    if !matches!(orientation, 3 | 6 | 8) {
+        return Some(encoded.to_string());
+    }
+    let image = decode_base64_image(encoded)?;
+    let upright = rotate_dynamic_by_exif_orientation(&image, orientation);
+    encode_preview_jpeg_base64(upright, max_edge, 86)
+}
+
+fn crop_parent_embedded_thumbnail(
+    encoded: &str,
+    region: &SourceRegion,
+    orientation: u16,
+) -> Option<String> {
+    if !matches!(orientation, 3 | 6 | 8) {
+        return crate::source_region::crop_base64_thumbnail(encoded, region);
+    }
+    let image = decode_base64_image(encoded)?.to_rgb8();
+    let upright = rotate_rgb_by_exif_orientation(&image, orientation);
+    let cropped_upright = crate::source_region::crop_rgb8(&upright, region);
+    let raw_child =
+        rotate_rgb_by_exif_orientation(&cropped_upright, inverse_exif_orientation(orientation));
+    let mut cursor = Cursor::new(Vec::new());
+    raw_child
+        .write_to(&mut cursor, ImageOutputFormat::Jpeg(80))
+        .ok()?;
+    Some(general_purpose::STANDARD.encode(cursor.into_inner()))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -14999,6 +15611,7 @@ pub async fn auto_detect_film_border(
                 (
                     item.embedded_thumbnail_base64.clone(),
                     Some(item.geom.clone()),
+                    item.params.film_polarity,
                 )
             })
         })
@@ -15010,13 +15623,14 @@ pub async fn auto_detect_film_border(
                     (
                         item.embedded_thumbnail_base64.clone(),
                         Some(item.geom.clone()),
+                        item.params.film_polarity,
                     )
                 },
             )
         })
     };
 
-    let (encoded, geom) = match in_memory_thumbnail {
+    let (encoded, geom, polarity) = match in_memory_thumbnail {
         Some(value) => value,
         None => {
             let query_roll_id = roll_id.clone();
@@ -15025,16 +15639,17 @@ pub async fn auto_detect_film_border(
             tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let connection = persistence::open_connection()
                     .map_err(|error| format!("Failed to open state database: {error}"))?;
-                let (encoded, geometry) = if let Some(frame_id) = query_frame_id.as_deref() {
+                let (encoded, geometry, polarity) = if let Some(frame_id) = query_frame_id.as_deref() {
                     connection
                         .query_row(
-                            "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom
+                            "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom, film_polarity
                              FROM image_states WHERE frame_id = ?1",
                             rusqlite::params![frame_id],
                             |row| {
                                 Ok((
                                     row.get::<_, Option<String>>(0)?,
                                     row.get::<_, Option<String>>(1)?,
+                                    row.get::<_, Option<String>>(2)?,
                                 ))
                             },
                         )
@@ -15044,13 +15659,14 @@ pub async fn auto_detect_film_border(
                 } else {
                     connection
                         .query_row(
-                            "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom
+                            "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom, film_polarity
                              FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
                             rusqlite::params![query_roll_id, query_file_path],
                             |row| {
                                 Ok((
                                     row.get::<_, Option<String>>(0)?,
                                     row.get::<_, Option<String>>(1)?,
+                                    row.get::<_, Option<String>>(2)?,
                                 ))
                             },
                         )
@@ -15061,7 +15677,10 @@ pub async fn auto_detect_film_border(
                 let encoded = encoded.ok_or_else(|| "CACHED_THUMBNAIL_NOT_FOUND".to_string())?;
                 let geom = geometry
                     .and_then(|geometry| serde_json::from_str::<GeometryState>(&geometry).ok());
-                Ok((encoded, geom))
+                let polarity = polarity
+                    .and_then(|value| value.parse::<FilmPolarity>().ok())
+                    .unwrap_or_default();
+                Ok((encoded, geom, polarity))
             })
             .await
             .map_err(|error| format!("Film-border state worker failed: {error}"))??
@@ -15072,12 +15691,21 @@ pub async fn auto_detect_film_border(
     if let Some(frame_id) = frame_id.as_deref() {
         cache_key.push_str(&format!("::frame:{frame_id}"));
     }
+    cache_key.push_str(&format!("::polarity:{}", polarity.as_str()));
+    let orientation = read_raw_tiff_orientation(&file_path);
+    cache_key.push_str(&format!("::exif:{orientation}"));
     if let Some(cached) = state.film_border_cache.get(&cache_key) {
         return Ok(cached.clone());
     }
 
     let result = tokio::task::spawn_blocking(move || {
-        detect_film_border_from_encoded(&encoded, roll_format.as_deref(), geom.as_ref())
+        detect_film_border_from_encoded_oriented(
+            &encoded,
+            roll_format.as_deref(),
+            geom.as_ref(),
+            orientation,
+            Some(gate_polarity(polarity)),
+        )
     })
     .await
     .map_err(|error| format!("Film-border worker failed: {error}"))??;
@@ -15119,7 +15747,11 @@ pub async fn auto_detect_film_border_batch(
             (item.roll_id == roll_id).then(|| {
                 (
                     normalize_path(&item.file_path),
-                    (item.embedded_thumbnail_base64.clone(), item.geom.clone()),
+                    (
+                        item.embedded_thumbnail_base64.clone(),
+                        item.geom.clone(),
+                        item.params.film_polarity,
+                    ),
                 )
             })
         })
@@ -15198,20 +15830,21 @@ pub async fn auto_detect_film_border_batch(
                 }
                 prior = crate::film_border::film_area_prior_from_common_area(&source_samples);
             }
-            let (encoded, geom) = if let Some((encoded, geom)) =
+            let (encoded, geom, polarity) = if let Some((encoded, geom, polarity)) =
                 in_memory_thumbnails.get(&normalize_path(&file_path))
             {
-                (encoded.clone(), Some(geom.clone()))
+                (encoded.clone(), Some(geom.clone()), *polarity)
             } else {
-                let (encoded, geom) = connection
+                let (encoded, geom, polarity) = connection
                     .query_row(
-                        "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom
+                        "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom, film_polarity
                          FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
                         rusqlite::params![roll_id, file_path],
                         |row| {
                             Ok((
                                 row.get::<_, Option<String>>(0)?,
                                 row.get::<_, Option<String>>(1)?,
+                                row.get::<_, Option<String>>(2)?,
                             ))
                         },
                     )
@@ -15222,15 +15855,22 @@ pub async fn auto_detect_film_border_batch(
                     encoded.ok_or_else(|| format!("CACHED_THUMBNAIL_NOT_FOUND: {file_path}"))?;
                 let geom =
                     geom.and_then(|geometry| serde_json::from_str::<GeometryState>(&geometry).ok());
-                (encoded, geom)
+                let polarity = polarity
+                    .and_then(|value| value.parse::<FilmPolarity>().ok())
+                    .unwrap_or_default();
+                (encoded, geom, polarity)
             };
-            let mut thumbnail = decode_cached_thumbnail(&encoded)?;
-            if let Some(geom) = geom.as_ref() {
-                thumbnail = orient_detection_thumbnail(&thumbnail, geom);
-            }
-            let detection = crate::film_border::detect_film_border_with_prior(
+            let orientation = read_raw_tiff_orientation(&file_path);
+            let thumbnail = decode_cached_thumbnail(&encoded)?;
+            let thumbnail = orient_detection_thumbnail_for_source(
+                &thumbnail,
+                orientation,
+                geom.as_ref(),
+            );
+            let detection = crate::film_border::detect_film_border_with_prior_and_polarity(
                 &thumbnail,
                 roll_format.as_deref(),
+                Some(gate_polarity(polarity)),
                 prior.as_ref(),
             );
             if roll_prior_allowed
@@ -15253,18 +15893,29 @@ pub async fn auto_detect_film_border_batch(
     .map_err(|error| format!("Batch film-border worker failed: {error}"))?
 }
 
+#[cfg(test)]
 fn detect_film_border_from_encoded(
     encoded: &str,
     roll_format: Option<&str>,
     geom: Option<&GeometryState>,
 ) -> Result<crate::film_border::FilmBorderDetection, String> {
-    let mut thumbnail = decode_cached_thumbnail(encoded)?;
-    if let Some(geom) = geom {
-        thumbnail = orient_detection_thumbnail(&thumbnail, geom);
-    }
-    Ok(crate::film_border::detect_film_border_with_format(
+    detect_film_border_from_encoded_oriented(encoded, roll_format, geom, 1, None)
+}
+
+fn detect_film_border_from_encoded_oriented(
+    encoded: &str,
+    roll_format: Option<&str>,
+    geom: Option<&GeometryState>,
+    orientation: u16,
+    polarity: Option<crate::film_border::FilmGatePolarity>,
+) -> Result<crate::film_border::FilmBorderDetection, String> {
+    let thumbnail = decode_cached_thumbnail(encoded)?;
+    let thumbnail = orient_detection_thumbnail_for_source(&thumbnail, orientation, geom);
+    Ok(crate::film_border::detect_film_border_with_options(
         &thumbnail,
         roll_format,
+        polarity,
+        None,
     ))
 }
 
@@ -15282,6 +15933,279 @@ fn decode_cached_thumbnail(encoded: &str) -> Result<image::DynamicImage, String>
         .map_err(|error| format!("Cached thumbnail is not valid base64: {error}"))?;
     image::load_from_memory(&bytes)
         .map_err(|error| format!("Cached thumbnail cannot be decoded: {error}"))
+}
+
+#[derive(Clone)]
+struct FilmGateAnnotationFrame {
+    roll_id: String,
+    file_path: String,
+    embedded_thumbnail_base64: String,
+    geom: GeometryState,
+    points: [[f32; 2]; 4],
+    polarity: FilmPolarity,
+    roll_format: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FilmGateAnnotationExport {
+    pub root: String,
+    pub exported: usize,
+    pub skipped: usize,
+    pub manifest_path: String,
+    pub frozen_path: String,
+}
+
+fn annotation_output_is_forbidden(path: &std::path::Path) -> bool {
+    let test_picture_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_picture");
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    absolute.starts_with(&test_picture_root)
+        || absolute.components().any(|component| {
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("test_picture")
+        })
+}
+
+fn sanitized_annotation_format(format: &str) -> String {
+    let cleaned: String = format
+        .chars()
+        .filter(|character| {
+            character.is_ascii_alphanumeric()
+                || matches!(character, ' ' | '-' | '_' | '.' | '(' | ')' | '/')
+        })
+        .take(32)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Loose".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn export_film_gate_annotations(
+    frame_ids: Vec<String>,
+    output_dir: String,
+    state: State<'_, EngineState>,
+) -> Result<FilmGateAnnotationExport, String> {
+    let roll_formats: HashMap<String, String> = state
+        .rolls
+        .read()
+        .map(|rolls| {
+            rolls
+                .iter()
+                .map(|roll| (roll.roll_id.clone(), roll.format.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let requested: Vec<String> = if frame_ids.is_empty() {
+        state
+            .items
+            .iter()
+            .filter_map(|entry| {
+                let item = read_lock(entry.value());
+                item.in_library.then(|| item.id.clone())
+            })
+            .collect()
+    } else {
+        frame_ids
+    };
+    let mut snapshots = Vec::new();
+    let mut skipped = 0usize;
+    for frame_id in requested {
+        let Some(entry) = state.items.get(&frame_id) else {
+            skipped += 1;
+            continue;
+        };
+        let item = read_lock(entry.value());
+        let points = item
+            .geom
+            .calibration_confirmed
+            .then_some(item.geom.calibration_points)
+            .flatten();
+        let Some(points) = points else {
+            skipped += 1;
+            continue;
+        };
+        if item.embedded_thumbnail_base64.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        snapshots.push(FilmGateAnnotationFrame {
+            roll_id: item.roll_id.clone(),
+            file_path: item.file_path.clone(),
+            embedded_thumbnail_base64: item.embedded_thumbnail_base64.clone(),
+            geom: item.geom.clone(),
+            points,
+            polarity: item.params.film_polarity,
+            roll_format: roll_formats
+                .get(&item.roll_id)
+                .cloned()
+                .unwrap_or_else(|| "Loose".to_string()),
+        });
+    }
+    if snapshots.is_empty() {
+        return Err("No manually confirmed film areas are available for annotation export.".into());
+    }
+
+    tokio::task::spawn_blocking(move || {
+        export_film_gate_annotations_blocking(&snapshots, skipped, &output_dir)
+    })
+    .await
+    .map_err(|error| format!("Annotation export worker failed: {error}"))?
+}
+
+fn export_film_gate_annotations_blocking(
+    snapshots: &[FilmGateAnnotationFrame],
+    skipped: usize,
+    output_dir: &str,
+) -> Result<FilmGateAnnotationExport, String> {
+    let root = std::path::PathBuf::from(output_dir);
+    if annotation_output_is_forbidden(&root) {
+        return Err("Refusing to write annotation output inside test_picture/.".into());
+    }
+    let preview_root = root.join("previews");
+    let annotations_root = root.join("annotations");
+    let labels_root = annotations_root.join("labels");
+    std::fs::create_dir_all(&preview_root)
+        .map_err(|error| format!("Cannot create annotation preview folder: {error}"))?;
+    std::fs::create_dir_all(&labels_root)
+        .map_err(|error| format!("Cannot create annotation labels folder: {error}"))?;
+
+    let mut anon_rolls: HashMap<String, String> = HashMap::new();
+    let mut manifest = Vec::new();
+    let mut frozen = serde_json::Map::new();
+    let mut exported = 0usize;
+    let mut local_skipped = skipped;
+
+    for snapshot in snapshots {
+        let orientation = read_raw_tiff_orientation(&snapshot.file_path);
+        let Ok(thumbnail) = decode_cached_thumbnail(&snapshot.embedded_thumbnail_base64) else {
+            local_skipped += 1;
+            continue;
+        };
+        let oriented =
+            orient_detection_thumbnail_for_source(&thumbnail, orientation, Some(&snapshot.geom));
+        let mut gray = oriented.to_luma8();
+        let (width, height) = gray.dimensions();
+        if width == 0 || height == 0 {
+            local_skipped += 1;
+            continue;
+        }
+        let max_edge = 640u32;
+        let longest = width.max(height);
+        if longest > max_edge {
+            let scale = max_edge as f32 / longest as f32;
+            let target_width = ((width as f32 * scale).round() as u32).max(1);
+            let target_height = ((height as f32 * scale).round() as u32).max(1);
+            gray = image::imageops::resize(
+                &gray,
+                target_width,
+                target_height,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+        let (preview_width, preview_height) = gray.dimensions();
+        let next_roll = format!("anon-roll-{:04}", anon_rolls.len() + 1);
+        let roll = anon_rolls
+            .entry(snapshot.roll_id.clone())
+            .or_insert(next_roll)
+            .clone();
+        exported += 1;
+        let frame_name = format!("frame-{exported:04}");
+        let preview_rel = format!("previews/{roll}/{frame_name}.png");
+        let preview_path = root.join(&preview_rel);
+        if let Some(parent) = preview_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("Cannot create preview directory: {error}"))?;
+        }
+        let preview_file = std::fs::File::create(&preview_path)
+            .map_err(|error| format!("Cannot create sanitized preview: {error}"))?;
+        image::DynamicImage::ImageLuma8(gray)
+            .write_to(
+                &mut std::io::BufWriter::new(preview_file),
+                image::ImageOutputFormat::Png,
+            )
+            .map_err(|error| format!("Cannot write sanitized preview: {error}"))?;
+
+        let pixel_quad: Vec<[f64; 2]> = snapshot
+            .points
+            .iter()
+            .map(|point| {
+                [
+                    (point[0].clamp(0.0, 1.0) * preview_width as f32) as f64,
+                    (point[1].clamp(0.0, 1.0) * preview_height as f32) as f64,
+                ]
+            })
+            .collect();
+        let side = |index: usize| -> f64 {
+            let start = pixel_quad[index];
+            let end = pixel_quad[(index + 1) % 4];
+            (end[0] - start[0]).hypot(end[1] - start[1])
+        };
+        let horizontal = (side(0) + side(2)) * 0.5;
+        let vertical = (side(1) + side(3)) * 0.5;
+        let aspect_ratio = if vertical > 0.0 {
+            horizontal / vertical
+        } else {
+            0.0
+        };
+        let format = sanitized_annotation_format(&snapshot.roll_format);
+        let polarity = snapshot.polarity.as_str();
+        let id = format!("{roll}/{frame_name}");
+        manifest.push(serde_json::json!({
+            "roll": roll,
+            "preview": preview_rel,
+        }));
+        frozen.insert(
+            id,
+            serde_json::json!({
+                "roll": roll,
+                "quad": pixel_quad,
+                "provenance": "user_confirmed",
+                "polarity": polarity,
+                "format": format,
+                "aspect_ratio": aspect_ratio,
+                "preview_width": preview_width,
+                "preview_height": preview_height,
+            }),
+        );
+    }
+
+    if exported == 0 {
+        return Err("No decodable confirmed frame thumbnails could be exported.".into());
+    }
+    let manifest_path = root.join("manifest.json");
+    let frozen_path = labels_root.join("FROZEN.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest)
+            .map_err(|error| format!("Cannot serialize annotation manifest: {error}"))?,
+    )
+    .map_err(|error| format!("Cannot write annotation manifest: {error}"))?;
+    std::fs::write(
+        &frozen_path,
+        serde_json::to_vec_pretty(&frozen)
+            .map_err(|error| format!("Cannot serialize annotation labels: {error}"))?,
+    )
+    .map_err(|error| format!("Cannot write annotation labels: {error}"))?;
+    let readme = root.join("README.txt");
+    let _ = std::fs::write(
+        &readme,
+        "Sanitized film-gate annotation package.\n\
+         Preview images are low-resolution grayscale PNGs with no EXIF or source path metadata.\n\
+         Train with: python tools/film_gate_model/train.py --work <this-folder>/annotations ...\n",
+    );
+
+    Ok(FilmGateAnnotationExport {
+        root: root.to_string_lossy().to_string(),
+        exported,
+        skipped: local_skipped,
+        manifest_path: manifest_path.to_string_lossy().to_string(),
+        frozen_path: frozen_path.to_string_lossy().to_string(),
+    })
 }
 
 fn normalize_persisted_geometry(mut geom: GeometryState) -> GeometryState {
@@ -16070,7 +16994,7 @@ pub async fn set_frames_film_polarity(
             if item.params.film_polarity == polarity {
                 continue;
             }
-            item.params.film_polarity = polarity;
+            item.params.reset_density_for_polarity(polarity);
             persist_tuning_parameters(&item.id, &item.params)?;
             connection
                 .execute(
@@ -16162,7 +17086,9 @@ pub async fn set_roll_film_polarity(
             .map_err(|error| format!("Failed to open image database: {error}"))?;
         for item_arc in frame_arcs {
             let mut item = write_lock(&item_arc);
-            item.params.film_polarity = polarity;
+            if item.params.film_polarity != polarity {
+                item.params.reset_density_for_polarity(polarity);
+            }
             persist_tuning_parameters(&item.id, &item.params)?;
             connection
                 .execute(
@@ -17070,32 +17996,30 @@ const CAMERA_DISPLAY_ROLLOFF_KNEE: f32 = 0.85;
 const CAMERA_DISPLAY_ROLLOFF_CEIL: f32 = 0.990;
 const CAMERA_DISPLAY_GAMMA_TOE: f32 = 0.018;
 // Reversal film can carry roughly three density units below its clear
-// highlight. Subtracting the black-end transmission after the inverse log is
-// what makes highlight = 0 land on real black instead of the old 10^-2 floor.
+// highlight. With endpoints [0, 3] the mapped density is the input density,
+// so inverse log restores transmittance one-to-one without crushing D-max
+// shadows or synthesizing extra contrast.
 const POSITIVE_TRANSMISSION_DENSITY_RANGE: f32 = 3.0;
 
 /// Physical positive prototype: map transmission density to linear light.
 ///
 /// D-min is the clear, bright highlight; D-max is the dense shadow. Printer
 /// lights offset the output density before the inverse log restores linear
-/// transmittance. The black-end transmission is then subtracted so the full
-/// normalized range reaches [0, 1] without lifting the dense shadow to grey.
+/// transmittance. Default endpoints span the same three density units as the
+/// output, making the unadjusted mapping exactly D' = D and T' = T.
 fn map_positive_density_to_linear(
     input_density: [f32; 3],
     d_min: [f32; 3],
     d_max: [f32; 3],
     printer_offsets: [f32; 3],
 ) -> [f32; 3] {
-    let black_transmission = 10.0f32.powf(-POSITIVE_TRANSMISSION_DENSITY_RANGE);
-    let white_span = (1.0 - black_transmission).max(1e-6);
     let mut output = [0.0; 3];
     for channel in 0..3 {
         let span = (d_max[channel] - d_min[channel]).max(1e-4);
         let highlight = ((d_max[channel] - input_density[channel]) / span).clamp(0.0, 1.0);
         let mapped_density =
             (1.0 - highlight) * POSITIVE_TRANSMISSION_DENSITY_RANGE - printer_offsets[channel];
-        let transmission = 10.0f32.powf(-mapped_density);
-        output[channel] = ((transmission - black_transmission) / white_span).clamp(0.0, 1.0);
+        output[channel] = 10.0f32.powf(-mapped_density).clamp(0.0, 1.0);
     }
     output
 }
@@ -19862,6 +20786,10 @@ pub async fn batch_export_images(
         connection
             .busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|error| format!("Failed to configure export database: {error}"))?;
+        // Drain queued dust writes before opening the WAL read transaction;
+        // waiting for the persist worker while holding a snapshot can deadlock
+        // or export a stale dust state.
+        flush_dust_spots_persist_queue();
         let transaction = connection
             .transaction()
             .map_err(|error| format!("Failed to start export snapshot: {error}"))?;
@@ -21000,13 +21928,18 @@ pub async fn update_roll_scanner_profile(
                 return None;
             }
             scanner_profile_pipeline_update(&item.pipeline_state, &selected_template)
-                .map(|next| (item.file_path.clone(), next))
+                .map(|next| (item.id.clone(), next))
         })
         .collect::<Vec<_>>();
     let persisted_pipeline_states = pipeline_updates
         .iter()
-        .map(|(file_path, pipeline_state)| {
-            (roll_id.clone(), file_path.clone(), pipeline_state.clone())
+        .map(|(frame_id, pipeline_state)| {
+            (
+                frame_id.clone(),
+                roll_id.clone(),
+                String::new(),
+                pipeline_state.clone(),
+            )
         })
         .collect::<Vec<_>>();
     tokio::task::spawn_blocking(move || {
@@ -21033,7 +21966,7 @@ pub async fn update_roll_scanner_profile(
         }
         if let Some((_, next)) = pipeline_updates
             .iter()
-            .find(|(file_path, _)| file_path == &item.file_path)
+            .find(|(frame_id, _)| frame_id == &item.id)
         {
             item.pipeline_state = next.clone();
         }
@@ -21978,8 +22911,13 @@ pub async fn update_roll_calibration_profile(
     let persisted_profile_id = profile_id.clone();
     let persisted_pipeline_states = pipeline_updates
         .iter()
-        .map(|(_, file_path, pipeline_state)| {
-            (roll_id.clone(), file_path.clone(), pipeline_state.clone())
+        .map(|(frame_id, file_path, pipeline_state)| {
+            (
+                frame_id.clone(),
+                roll_id.clone(),
+                file_path.clone(),
+                pipeline_state.clone(),
+            )
         })
         .collect::<Vec<_>>();
     tokio::task::spawn_blocking(move || {
@@ -23368,7 +24306,14 @@ pub async fn update_roll_density_anchors(
     let persisted_rolls = updated_rolls.clone();
     let persisted_states = affected
         .iter()
-        .map(|(_, path, pipeline)| (roll_id.clone(), path.clone(), pipeline.clone()))
+        .map(|(frame_id, path, pipeline)| {
+            (
+                frame_id.clone(),
+                roll_id.clone(),
+                path.clone(),
+                pipeline.clone(),
+            )
+        })
         .collect::<Vec<_>>();
     tokio::task::spawn_blocking(move || {
         let mut connection = persistence::open_connection()
@@ -23399,8 +24344,7 @@ pub async fn update_roll_density_anchors(
     Ok(anchors)
 }
 
-#[tauri::command]
-pub async fn promote_roll(roll_id: String, state: State<'_, EngineState>) -> Result<(), String> {
+fn promote_roll_state(state: &EngineState, roll_id: &str) -> Result<(), String> {
     let roll = state
         .rolls
         .read()
@@ -23409,7 +24353,7 @@ pub async fn promote_roll(roll_id: String, state: State<'_, EngineState>) -> Res
         .find(|roll| roll.roll_id == roll_id)
         .cloned()
         .ok_or("Roll not found")?;
-    let promoted_ids = activate_library_roll(&state, &roll)?;
+    let promoted_ids = activate_library_roll(state, &roll)?;
     let mut order = state
         .item_order
         .write()
@@ -23420,6 +24364,11 @@ pub async fn promote_roll(roll_id: String, state: State<'_, EngineState>) -> Res
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn promote_roll(roll_id: String, state: State<'_, EngineState>) -> Result<(), String> {
+    promote_roll_state(&state, &roll_id)
 }
 
 #[tauri::command]
@@ -23437,6 +24386,11 @@ pub async fn append_to_roll(
             .iter_mut()
             .find(|roll| roll.roll_id == roll_id)
             .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
+        if !roll.frame_ids.is_empty() {
+            while roll.frame_ids.len() < roll.image_paths.len() {
+                roll.frame_ids.push(String::new());
+            }
+        }
         for path in &paths {
             if !roll
                 .image_paths
@@ -23444,7 +24398,13 @@ pub async fn append_to_roll(
                 .any(|existing| normalize_path(existing) == normalize_path(path))
             {
                 roll.image_paths.push(path.clone());
+                if !roll.frame_ids.is_empty() {
+                    roll.frame_ids.push(String::new());
+                }
             }
+        }
+        if roll.frame_ids.len() > roll.image_paths.len() {
+            roll.frame_ids.truncate(roll.image_paths.len());
         }
         let updated = persist_roll_snapshot_async(updated).await?;
         *write_lock(&state.rolls) = updated;
@@ -23650,13 +24610,19 @@ fn build_relocate_roll_preview(roll: &Roll, folder: &Path) -> RelocateRollPrevie
     let mut unmatched = Vec::new();
     let mut ambiguous = Vec::new();
     let mut pending = Vec::new();
-    for old_path in &roll.image_paths {
+    let mut seen_old_paths = HashSet::new();
+    let unique_old_paths = roll
+        .image_paths
+        .iter()
+        .filter(|path| seen_old_paths.insert(normalize_path(path)))
+        .collect::<Vec<_>>();
+    for old_path in &unique_old_paths {
         let Some(file_name) = relocation_file_name(old_path) else {
-            unmatched.push(old_path.clone());
+            unmatched.push((*old_path).clone());
             continue;
         };
         let Some(candidates) = direct.get(&file_name) else {
-            pending.push(old_path.clone());
+            pending.push((*old_path).clone());
             continue;
         };
         record_relocation_candidates(
@@ -23946,6 +24912,31 @@ fn locate_missing_file_uses_roll_relocation(is_loose: bool, roll_has_record: boo
     !is_loose || roll_has_record
 }
 
+fn relocate_loose_image_rows(
+    connection: &mut rusqlite::Connection,
+    roll_id: &str,
+    old_path: &str,
+    new_path: &str,
+) -> Result<(), String> {
+    let transaction = connection
+        .transaction()
+        .map_err(|error| format!("Failed to start relocation transaction: {error}"))?;
+    let updated = persistence::relocate_image_state_by_normalized_path(
+        &transaction,
+        roll_id,
+        old_path,
+        new_path,
+    )
+    .map_err(|error| format!("Failed to relocate image state: {error}"))?;
+    if updated == 0 {
+        return Err("Persisted loose image state was not found".to_string());
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("Failed to commit relocation: {error}"))?;
+    Ok(())
+}
+
 async fn apply_relocation_mappings(
     state: &EngineState,
     roll_id: &str,
@@ -24151,19 +25142,9 @@ pub async fn locate_missing_file(
             let db_old_path = old_path.clone();
             let db_new_path = new_path.clone();
             tokio::task::spawn_blocking(move || {
-                let connection = persistence::open_connection()
+                let mut connection = persistence::open_connection()
                     .map_err(|error| format!("Failed to open state database: {error}"))?;
-                let updated = persistence::relocate_image_state_by_normalized_path(
-                    &connection,
-                    &db_roll_id,
-                    &db_old_path,
-                    &db_new_path,
-                )
-                .map_err(|error| format!("Failed to relocate image state: {error}"))?;
-                if updated != 1 {
-                    return Err("Persisted loose image state was not found".to_string());
-                }
-                Ok::<_, String>(())
+                relocate_loose_image_rows(&mut connection, &db_roll_id, &db_old_path, &db_new_path)
             })
             .await
             .map_err(|error| format!("File relocation worker failed: {error}"))??;
@@ -44056,9 +45037,54 @@ mod phase1_polarity_tests {
         let middle = map_positive_density_to_linear([1.05; 3], d_min, d_max, [0.0; 3]);
         let dense = map_positive_density_to_linear(d_max, d_min, d_max, [0.0; 3]);
         assert!((clear[0] - 1.0).abs() < 1e-5);
-        assert!((middle[0] - 0.0306534).abs() < 1e-5);
-        assert!(dense[0].abs() < 1e-6);
+        assert!((middle[0] - 0.0316228).abs() < 1e-5);
+        assert!((dense[0] - 0.001).abs() < 1e-5);
         assert!(dense[0] < middle[0] && middle[0] < clear[0]);
+    }
+
+    #[test]
+    fn positive_default_density_window_is_a_one_to_one_transmission() {
+        let d_min = [0.0; 3];
+        let d_max = [3.0; 3];
+        for transmission in [0.18f32, 0.01, 0.003] {
+            let density = -transmission.log10();
+            let mapped = map_positive_density_to_linear([density; 3], d_min, d_max, [0.0; 3]);
+            assert!(
+                mapped
+                    .iter()
+                    .all(|value| (*value - transmission).abs() < 2.0e-6),
+                "default positive mapping must preserve T={transmission}: {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn positive_auto_optimize_stays_constrained_and_preserves_sky_highlights() {
+        let proxy = ImageBuffer::from_fn(128, 128, |x, y| {
+            let texture = x as f32 / 127.0;
+            let sky = 0.72 + texture * 0.16 + y as f32 / 2222.5;
+            Rgb([sky * 0.68, sky * 0.86, sky])
+        });
+        let limits =
+            compute_positive_auto_density_limits(&proxy, None, &GeometryState::default()).unwrap();
+        assert!(limits.d_min.iter().all(|value| *value == 0.0));
+        assert!(limits
+            .d_max
+            .iter()
+            .all(|value| (2.70..=3.0).contains(value)));
+        assert!(limits.d_min.iter().all(|value| *value == limits.d_min[0]));
+        assert!(limits.d_max.iter().all(|value| *value == limits.d_max[0]));
+
+        // The brightest sky channel must stay below white after the bounded
+        // endpoints are applied; a max-pixel white-point fit would clip it.
+        let brightest: f32 = 0.72 + 0.16 + 127.0 / 2222.5;
+        let density = -brightest.log10();
+        let mapped =
+            map_positive_density_to_linear([density; 3], limits.d_min, limits.d_max, [0.0; 3]);
+        assert!(
+            mapped[0] < 0.99,
+            "constrained sky optimization pushed highlights to white: {mapped:?}"
+        );
     }
 
     #[test]
@@ -44084,40 +45110,30 @@ mod phase1_polarity_tests {
 
     #[test]
     fn positive_cpu_export_matches_the_webgl_srgb_reference() {
-        let d_min = [0.1, 0.1, 0.1];
-        let d_max = [2.0, 2.0, 2.0];
-        let desired_linear = 0.18f32;
-        let black_transmission = 10.0f32.powf(-POSITIVE_TRANSMISSION_DENSITY_RANGE);
-        let transmission = desired_linear * (1.0 - black_transmission) + black_transmission;
-        let output_density = -transmission.log10();
-        let highlight = 1.0 - output_density / POSITIVE_TRANSMISSION_DENSITY_RANGE;
-        let input_density = d_max[0] - highlight * (d_max[0] - d_min[0]);
-        let raw = 10.0f32.powf(-input_density);
+        for desired_linear in [0.18f32, 0.01, 0.003] {
+            let mut params = TuningParams::default();
+            params.reset_density_for_polarity(FilmPolarity::Positive);
+            params.density.gamma = 1.0;
+            let rendered = render_shader_equivalent_core(
+                1,
+                1,
+                |_| Some([desired_linear; 3]),
+                &params,
+                &GeometryState::default(),
+                &BaseColor::default(),
+                &PipelineState::default(),
+                None,
+            );
 
-        let mut params = TuningParams::default();
-        params.film_polarity = FilmPolarity::Positive;
-        params.density.d_min = d_min;
-        params.density.d_max = d_max;
-        params.density.gamma = 1.0;
-        let rendered = render_shader_equivalent_core(
-            1,
-            1,
-            |_| Some([raw; 3]),
-            &params,
-            &GeometryState::default(),
-            &BaseColor::default(),
-            &PipelineState::default(),
-            None,
-        );
-
-        // The shader maps the same density to desired_linear, then calls
-        // linearSrgbToDisplay(pow(desired_linear, vec3(1.0))).
-        let expected = (webgl_srgb_encode(desired_linear) * 65535.0).round() as u16;
-        let actual = rendered.get_pixel(0, 0).0;
-        assert!(
-            actual.iter().all(|channel| channel.abs_diff(expected) <= 1),
-            "CPU={actual:?} WebGL={expected}"
-        );
+            // The shader maps the same density to desired_linear, then calls
+            // linearSrgbToDisplay(pow(desired_linear, vec3(1.0))).
+            let expected = (webgl_srgb_encode(desired_linear) * 65535.0).round() as u16;
+            let actual = rendered.get_pixel(0, 0).0;
+            assert!(
+                actual.iter().all(|channel| channel.abs_diff(expected) <= 1),
+                "CPU={actual:?} WebGL={expected} for T={desired_linear}"
+            );
+        }
     }
 
     #[test]
@@ -44698,6 +45714,200 @@ mod dust_persistence_tests {
         let work_proxy = work_proxy.as_ref().expect("retained working proxy");
         assert_eq!(work_proxy.applied_spots, item.params.dust_spots);
         assert_eq!(item.proxy_image.as_ref().unwrap(), &expected);
+    }
+
+    #[test]
+    fn prepare_proxy_rebuild_keeps_high_resolution_proxy_and_dust_source_in_sync() {
+        let width = 1200u32;
+        let height = 800u32;
+        let clean = ImageBuffer::from_fn(width, height, |x, y| {
+            let ripple = (((x / 3 + y / 5 + ((x * 7) ^ (y * 11))) & 63) as u16) * 64;
+            let base = 12000 + ripple;
+            Rgb([base + 1800, base + 600, base])
+        });
+        let history = sample_spot("history", 0.32);
+        let mut initial_proxy = clean.clone();
+        crate::dust_removal::apply_dust_spots_u16(
+            &mut initial_proxy,
+            std::slice::from_ref(&history),
+        );
+        assert_ne!(
+            initial_proxy, clean,
+            "the historical spot must already be baked into the high-resolution proxy"
+        );
+
+        let state = EngineState::new();
+        let mut item = dust_test_item();
+        item.id = "high-res-dust-frame".to_string();
+        item.params.dust_spots = vec![history.clone()];
+        item.proxy_image = Some(initial_proxy);
+        let item_arc = Arc::new(RwLock::new(item));
+        state
+            .items
+            .insert("high-res-dust-frame".to_string(), item_arc.clone());
+        *write_lock(&state.active_id) = Some("high-res-dust-frame".to_string());
+        assert!(
+            !state.dust_work_proxies.contains_key("high-res-dust-frame"),
+            "the frame must start with its working proxy released by a switch"
+        );
+
+        let current_long_edge = width.max(height);
+        let requested_target_long_edge = 1024;
+        let active_frame_has_dust_source = false;
+        let rebuilt_long_edge = prepare_proxy_decode_long_edge(
+            requested_target_long_edge,
+            current_long_edge,
+            active_frame_has_dust_source,
+        );
+        assert_eq!(
+            rebuilt_long_edge, current_long_edge,
+            "a missing historical dust source must not downscale the rebuild target"
+        );
+
+        let mut prepared = PreparedProxy {
+            transport: clean.clone(),
+            prophoto_estimate: None,
+            capture_corrected: None,
+            fallback_reason: None,
+            input_domain: resolve_input_domain("high-res-dust.tif", None),
+            camera_to_display: None,
+            working_basis: WorkingBasis::ProPhotoEstimate,
+        };
+        let dust_encoding = DustProxyEncoding::LinearSrgbU16;
+        let mut dust_clean = Some(DustWorkingProxy::new(clean.clone(), dust_encoding, None));
+        let mut applied_spots = vec![history.clone()];
+        apply_dust_spots_to_prepared_proxy(
+            &mut prepared,
+            dust_clean.as_ref().unwrap(),
+            &[],
+            &applied_spots,
+        );
+        dust_clean.as_mut().unwrap().applied_spots = applied_spots.clone();
+        let loaded_long_edge = prepared.transport.width().max(prepared.transport.height());
+        let retained_long_edge = {
+            let item = read_lock(&item_arc);
+            let proxy = item.proxy_image.as_ref().unwrap();
+            proxy.width().max(proxy.height())
+        };
+        assert_eq!(loaded_long_edge, retained_long_edge);
+
+        {
+            let mut item = write_lock(&item_arc);
+            let replaced = commit_prepared_proxy_and_dust_source(
+                &state,
+                "high-res-dust-frame",
+                &mut item,
+                prepared,
+                dust_clean,
+                &mut applied_spots,
+                dust_encoding,
+                loaded_long_edge,
+                retained_long_edge,
+                false,
+                false,
+            );
+            assert!(
+                replaced,
+                "rebuilding the missing active dust source must commit the matching prepared proxy"
+            );
+            assert_eq!(
+                item.proxy_image.as_ref().unwrap().dimensions(),
+                (width, height)
+            );
+        }
+
+        let proxy_arc = state
+            .dust_work_proxies
+            .get("high-res-dust-frame")
+            .map(|entry| entry.value().clone())
+            .expect("the rebuilt working proxy must be retained for the active frame");
+        assert_eq!(
+            read_lock(&proxy_arc).as_ref().unwrap().clean.dimensions(),
+            (width, height),
+            "the working clean source must match the retained proxy dimensions"
+        );
+
+        let appended = DustSpot {
+            id: "appended-after-rebuild".to_string(),
+            kind: DustSpotKind::Spot,
+            mode: DustSpotMode::Clone,
+            source: DustSpotSource::Manual,
+            points: vec![[0.66, 0.55]],
+            radius: 12.0 / height as f32,
+            feather: 0.3,
+            opacity: 1.0,
+            source_offset: [0.05, 0.03],
+            enabled: true,
+        };
+        let spots = vec![history, appended.clone()];
+        let before_append = read_lock(&item_arc).proxy_image.clone().unwrap();
+        let result = {
+            let mut item = write_lock(&item_arc);
+            let mut proxy_guard = write_lock(&proxy_arc);
+            let proxy = proxy_guard
+                .as_mut()
+                .expect("the rebuilt working proxy must hold a clean source");
+            assert_eq!(
+                proxy.clean.dimensions(),
+                item.proxy_image.as_ref().unwrap().dimensions()
+            );
+            apply_dust_spots_to_working_proxy(&mut item, proxy, &spots).unwrap()
+        };
+        assert_eq!((result.proxy_width, result.proxy_height), (width, height));
+        assert_eq!(result.patches.len(), 1);
+        let rect = result.patches[0].rect;
+        assert!(!rect.is_empty());
+
+        let after_append = read_lock(&item_arc).proxy_image.clone().unwrap();
+        assert_eq!(after_append.dimensions(), (width, height));
+        assert_eq!(
+            read_lock(&proxy_arc).as_ref().unwrap().clean.dimensions(),
+            after_append.dimensions()
+        );
+        assert!(read_lock(&item_arc)
+            .params
+            .dust_spots
+            .iter()
+            .any(|spot| spot.id == appended.id));
+
+        let patch_bytes = general_purpose::STANDARD
+            .decode(&result.patches[0].pixels_base64)
+            .unwrap();
+        assert_eq!(
+            patch_bytes.len(),
+            rect.width as usize * rect.height as usize * 8
+        );
+        let mut patch_offset = 0usize;
+        let mut changed_pixels = 0usize;
+        for y in rect.y..rect.y + rect.height {
+            for x in rect.x..rect.x + rect.width {
+                let before = before_append.get_pixel(x, y).0;
+                let after = after_append.get_pixel(x, y).0;
+                if before != after {
+                    changed_pixels += 1;
+                }
+                for channel in 0..3 {
+                    let patch_value = u16::from_le_bytes([
+                        patch_bytes[patch_offset],
+                        patch_bytes[patch_offset + 1],
+                    ]);
+                    patch_offset += 2;
+                    assert_eq!(
+                        patch_value, after[channel],
+                        "uploaded patch disagreed with item.proxy_image at ({x}, {y}) channel {channel}"
+                    );
+                }
+                let alpha =
+                    u16::from_le_bytes([patch_bytes[patch_offset], patch_bytes[patch_offset + 1]]);
+                patch_offset += 2;
+                assert_eq!(alpha, u16::MAX);
+            }
+        }
+        assert_eq!(patch_offset, patch_bytes.len());
+        assert!(
+            changed_pixels > 0,
+            "the appended spot must write real pixel changes into item.proxy_image"
+        );
     }
 
     #[test]
@@ -46161,5 +47371,891 @@ mod phase4a_real_scan_visual_audit_tests {
                 repaired
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod phase5a_film_gate_tests {
+    use super::*;
+    use base64::Engine;
+
+    fn target_test_root(name: &str) -> std::path::PathBuf {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("phase5a-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn encode_rgb_jpeg_base64(image: &image::RgbImage, quality: u8) -> String {
+        let mut cursor = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image.clone())
+            .write_to(&mut cursor, ImageOutputFormat::Jpeg(quality))
+            .unwrap();
+        general_purpose::STANDARD.encode(cursor.into_inner())
+    }
+
+    fn synthetic_negative_gate_image() -> image::RgbImage {
+        let mut image = image::RgbImage::from_pixel(400, 260, image::Rgb([205, 178, 142]));
+        for y in 50..210 {
+            for x in 70..330 {
+                let value = ((x * 5 + y * 9) % 80) as u8;
+                image.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([42 + value, 55 + value / 2, 70 + value / 3]),
+                );
+            }
+        }
+        image
+    }
+
+    #[test]
+    fn read_raw_tiff_orientation_reads_tiff_and_rw2_ifd0() {
+        let root = target_test_root("orientation-reader");
+        let little: Vec<u8> = [
+            &b"II*\0"[..],
+            &[8, 0, 0, 0],
+            &[2, 0],
+            &[0, 1, 3, 0, 1, 0, 0, 0, 16, 0, 0, 0],
+            &[18, 1, 3, 0, 1, 0, 0, 0, 8, 0, 0, 0],
+        ]
+        .concat();
+        let rw2: Vec<u8> = [
+            &b"IIU\0"[..],
+            &[8, 0, 0, 0],
+            &[2, 0],
+            &[0, 1, 3, 0, 1, 0, 0, 0, 16, 0, 0, 0],
+            &[18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0],
+        ]
+        .concat();
+        let big: Vec<u8> = [
+            &b"MM\0*"[..],
+            &[0, 0, 0, 8],
+            &[0, 1],
+            &[1, 18, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0],
+        ]
+        .concat();
+        for (name, bytes, expected) in [("le", little, 8u16), ("rw2", rw2, 6u16), ("be", big, 6u16)]
+        {
+            let path = root.join(if name == "rw2" {
+                "frame.rw2".to_string()
+            } else {
+                format!("{name}.nef")
+            });
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(read_raw_tiff_orientation(path.to_str().unwrap()), expected);
+        }
+        for (name, bytes) in [
+            ("frame.raf", &b"FUJIFILMCCD-RAW 0201"[..]),
+            ("frame.cr3", &b"\0\0\0\x18ftypcrx "[..]),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                read_raw_tiff_orientation(path.to_str().unwrap()),
+                1,
+                "non-TIFF RAW containers stay on the upright orientation path"
+            );
+        }
+        assert_eq!(read_raw_tiff_orientation("/nonexistent/frame.nef"), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn raw_backend_orientation_fallback_reads_real_rw2_without_unpacking() {
+        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test_picture")
+            .join("正片翻拍")
+            .join("_1464033.RW2");
+        if !sample.is_file() {
+            return;
+        }
+        assert_eq!(
+            crate::raw_backend::probe_raw_orientation(&sample).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn exif_orientation_roundtrips_and_orients_detection_geometry() {
+        let mut pixels = image::RgbImage::new(4, 2);
+        for y in 0..2 {
+            for x in 0..4 {
+                pixels.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([(x * 60) as u8, (y * 120) as u8, (x * 30 + y * 10) as u8]),
+                );
+            }
+        }
+        let rotated = rotate_rgb_by_exif_orientation(&pixels, 6);
+        assert_eq!(rotated.dimensions(), (2, 4));
+        assert_eq!(rotated.get_pixel(1, 0), pixels.get_pixel(0, 0));
+        let restored = rotate_rgb_by_exif_orientation(&rotated, inverse_exif_orientation(6));
+        assert_eq!(restored, pixels);
+        // The RAW decoder only turns EXIF 3/6/8 on this branch; other tags
+        // must stay in the same upright fallback so preview and detection agree.
+        assert_eq!(rotate_rgb_by_exif_orientation(&pixels, 2), pixels);
+        assert_eq!(rotate_rgb_by_exif_orientation(&pixels, 5), pixels);
+
+        let upright = synthetic_negative_gate_image();
+        let raw = rotate_rgb_by_exif_orientation(&upright, 8);
+        let raw_thumbnail = image::DynamicImage::ImageRgb8(raw);
+        let default_geom = GeometryState::default();
+        let oriented =
+            orient_detection_thumbnail_for_source(&raw_thumbnail, 6, Some(&default_geom));
+        let detection = crate::film_border::detect_film_border_with_polarity(
+            &oriented,
+            Some("135"),
+            crate::film_border::FilmGatePolarity::Negative,
+        );
+        assert_eq!(
+            detection.confidence,
+            crate::film_border::DetectionConfidence::High
+        );
+        assert!((detection.points[0][0] - 70.0 / 399.0).abs() < 0.06);
+        assert!((detection.points[0][1] - 50.0 / 259.0).abs() < 0.06);
+        assert!((detection.points[2][0] - 330.0 / 399.0).abs() < 0.06);
+        assert!((detection.points[2][1] - 210.0 / 259.0).abs() < 0.06);
+
+        let mut manual = GeometryState::default();
+        manual.rotate_90_count = 1;
+        manual.flip_h = true;
+        let oriented_manual =
+            orient_detection_thumbnail_for_source(&raw_thumbnail, 6, Some(&manual));
+        let expected_manual =
+            orient_detection_thumbnail(&image::DynamicImage::ImageRgb8(upright), &manual);
+        assert_eq!(
+            oriented_manual.to_rgb8().dimensions(),
+            expected_manual.to_rgb8().dimensions()
+        );
+        let manual_detection = crate::film_border::detect_film_border_with_polarity(
+            &oriented_manual,
+            Some("135"),
+            crate::film_border::FilmGatePolarity::Negative,
+        );
+        assert_eq!(
+            manual_detection.confidence,
+            crate::film_border::DetectionConfidence::High
+        );
+        assert!(manual_detection.points.iter().all(|point| {
+            point[0] >= 0.0 && point[0] <= 1.0 && point[1] >= 0.0 && point[1] <= 1.0
+        }));
+    }
+
+    #[test]
+    fn virtual_subframe_thumbnail_crop_respects_exif_orientation() {
+        let mut raw = image::RgbImage::from_pixel(80, 40, image::Rgb([20, 40, 60]));
+        for y in 0..40 {
+            for x in 0..80 {
+                let colour = if x < 40 && y < 20 {
+                    [210, 40, 40]
+                } else if x >= 40 && y < 20 {
+                    [40, 210, 40]
+                } else if x < 40 {
+                    [40, 40, 210]
+                } else {
+                    [220, 220, 40]
+                };
+                raw.put_pixel(x, y, image::Rgb(colour));
+            }
+        }
+        let upright = rotate_rgb_by_exif_orientation(&raw, 6);
+        let region = SourceRegion {
+            x: 0.0,
+            y: 0.0,
+            width: 0.5,
+            height: 0.5,
+            ..Default::default()
+        };
+        let expected_upright_crop = crate::source_region::crop_rgb8(&upright, &region);
+        let encoded = encode_rgb_jpeg_base64(&raw, 95);
+        let child_raw = crop_parent_embedded_thumbnail(&encoded, &region, 6)
+            .expect("cropped raw-oriented child thumbnail");
+        let child_bytes = general_purpose::STANDARD.decode(child_raw).unwrap();
+        let child = image::load_from_memory(&child_bytes).unwrap().to_rgb8();
+        assert_eq!(
+            child.dimensions(),
+            (
+                expected_upright_crop.height(),
+                expected_upright_crop.width()
+            )
+        );
+        let child_upright = rotate_rgb_by_exif_orientation(&child, 6);
+        assert_eq!(
+            child_upright.dimensions(),
+            expected_upright_crop.dimensions()
+        );
+        let expected_centre = expected_upright_crop.get_pixel(
+            expected_upright_crop.width() / 2,
+            expected_upright_crop.height() / 2,
+        );
+        let actual_centre =
+            child_upright.get_pixel(child_upright.width() / 2, child_upright.height() / 2);
+        for channel in 0..3 {
+            assert!(
+                (i32::from(actual_centre[channel]) - i32::from(expected_centre[channel])).abs()
+                    <= 20
+            );
+        }
+    }
+
+    #[test]
+    fn sanitized_annotation_export_is_private_and_model_compatible() {
+        let root = target_test_root("annotation-export");
+        let mut image = image::RgbImage::from_pixel(320, 240, image::Rgb([38, 45, 52]));
+        image::imageops::overlay(
+            &mut image,
+            &image::RgbImage::from_pixel(180, 140, image::Rgb([190, 120, 70])),
+            70,
+            50,
+        );
+        let embedded = encode_rgb_jpeg_base64(&image, 90);
+        let mut geom = GeometryState::default();
+        geom.calibration_confirmed = true;
+        geom.calibration_points = Some([[0.12, 0.10], [0.88, 0.11], [0.87, 0.90], [0.13, 0.89]]);
+        geom.rotate_90_count = 1;
+        let snapshot = FilmGateAnnotationFrame {
+            roll_id: "private-roll-42".to_string(),
+            file_path: "C:\\Users\\Secret\\private-scan-name.raw".to_string(),
+            embedded_thumbnail_base64: embedded,
+            geom,
+            points: [[0.12, 0.10], [0.88, 0.11], [0.87, 0.90], [0.13, 0.89]],
+            polarity: FilmPolarity::Positive,
+            roll_format: "135".to_string(),
+        };
+
+        let result =
+            export_film_gate_annotations_blocking(&[snapshot.clone()], 0, root.to_str().unwrap())
+                .unwrap();
+        assert_eq!(result.exported, 1);
+        let manifest_text = std::fs::read_to_string(root.join("manifest.json")).unwrap();
+        let frozen_text =
+            std::fs::read_to_string(root.join("annotations/labels/FROZEN.json")).unwrap();
+        for text in [&manifest_text, &frozen_text] {
+            assert!(!text.contains("private-roll-42"));
+            assert!(!text.contains("Secret"));
+            assert!(!text.contains("private-scan-name"));
+            assert!(!text.contains("C:\\"));
+        }
+        let manifest: Vec<Value> = serde_json::from_str(&manifest_text).unwrap();
+        assert_eq!(manifest.len(), 1);
+        let roll = manifest[0]["roll"].as_str().unwrap();
+        assert!(roll.starts_with("anon-roll-"));
+        let preview_rel = manifest[0]["preview"].as_str().unwrap();
+        assert!(!preview_rel.contains("private"));
+        let preview_path = root.join(preview_rel);
+        let preview_bytes = std::fs::read(&preview_path).unwrap();
+        assert_eq!(&preview_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(!preview_bytes
+            .windows(4)
+            .any(|window| window == b"Exif".as_slice() || window == b"tEXt".as_slice()));
+        let preview = image::open(&preview_path).unwrap();
+        assert_eq!(preview.color(), image::ColorType::L8);
+        assert!(preview.width().max(preview.height()) <= 640);
+
+        let frozen: Value = serde_json::from_str(&frozen_text).unwrap();
+        let object = frozen.as_object().unwrap();
+        assert_eq!(object.len(), 1);
+        let (key, entry) = object.iter().next().unwrap();
+        let stem = std::path::Path::new(preview_rel)
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(key, &format!("{roll}/{stem}"));
+        assert_eq!(entry["roll"].as_str(), Some(roll));
+        assert_eq!(entry["polarity"].as_str(), Some("positive"));
+        assert_eq!(entry["format"].as_str(), Some("135"));
+        assert_eq!(entry["provenance"].as_str(), Some("user_confirmed"));
+        assert!(entry["aspect_ratio"].as_f64().unwrap() > 0.0);
+        let quad = entry["quad"].as_array().unwrap();
+        assert_eq!(quad.len(), 4);
+        assert!(quad.iter().all(|point| {
+            let pair = point.as_array().unwrap();
+            pair.len() == 2
+                && pair[0].as_f64().unwrap() >= 0.0
+                && pair[0].as_f64().unwrap() <= preview.width() as f64
+                && pair[1].as_f64().unwrap() >= 0.0
+                && pair[1].as_f64().unwrap() <= preview.height() as f64
+        }));
+
+        let forbidden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test_picture")
+            .join("annotation-export-should-be-refused");
+        let refused =
+            export_film_gate_annotations_blocking(&[snapshot], 0, forbidden.to_str().unwrap());
+        assert!(refused.is_err());
+        assert!(!forbidden.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod strip_subframe_regression_tests {
+    use super::*;
+    use crate::dust_removal::DustSpot;
+    use image::{ImageBuffer, Rgb};
+    use std::sync::{Arc, RwLock};
+
+    fn test_item(id: &str, roll_id: &str, path: &str) -> FilmItem {
+        FilmItem {
+            id: id.to_string(),
+            roll_id: roll_id.to_string(),
+            file_path: path.to_string(),
+            embedded_thumbnail_base64: "preview".to_string(),
+            rendered_thumbnail_base64: None,
+            original_proxy: None,
+            proxy_image: None,
+            prophoto_estimate_proxy: None,
+            relative_transmission_proxy: None,
+            relative_transmission_quality: None,
+            pristine_proxy: None,
+            base_color: BaseColor::default(),
+            runtime_pipeline_state: None,
+            runtime_density_provenance: None,
+            runtime_pipeline_key: None,
+            runtime_frame_base: None,
+            runtime_frame_highlight: None,
+            pipeline_state: PipelineState::default(),
+            params: TuningParams::default(),
+            geom: GeometryState::default(),
+            is_loose: false,
+            in_library: true,
+        }
+    }
+
+    fn test_roll(id: &str, paths: &[&str], frame_ids: &[&str]) -> Roll {
+        Roll {
+            roll_id: id.to_string(),
+            date: "2026-12-17".to_string(),
+            format: "135".to_string(),
+            film_stock: "Test Film".to_string(),
+            camera: "Test Camera".to_string(),
+            notes: String::new(),
+            image_paths: paths.iter().map(|path| path.to_string()).collect(),
+            frame_ids: frame_ids.iter().map(|id| id.to_string()).collect(),
+            film_polarity: crate::app_state::FilmPolarity::Negative,
+            density_anchors: Default::default(),
+            calibration_profile_id: None,
+            scanner_profile_id: None,
+        }
+    }
+
+    fn insert_item(state: &EngineState, item: FilmItem) {
+        state
+            .items
+            .insert(item.id.clone(), Arc::new(RwLock::new(item)));
+    }
+
+    fn subframe_region(
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        parent: &str,
+        index: u32,
+    ) -> SourceRegion {
+        SourceRegion {
+            x,
+            y,
+            width,
+            height,
+            angle_degrees: 0.0,
+            parent_frame_id: Some(parent.to_string()),
+            frame_index: Some(index),
+        }
+    }
+
+    #[test]
+    fn first_split_resets_parent_geometry_base_color_and_dust_for_new_subframes() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        let state = EngineState::new();
+        let mut parent = test_item("parent", "strip-roll", "strip.tif");
+        parent.params.film_polarity = FilmPolarity::Positive;
+        parent.params.film_mode = FilmMode::BW;
+        parent.params.dust_spots = vec![serde_json::from_str(
+            r#"{"id":"dust-1","kind":"spot","mode":"heal","points":[[0.2,0.3]],"radius":0.01}"#,
+        )
+        .unwrap()];
+        parent.geom.calibration_points = Some([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6], [0.7, 0.8]]);
+        parent.geom.crop_rect.x = 0.2;
+        parent.base_color = BaseColor {
+            base_r: 123,
+            base_g: 234,
+            base_b: 345,
+        };
+        insert_item(&state, parent);
+        *write_lock(&state.rolls) = vec![test_roll("strip-roll", &["strip.tif"], &["parent"])];
+
+        let split = split_strip_frame_with_connection(
+            &state,
+            "parent",
+            vec![
+                subframe_region(0.0, 0.0, 0.5, 1.0, "parent", 1),
+                subframe_region(0.5, 0.0, 0.5, 1.0, "parent", 2),
+            ],
+            &mut connection,
+        )
+        .unwrap();
+        assert_eq!(split.len(), 2);
+        for item in split {
+            let entry = state.items.get(&item.id).unwrap();
+            let child = read_lock(entry.value());
+            assert_eq!(child.geom, GeometryState::default());
+            assert_eq!(child.base_color, BaseColor::default());
+            assert!(child.params.dust_spots.is_empty());
+            assert_eq!(child.params.film_polarity, FilmPolarity::Positive);
+            assert_eq!(child.params.film_mode, FilmMode::BW);
+        }
+    }
+
+    #[test]
+    fn resplitting_preserves_existing_subframe_edits_and_removes_deleted_children() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        let state = EngineState::new();
+        let parent = test_item("parent", "strip-roll", "strip.tif");
+        insert_item(&state, parent);
+        *write_lock(&state.rolls) = vec![test_roll("strip-roll", &["strip.tif"], &["parent"])];
+
+        let first_regions = vec![
+            subframe_region(0.0, 0.0, 0.5, 1.0, "parent", 1),
+            subframe_region(0.5, 0.0, 0.5, 1.0, "parent", 2),
+        ];
+        let first =
+            split_strip_frame_with_connection(&state, "parent", first_regions, &mut connection)
+                .unwrap();
+        assert_eq!(first.len(), 2);
+        let first_id = first[0].id.clone();
+        let second_id = first[1].id.clone();
+
+        let dust: DustSpot = serde_json::from_str(
+            r#"{"id":"dust-1","kind":"spot","mode":"heal","points":[[0.2,0.3]],"radius":0.01}"#,
+        )
+        .unwrap();
+        {
+            let entry = state.items.get(&first_id).unwrap();
+            let mut item = write_lock(entry.value());
+            item.params.film_polarity = crate::app_state::FilmPolarity::Positive;
+            item.params.inversion_enabled = true;
+            item.params.density.d_min = [0.12, 0.14, 0.16];
+            item.params.density.d_max = [1.8, 1.9, 2.0];
+            item.params.density.gamma = 1.25;
+            item.params.tone.contrast = 18.0;
+            item.params.exposure.exposure = 0.65;
+            item.params.detail.texture = 12.0;
+            item.params.lut.lut_id = Some("builtin:cinema-print/kodak-2383".to_string());
+            item.params.lut.lut_opacity = 0.7;
+            item.params.dust_spots = vec![dust.clone()];
+            item.geom.angle = 1.5;
+            item.geom.crop_rect.x = 0.1;
+            item.base_color = BaseColor {
+                base_r: 101,
+                base_g: 202,
+                base_b: 303,
+            };
+            item.pipeline_state.processing_report.render_route = "custom-route".to_string();
+            item.rendered_thumbnail_base64 = Some("rendered".to_string());
+            item.proxy_image = Some(ImageBuffer::from_pixel(1, 1, Rgb([1, 2, 3])));
+            item.runtime_pipeline_key = Some("stale-key".to_string());
+        }
+        state
+            .dust_work_proxies
+            .insert(first_id.clone(), Arc::new(RwLock::new(None)));
+        state.development_generations.insert(
+            first_id.clone(),
+            Arc::new(std::sync::atomic::AtomicU64::new(7)),
+        );
+
+        let adjusted_first = subframe_region(0.02, 0.01, 0.48, 0.98, "parent", 1);
+        let adjusted_second = subframe_region(0.52, 0.01, 0.46, 0.98, "parent", 2);
+        let second = split_strip_frame_with_connection(
+            &state,
+            "parent",
+            vec![adjusted_first.clone(), adjusted_second],
+            &mut connection,
+        )
+        .unwrap();
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].id, first_id);
+        assert_eq!(second[1].id, second_id);
+
+        let entry = state.items.get(&first_id).unwrap();
+        let preserved = read_lock(entry.value());
+        assert_eq!(preserved.id, first_id);
+        assert_eq!(
+            preserved.params.film_polarity,
+            crate::app_state::FilmPolarity::Positive
+        );
+        assert!(preserved.params.inversion_enabled);
+        assert_eq!(preserved.params.density.d_min, [0.12, 0.14, 0.16]);
+        assert_eq!(preserved.params.density.d_max, [1.8, 1.9, 2.0]);
+        assert_eq!(preserved.params.density.gamma, 1.25);
+        assert_eq!(preserved.params.tone.contrast, 18.0);
+        assert_eq!(preserved.params.exposure.exposure, 0.65);
+        assert_eq!(preserved.params.detail.texture, 12.0);
+        assert_eq!(
+            preserved.params.lut.lut_id.as_deref(),
+            Some("builtin:cinema-print/kodak-2383")
+        );
+        assert_eq!(preserved.params.dust_spots, vec![dust]);
+        assert_eq!(preserved.params.source_region, Some(adjusted_first.clone()));
+        assert_eq!(preserved.geom.angle, 1.5);
+        assert_eq!(preserved.geom.crop_rect.x, 0.1);
+        assert_eq!(preserved.base_color.base_r, 101);
+        assert_eq!(
+            preserved.pipeline_state.processing_report.render_route,
+            "custom-route"
+        );
+        assert!(preserved.rendered_thumbnail_base64.is_none());
+        assert!(preserved.proxy_image.is_none());
+        assert!(preserved.runtime_pipeline_key.is_none());
+        assert!(state.dust_work_proxies.get(&first_id).is_none());
+        drop(preserved);
+        drop(entry);
+
+        let persisted: (String, String, String, String) = connection
+            .query_row(
+                "SELECT params, geom, base_color, pipeline_state
+                 FROM image_states WHERE frame_id = ?1",
+                [&first_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        let params: TuningParams = serde_json::from_str(&persisted.0).unwrap();
+        let geom: GeometryState = serde_json::from_str(&persisted.1).unwrap();
+        let base_color: BaseColor = serde_json::from_str(&persisted.2).unwrap();
+        assert!(params.inversion_enabled);
+        assert_eq!(params.dust_spots.len(), 1);
+        assert_eq!(geom.angle, 1.5);
+        assert_eq!(base_color.base_r, 101);
+        assert!(persisted.3.contains("custom-route"));
+
+        *write_lock(&state.active_id) = Some(second_id.clone());
+        let third = split_strip_frame_with_connection(
+            &state,
+            "parent",
+            vec![adjusted_first],
+            &mut connection,
+        )
+        .unwrap();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].id, first_id);
+        assert!(!state.items.contains_key(&second_id));
+        assert_eq!(read_lock(&state.active_id).clone(), Some(first_id.clone()));
+        let remaining_second_rows: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM image_states WHERE frame_id = ?1",
+                [&second_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_second_rows, 0);
+        assert_eq!(read_lock(&state.rolls)[0].frame_ids, vec![first_id]);
+    }
+
+    #[test]
+    fn auto_invert_selection_uses_frame_ids_and_excludes_hidden_parents() {
+        let state = EngineState::new();
+        let roll = test_roll(
+            "strip-roll",
+            &["strip.tif", "strip.tif", "strip.tif"],
+            &["child-2", "child-1"],
+        );
+        *write_lock(&state.rolls) = vec![roll];
+        insert_item(&state, test_item("parent", "strip-roll", "strip.tif"));
+        for (id, index) in [("child-1", 1u32), ("child-2", 2u32)] {
+            let mut child = test_item(id, "strip-roll", "strip.tif");
+            child.params.source_region = Some(subframe_region(0.0, 0.0, 0.5, 1.0, "parent", index));
+            insert_item(&state, child);
+        }
+
+        let arcs = auto_invert_roll_frame_arcs(&state, "strip-roll", None);
+        let ids = arcs.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, vec!["child-2", "child-1"]);
+        assert!(!ids.contains(&"parent"));
+
+        let requested = auto_invert_roll_frame_arcs(&state, "strip-roll", Some("child-1"));
+        assert_eq!(
+            requested
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["child-1"]
+        );
+
+        // Legacy rolls without frame_ids fall back to image_paths while still
+        // excluding a hidden split parent.
+        write_lock(&state.rolls)[0].frame_ids.clear();
+        let fallback = auto_invert_roll_frame_arcs(&state, "strip-roll", None);
+        let fallback_ids = fallback
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>();
+        assert!(fallback_ids.contains(&"child-1"));
+        assert!(fallback_ids.contains(&"child-2"));
+        assert!(!fallback_ids.contains(&"parent"));
+    }
+
+    fn temporary_target_dir(label: &str) -> PathBuf {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("strip-relocation-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn relocation_preview_deduplicates_shared_sources_but_keeps_real_conflicts() {
+        let folder = temporary_target_dir("preview");
+        std::fs::write(folder.join("strip.tif"), b"fixture").unwrap();
+        std::fs::write(folder.join("other.tif"), b"fixture").unwrap();
+        let shared = test_roll(
+            "strip-roll",
+            &[
+                "old/strip.tif",
+                "old/strip.tif",
+                "old/strip.tif",
+                "old/other.tif",
+            ],
+            &["parent", "child-1", "child-2", "other"],
+        );
+
+        let preview = build_relocate_roll_preview(&shared, &folder);
+        assert_eq!(preview.total_frames, 4);
+        assert_eq!(preview.matched.len(), 2, "{preview:?}");
+        assert!(preview
+            .conflicts
+            .iter()
+            .all(|conflict| conflict.reason != "duplicate_target"));
+        assert_eq!(
+            preview
+                .matched
+                .iter()
+                .filter(|entry| entry.old_path == "old/strip.tif")
+                .count(),
+            1
+        );
+
+        let truly_different = test_roll(
+            "strip-roll",
+            &["old/strip.tif", "old2/strip.tif"],
+            &["parent", "other"],
+        );
+        let conflict_preview = build_relocate_roll_preview(&truly_different, &folder);
+        assert_eq!(
+            conflict_preview
+                .conflicts
+                .iter()
+                .filter(|conflict| conflict.reason == "duplicate_target")
+                .count(),
+            2,
+            "{conflict_preview:?}"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn apply_relocation_for_strip_test(
+        state: &EngineState,
+        roll_id: &str,
+        mappings: Vec<(String, String)>,
+        connection: &mut rusqlite::Connection,
+    ) -> Result<RelocateApplyResult, String> {
+        let mappings = validated_relocation_mappings(mappings)?;
+        let mut rolls = read_lock(&state.rolls).clone();
+        let (roll_index, mapping_by_old) = prepare_relocation_roll(&mut rolls, roll_id, &mappings)?;
+        let updated_roll = rolls[roll_index].clone();
+        let all_rolls = rolls.clone();
+        let persisted_row_count =
+            persistence::relocate_roll_paths(connection, roll_id, &mappings, &all_rolls)
+                .map_err(|error| format!("Failed to relocate persisted frames: {error}"))?;
+        *write_lock(&state.rolls) = rolls;
+        let state_updated_count =
+            invalidate_relocated_state_caches(state, roll_id, &mapping_by_old);
+        Ok(RelocateApplyResult {
+            updated_roll,
+            relocated_count: mappings.len(),
+            state_updated_count,
+            persisted_row_count,
+        })
+    }
+
+    #[test]
+    fn relocation_updates_all_sibling_subframes_and_hidden_parent_together() {
+        let folder = temporary_target_dir("apply");
+        std::fs::create_dir_all(folder.join("new")).unwrap();
+        let new_path = folder.join("new").join("strip.tif");
+        std::fs::write(&new_path, b"fixture").unwrap();
+        let new_path = new_path.to_string_lossy().to_string();
+        let old_path = "C:\\old\\strip.tif".to_string();
+
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        let roll = test_roll(
+            "strip-roll",
+            &[
+                "C:\\old\\strip.tif",
+                "C:\\old\\strip.tif",
+                "C:\\old\\strip.tif",
+            ],
+            &["parent", "child-1", "child-2"],
+        );
+        persistence::save_rolls(&mut connection, std::slice::from_ref(&roll)).unwrap();
+        let state = EngineState::new();
+        *write_lock(&state.rolls) = vec![roll];
+        for (id, region) in [
+            ("parent", None),
+            (
+                "child-1",
+                Some(subframe_region(0.0, 0.0, 0.5, 1.0, "parent", 1)),
+            ),
+            (
+                "child-2",
+                Some(subframe_region(0.5, 0.0, 0.5, 1.0, "parent", 2)),
+            ),
+        ] {
+            let mut item = test_item(id, "strip-roll", &old_path);
+            if let Some(region) = region {
+                item.params.source_region = Some(region.clone());
+                item.in_library = true;
+            } else {
+                item.in_library = false;
+            }
+            connection
+                .execute(
+                    "INSERT INTO image_states (frame_id, roll_id, file_path)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![id, "strip-roll", old_path],
+                )
+                .unwrap();
+            insert_item(&state, item);
+        }
+        write_lock(&state.proxy_loaded_order).push_back("child-1".to_string());
+
+        let result = apply_relocation_for_strip_test(
+            &state,
+            "strip-roll",
+            vec![(old_path.clone(), new_path.clone())],
+            &mut connection,
+        )
+        .unwrap();
+        assert_eq!(result.relocated_count, 1);
+        assert_eq!(result.persisted_row_count, 3);
+        assert_eq!(result.state_updated_count, 3);
+        assert_eq!(
+            read_lock(&state.rolls)[0].image_paths,
+            vec![new_path.clone(), new_path.clone(), new_path.clone()]
+        );
+        for id in ["parent", "child-1", "child-2"] {
+            let entry = state.items.get(id).unwrap();
+            assert_eq!(read_lock(entry.value()).file_path, new_path);
+        }
+        let old_rows: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM image_states WHERE file_path = ?1",
+                [&old_path],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let new_rows: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM image_states WHERE file_path = ?1",
+                [&new_path],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_rows, 0);
+        assert_eq!(new_rows, 3);
+
+        // The loose-frame path used by locate_missing_file accepts N shared
+        // rows in one transaction instead of demanding exactly one row.
+        let loose_old = "C:\\loose\\strip.tif";
+        let loose_new = folder.join("loose").join("strip.tif");
+        std::fs::create_dir_all(loose_new.parent().unwrap()).unwrap();
+        std::fs::write(&loose_new, b"fixture").unwrap();
+        let loose_new = loose_new.to_string_lossy().to_string();
+        for id in ["parent", "child-1", "child-2"] {
+            connection
+                .execute(
+                    "INSERT INTO image_states (frame_id, roll_id, file_path)
+                     VALUES (?1, 'LOOSE_DEFAULT', ?2)",
+                    rusqlite::params![format!("loose-{id}"), loose_old],
+                )
+                .unwrap();
+        }
+        relocate_loose_image_rows(&mut connection, "LOOSE_DEFAULT", loose_old, &loose_new).unwrap();
+        let loose_rows: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM image_states
+                 WHERE roll_id = 'LOOSE_DEFAULT' AND file_path = ?1",
+                [&loose_new],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(loose_rows, 3);
+        let missing = relocate_loose_image_rows(
+            &mut connection,
+            "LOOSE_DEFAULT",
+            "C:\\loose\\missing.tif",
+            &loose_new,
+        );
+        assert!(missing.unwrap_err().contains("not found"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn restart_restore_and_promote_follow_roll_frame_ids_order() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        let roll = test_roll(
+            "strip-roll",
+            &["strip.tif", "strip.tif", "strip.tif"],
+            &["child-3", "child-1", "child-2"],
+        );
+        persistence::save_rolls(&mut connection, std::slice::from_ref(&roll)).unwrap();
+        let items = ["child-1", "child-2", "child-3"]
+            .iter()
+            .map(|id| {
+                let mut item = test_item(id, "strip-roll", "strip.tif");
+                item.params.source_region = Some(subframe_region(
+                    0.0,
+                    0.0,
+                    0.3,
+                    1.0,
+                    "parent",
+                    id.rsplit('-')
+                        .next()
+                        .and_then(|value| value.parse::<u32>().ok())
+                        .unwrap_or(1),
+                ));
+                item
+            })
+            .collect::<Vec<_>>();
+        persist_import_batch(&mut connection, &items).unwrap();
+
+        let state = EngineState::new();
+        load_all_image_states_from_connection(&state, &connection).unwrap();
+        assert_eq!(
+            read_lock(&state.item_order).clone(),
+            vec!["child-1", "child-2", "child-3"]
+        );
+        *write_lock(&state.rolls) = vec![roll];
+
+        promote_roll_state(&state, "strip-roll").unwrap();
+
+        let order = read_lock(&state.item_order).clone();
+        let active_order: Vec<String> = order
+            .into_iter()
+            .filter(|id| {
+                state
+                    .items
+                    .get(id)
+                    .is_some_and(|entry| read_lock(entry.value()).in_library)
+            })
+            .collect();
+        assert_eq!(active_order, vec!["child-3", "child-1", "child-2"]);
     }
 }

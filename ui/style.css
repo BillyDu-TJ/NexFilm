@@ -4310,6 +4310,14 @@ body[data-theme="light"] #webgl-recovery-message { color: #52525b; }
     border-radius: 4px;
 }
 
+.strip-workbench-value {
+    min-width: 3.2em;
+    color: var(--text);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+}
+
 .strip-workbench-check {
     display: flex;
     gap: 8px;

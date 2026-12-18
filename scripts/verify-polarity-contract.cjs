@@ -19,7 +19,10 @@ for (const id of [
     'roll-film-polarity',
     'btn-mode-negative',
     'btn-mode-positive',
+    'btn-mode-color',
     'btn-mode-bw',
+    'btn-inversion-original',
+    'btn-inversion-developed',
     'library-context-menu',
 ]) {
     assert.match(html, new RegExp(`id=["']${id}["']`), `${id} is missing`);
@@ -30,11 +33,30 @@ assert.match(main, /function selectFilmMode\(/);
 assert.match(main, /function updateFilmModeButtons\(/);
 assert.match(main, /currentFilmMode/);
 assert.match(main, /currentFilmMode === 'BW'/);
-assert.match(main, /physicalPositive \|\| currentInversionEnabled[\s\S]{0,40}?'btn-mode-positive'/);
+assert.match(main, /const activePolarityId = physicalPositive \? 'btn-mode-positive' : 'btn-mode-negative';/);
+assert.match(main, /const activeLookId = currentFilmMode === 'BW' \? 'btn-mode-bw' : 'btn-mode-color';/);
+assert.doesNotMatch(
+    main,
+    /physicalPositive \|\| currentInversionEnabled[\s\S]{0,40}?'btn-mode-positive'/,
+    'physical Positive must no longer alias the negative preview inversion state'
+);
+assert.match(main, /if \(target === 'negative' \|\| target === 'positive'\)/);
+assert.match(main, /await setActiveFramePolarity\(target\);/);
+assert.match(main, /async function selectNegativeInversion\(inverted\)/);
+assert.match(main, /setActiveFrameInversion\(nextInversion\)/);
+const inversionUiStart = main.indexOf('async function selectNegativeInversion(');
+const inversionUiEnd = main.indexOf('async function setActiveFrameInversion(', inversionUiStart);
+assert.doesNotMatch(
+    main.slice(inversionUiStart, inversionUiEnd),
+    /setMode\(/,
+    'changing a negative preview between Original and Inverted must preserve Color/B&W'
+);
 assert.match(main, /function setActiveFrameInversion\(/);
 assert.match(main, /invoke\('set_frame_inversion'/);
-assert.match(main, /setActiveFrameInversion\(nextInversion, \{ recordHistory: false \}\)/);
 assert.match(main, /function setActiveFramePolarity\(/);
+assert.match(main, /resetLocalDensityDefaults\(polarity\);/);
+assert.match(main, /function densityDefaultsForPolarity\(polarity\)/);
+assert.match(main, /\? \{ dMin: \[0\.0, 0\.0, 0\.0\], dMax: \[3\.0, 3\.0, 3\.0\] \}/);
 assert.match(main, /function applyLibraryPolarity\(/);
 assert.match(main, /data-library-context-action/);
 assert.match(main, /invoke\('set_frames_film_polarity'/);
@@ -43,8 +65,18 @@ assert.match(main, /frameId: item\.id/);
 assert.match(main, /u_film_polarity/);
 assert.match(main, /vec3 input_density = -log\(max\(raw_rgb/);
 assert.match(main, /POSITIVE_DENSITY_RANGE = 3\.0/);
-assert.match(main, /transmission - vec3\(black_transmission\)/);
+assert.match(main, /vec3 transmission = pow\(vec3\(10\.0\), -output_density\);/);
+assert.match(main, /norm = clamp\(transmission, 0\.0, 1\.0\);/);
+assert.doesNotMatch(
+    main,
+    /transmission - vec3\(black_transmission\)/,
+    'unadjusted positive transmission must remain one-to-one instead of subtracting a black floor'
+);
 assert.match(main, /linearSrgbToDisplay\(pow\(display_linear/);
+assert.match(main, /function runAutoOptimize\(/);
+assert.match(main, /positiveOptimize: true/);
+assert.match(main, /if \(currentFilmPolarity === 'positive'\)[\s\S]{0,80}?await runAutoOptimize\(\);/);
+assert.match(main, /'develop\.autoOptimize'/);
 assert.match(
     main,
     /const shouldInvert = positiveFilm \|\| \(currentInversionEnabled && proxyHasAnalyzedBase\);/,
@@ -86,6 +118,10 @@ assert.doesNotMatch(
 );
 
 assert.match(i18n, /'develop\.positiveFilm'/);
+assert.match(i18n, /'develop\.autoOptimize'/);
+assert.match(i18n, /'develop\.filmLook'/);
+assert.match(i18n, /'develop\.originalNegative'/);
+assert.match(i18n, /'develop\.dustProxyNotReady'/);
 assert.match(i18n, /'context\.setPositive'/);
 assert.match(i18n, /'develop\.pastePolarityProtected'/);
 
@@ -103,7 +139,12 @@ assert.match(mainRs, /commands::set_frames_film_polarity/);
 assert.match(mainRs, /commands::set_frame_inversion/);
 assert.match(mainRs, /commands::set_roll_film_polarity/);
 assert.match(commands, /POSITIVE_TRANSMISSION_DENSITY_RANGE: f32 = 3\.0/);
-assert.match(commands, /\(transmission - black_transmission\) \/ white_span/);
+assert.match(commands, /output\[channel\] = 10\.0f32\.powf\(-mapped_density\)\.clamp\(0\.0, 1\.0\);/);
+assert.doesNotMatch(commands, /black_transmission/);
+assert.match(commands, /reset_density_for_polarity\(polarity\)/);
+assert.match(appState, /pub fn for_polarity\(polarity: FilmPolarity\)/);
+assert.match(commands, /fn compute_positive_auto_density_limits\(/);
+assert.match(commands, /positive_optimize: Option<bool>/);
 assert.match(commands, /encode_linear_rgb\(gamma_adjusted, ColorSpaceId::SRgb\)/);
 assert.match(
     commands,

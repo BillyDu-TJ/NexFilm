@@ -55,6 +55,26 @@ const calibrationFunction = main.slice(
     main.indexOf('function exitCalibrationMode(')
 );
 assert.ok(calibrationFunction.includes('setDustMode(false)'), 'Film Area must exit Dust mode');
+const switchViewStart = main.indexOf('function switchView(');
+const switchViewEnd = main.indexOf('\nfunction ', switchViewStart + 10);
+const switchViewSource = main.slice(switchViewStart, switchViewEnd);
+assert.ok(
+    switchViewStart >= 0
+    && switchViewSource.includes("viewName !== 'develop' && isDustMode")
+    && switchViewSource.includes('setDustMode(false)'),
+    'leaving Develop must exit Dust mode'
+);
+const availabilityStart = main.indexOf('function dustInteractionReady(');
+const availabilityEnd = main.indexOf('function setDustMode(', availabilityStart);
+const availabilitySource = main.slice(availabilityStart, availabilityEnd);
+assert.ok(
+    availabilityStart >= 0
+    && availabilitySource.includes('activeProxyIsFull')
+    && availabilitySource.includes('activeFrameKeepsRollAnchorNegative')
+    && availabilitySource.includes('btnDust.disabled = !ready')
+    && availabilitySource.includes('if (!ready && isDustMode) setDustMode(false)'),
+    'Dust must stay disabled until the full WebGL proxy is visible'
+);
 
 assert.ok(/key === 'q' \|\| key === 'j'/.test(main), 'Q/J mode shortcut is missing');
 assert.ok(main.includes("event.code === 'BracketLeft'"), 'bracket size shortcuts are missing');
@@ -77,6 +97,14 @@ assert.ok(
     finishSource.indexOf('await suggestDustSource(spot)')
         < finishSource.indexOf('targetId !== activeId || token !== currentImageRequestToken'),
     'Clone must discard a suggested source if the image changed while it was in flight'
+);
+assert.ok(
+    finishSource.includes('painting.gestureOrder.previous')
+    && finishSource.indexOf('await painting.gestureOrder.previous')
+        < finishSource.indexOf('pushUndoState();')
+    && finishSource.indexOf('pushUndoState();')
+        < finishSource.indexOf('currentDustSpots = [...currentDustSpots, spot];'),
+    'fast consecutive Clone strokes must serialize before capturing the next undo snapshot'
 );
 
 const enqueueStart = main.indexOf('function enqueueDustCommit(');
@@ -156,6 +184,45 @@ assert.ok(
     selectSource.includes('cancelDustGesture();')
     && selectSource.includes('await flushDustCommitQueue();'),
     'switching images must clear the dust gesture and await the final dust commit'
+);
+
+const exportStart = main.indexOf("btnConfirmExport.addEventListener('click'");
+const exportEnd = main.indexOf("document.addEventListener('keydown'", exportStart);
+const exportSource = main.slice(exportStart, exportEnd);
+assert.ok(exportStart >= 0 && exportEnd > exportStart, 'batch export click handler is missing');
+assert.ok(
+    exportSource.includes('await flushDustCommitQueue();')
+    && exportSource.includes('await geometrySyncChain.catch(() => {});')
+    && exportSource.indexOf('await flushPendingBackendSync();')
+        < exportSource.indexOf('await flushDustCommitQueue();')
+    && exportSource.indexOf('await flushDustCommitQueue();')
+        < exportSource.indexOf('await geometrySyncChain.catch(() => {});')
+    && exportSource.indexOf('await geometrySyncChain.catch(() => {});')
+        < exportSource.indexOf('captureActiveCanvasThumbnail()')
+    && exportSource.indexOf('await geometrySyncChain.catch(() => {});')
+        < exportSource.indexOf("invoke('batch_export_images'"),
+    'batch export must flush dust commits and geometry sync before capturing and exporting'
+);
+
+const contactSheetStart = main.indexOf('async function exportContactSheet(');
+const contactSheetEnd = main.indexOf('btnExportContactSheetConfirm.addEventListener', contactSheetStart);
+const contactSheetSource = main.slice(contactSheetStart, contactSheetEnd);
+assert.ok(
+    contactSheetStart >= 0 && contactSheetEnd > contactSheetStart,
+    'contact sheet export flow is missing'
+);
+assert.ok(
+    contactSheetSource.includes('await flushDustCommitQueue();')
+    && contactSheetSource.includes('await geometrySyncChain.catch(() => {});')
+    && contactSheetSource.indexOf('await flushPendingBackendSync();')
+        < contactSheetSource.indexOf('await flushDustCommitQueue();')
+    && contactSheetSource.indexOf('await flushDustCommitQueue();')
+        < contactSheetSource.indexOf('await geometrySyncChain.catch(() => {});')
+    && contactSheetSource.indexOf('await geometrySyncChain.catch(() => {});')
+        < contactSheetSource.indexOf('captureActiveCanvasThumbnail()')
+    && contactSheetSource.indexOf('await geometrySyncChain.catch(() => {});')
+        < contactSheetSource.indexOf("invoke('render_contact_sheet_frame'"),
+    'contact sheet export must flush dust commits and geometry sync before rendering frames'
 );
 
 const restoreStart = main.indexOf('async function restoreEditHistory(');

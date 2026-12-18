@@ -885,6 +885,22 @@ fn criminisi_is_frontier(level: &CriminisiLevel, index: usize) -> bool {
         || (y + 1 < level.height && level.filled[index + level.width])
 }
 
+fn remove_frontier_entry(
+    index: usize,
+    frontier_list: &mut Vec<usize>,
+    frontier_positions: &mut [usize],
+) {
+    let position = frontier_positions[index];
+    if position == usize::MAX {
+        return;
+    }
+    frontier_list.swap_remove(position);
+    frontier_positions[index] = usize::MAX;
+    if position < frontier_list.len() {
+        frontier_positions[frontier_list[position]] = position;
+    }
+}
+
 fn criminisi_normal(level: &CriminisiLevel, x: i32, y: i32) -> [f32; 2] {
     let width = level.width as i32;
     let height = level.height as i32;
@@ -1973,6 +1989,7 @@ fn apply_content_aware_heal_spot(
         let mut frontier = vec![false; count];
         let mut priorities = vec![0.0f32; count];
         let mut frontier_list = Vec::new();
+        let mut frontier_positions = vec![usize::MAX; count];
         for index in 0..count {
             if !criminisi_is_frontier(&level, index) {
                 continue;
@@ -1981,21 +1998,29 @@ fn apply_content_aware_heal_spot(
             let x = (index % width) as i32;
             let y = (index / width) as i32;
             priorities[index] = criminisi_priority(&level, &exemplar, x, y);
+            frontier_positions[index] = frontier_list.len();
             frontier_list.push(index);
         }
         let search_margin = margin as i32;
         while !frontier_list.is_empty() {
-            let mut selected = None;
+            let mut selected_position = None;
             let mut selected_priority = f32::NEG_INFINITY;
-            for &index in &frontier_list {
-                if frontier[index] && priorities[index] > selected_priority {
-                    selected = Some(index);
+            for (position, &index) in frontier_list.iter().enumerate() {
+                if priorities[index] > selected_priority {
+                    selected_position = Some(position);
                     selected_priority = priorities[index];
                 }
             }
-            let Some(index) = selected else {
+            let Some(selected_position) = selected_position else {
                 break;
             };
+            let index = frontier_list.swap_remove(selected_position);
+            frontier_positions[index] = usize::MAX;
+            if selected_position < frontier_list.len() {
+                frontier_positions[frontier_list[selected_position]] = selected_position;
+            }
+            frontier[index] = false;
+            priorities[index] = 0.0;
             let x = (index % width) as i32;
             let y = (index / width) as i32;
             let patch_confidence = criminisi_confidence(&level, x, y);
@@ -2022,6 +2047,11 @@ fn apply_content_aware_heal_spot(
                 for px in x0..=x1 {
                     let update_index = py as usize * width + px as usize;
                     if level.filled[update_index] {
+                        remove_frontier_entry(
+                            update_index,
+                            &mut frontier_list,
+                            &mut frontier_positions,
+                        );
                         frontier[update_index] = false;
                         priorities[update_index] = 0.0;
                         continue;
@@ -2032,9 +2062,17 @@ fn apply_content_aware_heal_spot(
                     if is_frontier {
                         priorities[update_index] = criminisi_priority(&level, &exemplar, px, py);
                         if !was_frontier {
+                            frontier_positions[update_index] = frontier_list.len();
                             frontier_list.push(update_index);
                         }
                     } else {
+                        if was_frontier {
+                            remove_frontier_entry(
+                                update_index,
+                                &mut frontier_list,
+                                &mut frontier_positions,
+                            );
+                        }
                         priorities[update_index] = 0.0;
                     }
                 }
@@ -3883,6 +3921,31 @@ mod tests {
         assert!(
             wide_ms < wide_limit,
             "4K content-aware 200 px wide scratch took {wide_ms:.2} ms (limit {wide_limit} ms)"
+        );
+    }
+
+    #[test]
+    fn frontier_removal_keeps_positions_compact_and_unique() {
+        let mut list = vec![2usize, 7, 11, 19];
+        let mut positions = vec![usize::MAX; 24];
+        for (position, index) in list.iter().copied().enumerate() {
+            positions[index] = position;
+        }
+        remove_frontier_entry(7, &mut list, &mut positions);
+        remove_frontier_entry(11, &mut list, &mut positions);
+        remove_frontier_entry(19, &mut list, &mut positions);
+        assert_eq!(list, vec![2]);
+        for (position, index) in list.iter().copied().enumerate() {
+            assert_eq!(positions[index], position);
+        }
+        assert_eq!(positions[7], usize::MAX);
+        assert_eq!(positions[11], usize::MAX);
+        assert_eq!(positions[19], usize::MAX);
+        assert_eq!(
+            list.iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [2usize].into_iter().collect()
         );
     }
 

@@ -1,12 +1,12 @@
-name: Build and Release NexFilm 1.2.3
+name: Build and Release NexFilm 1.3.0
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, for example v1.2.3"
+        description: "Release tag, for example v1.3.0"
         required: true
-        default: "v1.2.3"
+        default: "v1.3.0"
         type: string
 
 permissions:
@@ -41,8 +41,14 @@ jobs:
       - name: Run checks and verifications
         run: |
           cargo fmt --check
+          cargo fmt --manifest-path tools/film_gate_eval/Cargo.toml -- --check
           cargo test --locked --lib
+          cargo test --manifest-path tools/film_gate_eval/Cargo.toml --locked --offline
           node --check ui/main.js
+          node --check ui/strip-workbench.js
+          node --check ui/develop-interactions.js
+          node --check ui/settings-copy.js
+          node --check ui/selection.js
           node --check ui/geometry.js
           node --check ui/contact-sheet.js
           node --check ui/density-math.js
@@ -68,6 +74,12 @@ jobs:
           node scripts/verify-film-area-ui.cjs
           node scripts/verify-calibration-profile-ui.cjs
           node scripts/verify-handbook-sync.cjs
+          node scripts/verify-polarity-contract.cjs
+          node scripts/verify-strip-split-contract.cjs
+          node scripts/verify-lut-contract.cjs
+          node scripts/verify-lut-parity.cjs
+          node scripts/verify-luts.cjs
+          node scripts/verify-film-gate-contract.cjs
 
   # 第二步：矩阵并发编译三大平台
   build-and-release:
@@ -181,16 +193,16 @@ jobs:
           releaseBody: |
             NexFilm ${{ inputs.tag }} 正式版。
 
-            这次更新主要修复灰度 TIFF 扫描件的兼容与预览问题。
-
             ### 主要更新
-            - **灰度 TIFF 支持**：修复 16 位和 8 位灰度 TIFF 扫描件（如精益 8200 等扫描仪导出的黑白底片）在导入、预览和打开时的解码报错。
-            - **灰度 ICC 解析**：支持内嵌灰度 ICC 色彩配置，避免线性或自定义 Gamma 灰度扫描件被误按 sRGB 曲线处理。
-            - **多页扫描件预览保护**：修复带红外灰度通道的多页彩色 TIFF 误显示红外灰图的问题，并收紧导入缩略图的内存占用。
+            - **正片物理透射密度与 Decode ≠ Develop**：支持正片直接按物理透射密度渲染；负片需显式执行 Auto Invert 才会进入显影流程，未反相原片可直接预览与导出。
+            - **1×N 长条自动拆帧与虚拟子帧**：自动识别长条扫描并拆分为虚拟子帧，在独立工作台校核、拆分与独立调色，不修改原始扫描文件。
+            - **23 款 33³ 分组相纸/风格 LUT 与四面体插值**：17 款基于官方 Datasheet 光谱与 H&D 曲线物理建模，另含 6 款 RawTherapee Film Simulation Collection 风格化 LUT；预览与导出共用四面体插值。
+            - **PS 级非破坏性手动除尘与划痕修复**：支持 Heal / Clone、连续划痕与可视化选点，除尘结果同步用于预览、16-bit 导出与接触印样。
+            - **本地 AI 胶片选区与脱敏标注导出**：三阶段片门检测、EXIF 方向自动对齐与已确认选区脱敏标注导出，便于本地模型校验与训练。
 
             ### 升级提示
-            - `v1.2.2` 用户可直接在应用内检查并安装 `v1.2.3`（安装前会自动备份数据）。
-            - `v1.2.1` 及更早版本请手动下载安装一次 `v1.2.3`，之后可在应用内更新。
+            - `v1.2.2` / `v1.2.3` 用户可直接在应用内检查并安装 `v1.3.0`（安装前会自动备份数据）。
+            - `v1.2.1` 及更早版本请手动下载安装一次 `v1.3.0`，之后可在应用内更新。
 
             ### 已知限制
             - 硬件校正功能仍为实验性。

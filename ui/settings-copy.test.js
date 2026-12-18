@@ -53,6 +53,18 @@ assert.equal(selectedResult.params.saturation, 0);
 assert.deepEqual(selectedResult.geom.crop_rect, sourceGeom.crop_rect);
 assert.equal(selectedResult.geom.flip_h, false);
 
+const exposureOnlyPositive = createCopyPayload(
+    { ...sourceParams, film_polarity: 'negative' },
+    sourceGeom,
+    ['exposure'],
+    { film_polarity: 'positive' }
+);
+assert.equal(
+    exposureOnlyPositive.extra.film_polarity,
+    'positive',
+    'extra film polarity must win and survive payloads containing no polarity-dependent modules'
+);
+
 const rotateOnly = mergeCopyPayload(
     currentParams,
     currentGeom,
@@ -260,7 +272,7 @@ const sourceExtra = {
 };
 const filmBasePayload = createCopyPayload(sourceParams, sourceGeom, ['filmBase'], sourceExtra);
 assert.deepEqual(filmBasePayload.settings, ['filmBase']);
-assert.deepEqual(filmBasePayload.extra, sourceExtra);
+assert.deepEqual(filmBasePayload.extra, { ...sourceExtra, film_polarity: 'negative' });
 
 const mergedFilmBase = mergeCopyPayload(currentParams, currentGeom, filmBasePayload, {
     base_density: [0, 0, 0],
@@ -296,6 +308,60 @@ const samePolarityTarget = mergeCopyPayload(
 );
 assert.equal(samePolarityTarget.params.inversion_enabled, true);
 assert.equal(samePolarityTarget.warnings, undefined);
+
+for (const [sourcePolarity, targetPolarity] of [
+    ['negative', 'positive'],
+    ['positive', 'negative'],
+    ['positive', 'positive'],
+    ['negative', 'negative'],
+]) {
+    const mismatch = sourcePolarity !== targetPolarity;
+    const copied = createCopyPayload(
+        {
+            ...sourceParams,
+            film_polarity: sourcePolarity,
+            inversion_enabled: sourcePolarity === 'negative',
+            d_min: sourcePolarity === 'positive' ? [0, 0, 0] : [0.2, 0.2, 0.2],
+            d_max: [3, 3, 3],
+        },
+        sourceGeom,
+        ['filmBase', 'densityLimits', 'exposure'],
+        {
+            ...sourceExtra,
+            film_polarity: sourcePolarity,
+            invert_active: sourcePolarity === 'negative',
+        }
+    );
+    assert.equal(
+        copied.extra.film_polarity,
+        sourcePolarity,
+        `createCopyPayload must preserve ${sourcePolarity} metadata regardless of selected modules`
+    );
+    const target = {
+        ...currentParams,
+        film_polarity: targetPolarity,
+        inversion_enabled: true,
+        d_min: [0.15, 0.15, 0.15],
+        d_max: [2.5, 2.5, 2.5],
+    };
+    const pasted = mergeCopyPayload(target, currentGeom, copied);
+    assert.equal(pasted.params.exposure, sourceParams.exposure);
+    assert.equal(pasted.params.film_mode, target.film_mode);
+    if (mismatch) {
+        assert.ok(pasted.warnings.includes('film_polarity_mismatch'));
+        assert.deepEqual(pasted.params.d_min, target.d_min);
+        assert.deepEqual(pasted.params.d_max, target.d_max);
+        assert.equal(pasted.params.inversion_enabled, target.inversion_enabled);
+    } else {
+        assert.equal(pasted.warnings, undefined);
+        assert.deepEqual(pasted.params.d_min, copied.params.d_min);
+        assert.deepEqual(pasted.params.d_max, copied.params.d_max);
+        assert.equal(
+            pasted.params.inversion_enabled,
+            sourcePolarity === 'negative'
+        );
+    }
+}
 
 const targetDust = [{ id: 'target-dust', points: [[0.4, 0.5]], radius: 0.01 }];
 const sourceDust = [{ id: 'source-dust', points: [[0.2, 0.2]], radius: 0.02 }];

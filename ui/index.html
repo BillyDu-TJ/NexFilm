@@ -67,6 +67,7 @@
             <div id="menu-tools-popover" role="menu" class="menu-popover absolute left-0 top-full mt-0 hidden group-hover:block bg-[#1C1C1E] border border-[#28282c] shadow-lg rounded w-56 py-1 z-50">
                 <button type="button" class="menu-item" id="menu-tools-strip-crop" data-i18n="strip.menuOpen">Strip Auto-Crop</button>
                 <button type="button" class="menu-item" id="btn-calibrate-density" data-i18n="calibration.action">Calibrate Film</button>
+                <button type="button" class="menu-item" id="menu-tools-export-annotations" data-i18n="menu.exportAnnotations">Export Annotations</button>
             </div>
         </div>
         <div class="menu-group hover:text-zinc-100 px-2 py-1 relative group">
@@ -692,12 +693,28 @@
                         </div>
                     </div>
 
-                    <!-- Film Mode -->
-                    <div id="inspector-mode" class="control-group border-t border-[#28282c] pt-6">
-                        <div class="inspector-segmented inspector-film-segment" role="group">
+                    <!-- Physical film polarity -->
+                    <div id="inspector-polarity" class="control-group border-t border-[#28282c] pt-6">
+                        <div class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-3" data-i18n="develop.filmPolarity">Film Polarity</div>
+                        <div class="inspector-segmented inspector-film-segment" role="group" aria-label="Film Polarity" data-i18n-aria-label="develop.filmPolarity">
                             <button id="btn-mode-negative" type="button" data-i18n="develop.negativeFilm" class="is-active" aria-pressed="true">Negative</button>
                             <button id="btn-mode-positive" type="button" data-i18n="develop.positiveFilm" aria-pressed="false">Positive</button>
+                        </div>
+                    </div>
+
+                    <!-- Color / B&W look and negative preview state -->
+                    <div id="inspector-mode" class="control-group border-t border-[#28282c] pt-6">
+                        <div class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-3" data-i18n="develop.filmLook">Film Look</div>
+                        <div class="inspector-segmented inspector-film-segment" role="group" aria-label="Film Look" data-i18n-aria-label="develop.filmLook">
+                            <button id="btn-mode-color" type="button" data-i18n="develop.colorMode" class="is-active" aria-pressed="true">Color</button>
                             <button id="btn-mode-bw" type="button" data-i18n="develop.bwMode" aria-pressed="false">B&amp;W</button>
+                        </div>
+                        <div id="inspector-inversion" class="control-group border-t border-[#28282c] pt-4 mt-4">
+                            <div class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-3" data-i18n="develop.negativeDisplay">Negative Source Preview</div>
+                            <div class="inspector-segmented inspector-film-segment" role="group" aria-label="Negative Source Preview" data-i18n-aria-label="develop.negativeDisplay">
+                                <button id="btn-inversion-original" type="button" data-i18n="develop.originalNegative" class="is-active" aria-pressed="true">Original</button>
+                                <button id="btn-inversion-developed" type="button" data-i18n="develop.invertedNegative" aria-pressed="false">Inverted</button>
+                            </div>
                         </div>
                     </div>
 
@@ -1453,7 +1470,7 @@
                             <option value="positive" data-i18n="develop.positiveFilm">Positive</option>
                         </select>
                     </div>
-                    <div class="import-form-row flex items-center justify-between">
+                    <div id="roll-strip-scan-row" class="import-form-row flex items-center justify-between">
                         <label for="roll-strip-scan" class="text-[11px] font-bold tracking-widest text-zinc-500 uppercase" data-i18n="strip.rollScan">Strip scan</label>
                         <label class="flex items-center gap-2 text-[11px] text-zinc-400">
                             <input id="roll-strip-scan" type="checkbox" class="accent-zinc-300">
@@ -2008,11 +2025,17 @@
                     </label>
                     <label class="strip-workbench-field">
                         <span data-i18n="strip.safeInset">Safe inset</span>
-                        <input id="strip-safe-inset" type="range" min="0" max="0.12" step="0.005" value="0.015">
+                        <span class="flex items-center gap-2">
+                            <input id="strip-safe-inset" type="range" min="0" max="0.12" step="0.005" value="0.015">
+                            <span id="strip-safe-inset-value" class="strip-workbench-value">0.015</span>
+                        </span>
                     </label>
                     <label class="strip-workbench-field">
                         <span data-i18n="strip.angle">Tilt</span>
-                        <input id="strip-frame-angle" type="range" min="-8" max="8" step="0.1" value="0">
+                        <span class="flex items-center gap-2">
+                            <input id="strip-frame-angle" type="range" min="-8" max="8" step="0.1" value="0">
+                            <span id="strip-frame-angle-value" class="strip-workbench-value">0.0°</span>
+                        </span>
                     </label>
                     <label class="strip-workbench-check">
                         <input id="strip-save-tiff" type="checkbox">

@@ -370,7 +370,7 @@ positive reconstruction
 - Linear ProPhoto 不再被定义为默认 Density Input RGB。
 - LUT 必须声明输入色域、传递函数和显示/场景参考属性。
 - 不明域 `.cube` 只能作为显示参考风格。
-- 内置 3D LUT 使用 23 款压缩 `.cube.gz` 与 33³ 网格；彩色相纸/电影印片来自 spektrafilm 光谱模型，风格化项来自 RawTherapee Film Simulation Collection，黑白号数按 Ilford MGFB 官方 ISO R 范围建模。显示 sRGB 输入默认直接查表，Cineon Log 输入先经 sRGB EOTF 还原线性光，再编码到 10-bit 95–685 归一化域。
+- 内置 3D LUT 使用 23 款压缩 `.cube.gz` 与 33³ 网格：17 款为基于官方 Datasheet 光谱与 H&D 曲线物理建模的相纸/电影印片（GPL-3.0-only），另 6 款为 RawTherapee Film Simulation Collection 风格化 LUT（CC BY-SA 4.0）；黑白号数按 Ilford MGFB 官方 ISO R 范围建模。显示 sRGB 输入默认直接查表，Cineon Log 输入先经 sRGB EOTF 还原线性光，再编码到 10-bit 95–685 归一化域。
 - WebGL 预览与 CPU 导出都使用四面体插值，避免硬件三线性采样在高饱和区产生端间差异。
 - WebGL 预览转换到显示 sRGB。
 - 输出链只应用一次 OETF。
@@ -737,3 +737,10 @@ Camera Native RGB f32
 M1 路径保留 LibRaw 像素并用 rawler 相机数据库回填缺失矩阵；M2 在 LibRaw 解包失败时由 rawler 解码像素，仍使用相机原生密度基和同一显示矩阵。两者都不会退回 ProPhoto 密度阶段。导出只读持久化状态，但会重新解码源文件并通过本次解码取得同一矩阵，不写回帧记录。
 
 Roll 锚点的 provenance 新增 `working_basis`。ProPhoto 锚点不能用于 CameraNative 帧，反之亦然；解析器记录 `density_anchor_rejected|…|anchor_working_basis_mismatch`，UI 把它转成可读提示，提示用户重新对整卷执行自动反相。`DENSITY_WINDOW_RULE_VERSION` 因此从 3 升到 4，旧的逐帧端点会在下次自动反相时重算；`RAW_DECODE_VERSION` 保持 13，因为解码器字节没有变化。
+
+### 13.3 v1.3 正片、虚拟子帧、源线性域除尘与 Phase 5A 片门检测
+
+- **正片物理透射密度路径**：`film_polarity = positive` 的帧跳过负片反相与橙色色罩扣减，直接把源线性透射率经物理密度端点与显示映射输出；`Decode ≠ Develop` 让未反相负片停留在源解码预览，只有用户显式执行 Auto Invert 才进入负片显影，因此未开发原片可预览、导出或保留为原始负片状态。
+- **虚拟子帧 `source_region`**：长条拆帧把归一化裁切区域与稳定的 `frame_index` 写入 `params.source_region`。多个逻辑帧共享同一 `file_path`，各自拥有独立 `frame_id`、调色与几何状态；预览、分析、CPU 导出和接触印样在渲染前统一按 `source_region` 裁切源图，原始扫描文件保持不变。
+- **源线性域非破坏性除尘**：手动 Heal / Clone 与连续划痕记录保存在 `image_states.dust_spots`，在解码、几何与 `source_region` 之后、密度反相与 Tone Curve / Detail 之前，直接作用于源线性域像素。预览、16-bit 导出和接触印样共用同一修复集合与内容感知补丁算法，不写回原始文件。
+- **Phase 5A 三阶段本地片门检测**：先检测 135 齿孔行并用一维神经网络沿长条评分短边位置；再以画幅先验生成候选框，由本地四角神经网络验证器确认高置信片门；未通过时回退到 Sobel 梯度投影 / 轮廓搜索，并以本地框评分器挑选低置信候选。所有权重编译进应用、不访问网络，检测结果按 EXIF 方向对齐并按来源与极性命中缓存。

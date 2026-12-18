@@ -1277,6 +1277,26 @@ impl Default for DensityParams {
     }
 }
 
+impl DensityParams {
+    pub fn for_polarity(polarity: FilmPolarity) -> Self {
+        let mut density = Self::default();
+        density.reset_for_polarity(polarity);
+        density
+    }
+
+    pub fn reset_for_polarity(&mut self, polarity: FilmPolarity) {
+        if polarity.is_positive() {
+            self.d_min = [0.0, 0.0, 0.0];
+            self.d_max = [3.0, 3.0, 3.0];
+        } else {
+            self.d_min = [0.1, 0.1, 0.1];
+            self.d_max = [2.0, 2.0, 2.0];
+        }
+        self.d_min_offset = 0.0;
+        self.d_max_offset = 0.0;
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct ExposureParams {
     pub exposure: f32,
@@ -1546,6 +1566,23 @@ impl Default for TuningParams {
     }
 }
 
+impl TuningParams {
+    pub fn for_polarity(polarity: FilmPolarity) -> Self {
+        let mut params = Self::default();
+        params.reset_density_for_polarity(polarity);
+        params
+    }
+
+    /// Switch the physical medium while leaving per-frame source geometry and
+    /// dust repairs untouched. The new medium must not inherit the old
+    /// medium's density window.
+    pub fn reset_density_for_polarity(&mut self, polarity: FilmPolarity) {
+        self.film_polarity = polarity;
+        self.density.reset_for_polarity(polarity);
+        self.inversion_enabled = false;
+    }
+}
+
 /// True when a frame carries the display endpoints a negative is rendered with.
 ///
 /// A film base alone is not a developed frame: Batch Apply installs one so the
@@ -1577,7 +1614,58 @@ pub fn frame_is_developed(params: &TuningParams) -> bool {
 
 #[cfg(test)]
 mod tuning_params_tests {
-    use super::TuningParams;
+    use super::{FilmMode, FilmPolarity, SourceRegion, TuningParams};
+
+    #[test]
+    fn polarity_reset_uses_safe_density_defaults_and_preserves_repairs() {
+        let positive = TuningParams::for_polarity(FilmPolarity::Positive);
+        assert_eq!(positive.density.d_min, [0.0; 3]);
+        assert_eq!(positive.density.d_max, [3.0; 3]);
+        assert!(!positive.inversion_enabled);
+
+        let mut params = TuningParams::default();
+        let source = SourceRegion {
+            x: 0.1,
+            y: 0.2,
+            width: 0.7,
+            height: 0.6,
+            angle_degrees: 0.0,
+            parent_frame_id: Some("parent".to_string()),
+            frame_index: Some(3),
+        };
+        params.source_region = Some(source.clone());
+        params.dust_spots = vec![serde_json::from_str(
+            r#"{"id":"keep-me","kind":"spot","mode":"heal","points":[[0.2,0.3]],"radius":0.01}"#,
+        )
+        .unwrap()];
+        params.film_mode = FilmMode::BW;
+        params.inversion_enabled = true;
+        params.density.d_min = [0.25, 0.30, 0.35];
+        params.density.d_max = [1.7, 1.8, 1.9];
+        params.density.d_min_offset = 0.1;
+        params.density.d_max_offset = -0.1;
+
+        params.reset_density_for_polarity(FilmPolarity::Positive);
+        assert_eq!(params.film_polarity, FilmPolarity::Positive);
+        assert_eq!(params.density.d_min, [0.0; 3]);
+        assert_eq!(params.density.d_max, [3.0; 3]);
+        assert_eq!(params.density.d_min_offset, 0.0);
+        assert_eq!(params.density.d_max_offset, 0.0);
+        assert!(!params.inversion_enabled);
+        assert_eq!(params.film_mode, FilmMode::BW);
+        assert_eq!(params.dust_spots.len(), 1);
+        assert_eq!(params.source_region, Some(source));
+
+        params.density.d_min = [0.2, 0.3, 0.4];
+        params.density.d_max = [2.2, 2.3, 2.4];
+        params.reset_density_for_polarity(FilmPolarity::Negative);
+        assert_eq!(params.film_polarity, FilmPolarity::Negative);
+        assert_eq!(params.density.d_min, [0.1; 3]);
+        assert_eq!(params.density.d_max, [2.0; 3]);
+        assert!(!params.inversion_enabled);
+        assert_eq!(params.dust_spots.len(), 1);
+        assert!(params.source_region.is_some());
+    }
 
     #[test]
     fn legacy_tuning_json_defaults_new_post_gamma_controls() {
@@ -1716,6 +1804,7 @@ impl Default for BaseColor {
     }
 }
 
+#[derive(Clone)]
 pub struct FilmItem {
     pub id: String,
     pub roll_id: String,

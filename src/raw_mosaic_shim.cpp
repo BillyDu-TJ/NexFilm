@@ -79,6 +79,15 @@ struct NexFilmRawWhiteBalance {
   int32_t camera_wb_valid;
 };
 
+// Opening a RAW file populates the top-level image sizes, including the
+// LibRaw flip code. Reading it does not unpack or develop the mosaic.
+int nexfilm_raw_orientation(libraw_data_t *data) {
+  if (!data) {
+    return -1;
+  }
+  return data->sizes.flip;
+}
+
 // XYZ (D65) to camera reference coordinates, DNG's ColorMatrix1. LibRaw fills
 // this while opening the file, so no dcraw_process pass is needed.
 int nexfilm_raw_color_matrix(libraw_data_t *data, float *out) {

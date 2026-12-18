@@ -38,11 +38,11 @@
 ## 中文说明
 
 > [!IMPORTANT]
-> NexFilm Engine v1.2.3 是当前稳定版本。Windows 与 macOS 安装包目前未进行代码签名，macOS DMG 也未经过 Apple 公证。请只从本仓库的 Releases 下载，并始终保留原始扫描文件；正式批量输出前，建议先导出少量画面检查结果。
+> NexFilm Engine v1.3.0 是当前稳定版本。Windows 与 macOS 安装包目前未进行代码签名，macOS DMG 也未经过 Apple 公证。请只从本仓库的 Releases 下载，并始终保留原始扫描文件；正式批量输出前，建议先导出少量画面检查结果。
 
 ### 下载与安装
 
-从 [GitHub Releases](https://github.com/BillyDu-TJ/NexFilm/releases/latest) 下载与电脑架构匹配的 v1.2.3 安装包：
+从 [GitHub Releases](https://github.com/BillyDu-TJ/NexFilm/releases/latest) 下载与电脑架构匹配的 v1.3.0 安装包：
 
 | 平台 | 下载文件 | 安装方式 |
 | --- | --- | --- |
@@ -52,29 +52,17 @@
 
 不要下载 Releases 中自动生成的 <code>Source code</code> 压缩包，它们不是可直接运行的安装包。若 macOS 阻止首次启动，请先确认文件来自本仓库，再在 Finder 中右键应用并选择 **打开**，或前往 **系统设置 → 隐私与安全性** 允许启动。
 
-### v1.2.3 更新内容
+### v1.3.0 更新内容
 
-这次更新主要修复灰度 TIFF 扫描件的兼容与预览问题。`v1.2.2` 用户可以直接在应用内检查并更新至 `v1.2.3`；`v1.2.1` 及更早版本需要手动安装一次，之后即可在应用内更新。
+这次更新补齐了正片、长条扫描、相纸 LUT、手动除尘与本地片门检测链路。`v1.2.2` 与 `v1.2.3` 用户可以直接在应用内检查并安装 `v1.3.0`，安装前会自动备份数据；`v1.2.1` 及更早版本需要手动安装一次，之后即可在应用内更新。
 
-- **灰度 TIFF 支持**：修复 16 位和 8 位灰度 TIFF 扫描件（如精益 8200 等扫描仪导出的黑白底片）在导入、预览和打开时的解码报错。
-- **灰度 ICC 解析**：支持内嵌灰度 ICC 色彩配置，避免线性或自定义 Gamma 灰度扫描件被误按 sRGB 曲线处理。
-- **多页扫描件预览保护**：修复带红外灰度通道的多页彩色 TIFF 误显示红外灰图的问题，并收紧导入缩略图的内存占用。
+- **正片物理透射密度与 Decode ≠ Develop**：新增正片物理透射密度路径和“负片 / 正片 / 黑白”三态切换；导入后默认显示未反相解码状态，必须手动执行 Auto Invert 才会进入负片显影。
+- **1×N 长条自动拆帧与虚拟子帧**：自动识别长条扫描，在拆帧工作台中校核并拆为共享源文件的虚拟子帧，各帧独立保存调整而不修改母片。
+- **相纸分叉 3D LUT**：内置 23 款 33³ 分组相纸/风格 LUT，预览与导出共用四面体插值；相纸类自动进入 Cineon Log 前段分叉，支持纸基白点与印片反差。
+- **非破坏性手动除尘与划痕修复**：在源线性域使用 Heal / Clone 修复灰尘与连续划痕，支持污点检视及 Q/J、[/]、A、Alt 快捷键，结果同步用于预览、16-bit 导出和接触印样。
+- **本地 AI 胶片选区与脱敏标注导出**：三阶段片门检测、EXIF 方向自动对齐，并可将已确认选区与脱敏预览导出供本地模型评估与训练。
 
-上一版 `v1.2.2` 重点改善了稳定性、导入和日常修图体验：
-
-- **应用内更新**：支持在应用内检查并安装更新，安装前会自动备份数据。
-- **更稳定的修图**：旋转、翻转或快速切换照片时，不再出现预览空白、卡住或反相状态丢失。
-- **更可靠的导入与归档**：批量导入不再漏图；照片换位置后可以整卷重新定位，原有调整会保留。
-- **更清晰的预览与导出**：改善预览清晰度，并修复部分导出尺寸、联系表排版和高质量扫描件显示异常。
-- **其他修复**：日期选择器不再漏掉最后一行日历，若干日常使用中的小问题也已修正。
-
-旧版 `v1.2.1` 的底层解码改进包括：
-
-- **扫描 JPEG / PNG / TIFF 直通 ProPhoto f32**：直接 RGB 图像不再经过 16 位线性 sRGB 中转，也不在密度计算前压缩色度；结合 `moxcms` 真实 ICC 解析、浮点 TIFF 保留与 EXIF 方向校正，**正常扫描仪导出的 JPEG 现已可在 v1.2.1 中稳定反相**，无片基扫描件也能获得可靠色彩表现。
-- **LinearRaw 与 Lightroom 拼接合并 DNG 完整支持**：同时兼容 IFD0 与 SubIFD 结构，支持通过 `rawler` 读取压缩 LinearRaw、在裁切降采样前执行 DNG Stage-2 `OpcodeList2`（`MapTable` / `MapPolynomial`）逆映射，并按内嵌 ICC 或双光源 `ColorMatrix1/2` + `AsShotNeutral` 还原线性色彩。
-- **统一现代解码与片基锚定**：统一预览、Roll 锚点、Contact Sheet 与批量导出所用的现代解码入口（`RAW_DECODE_VERSION = 15` / `DENSITY_WINDOW_RULE_VERSION = 6`），分离可信片基（`d_min = 0`）与内容兜底，升级后自动失效旧缓存并按新管线刷新。
-- **Canon `.CR2` 预览与 135 齿孔片门修复**：严格校验嵌入 JPEG 预览并跳过 RAW 切片 IFD，防止高像素 `.CR2` 误读数十 MB 的无损传感器数据作缩略图；为横向 `3:2` 135 扫描件增加上/下边界内缩恢复，减少片门误锁定至胶片最外侧边沿的问题。
-- **清晰报错与一键复制诊断**：内嵌 ICC 损坏、相机矩阵/元数据退化、导入、自动反相、自动框选、Develop 与批量导出异常均可在 Toast 中提示明确阶段原因，并支持一键复制结构化诊断信息以便反馈排查。
+此前 `v1.2.3` 修复了 8/16 位灰度 TIFF 与灰度 ICC 解析、多页扫描件预览保护；`v1.2.2` 引入了应用内更新、整卷文件重定位、稳定性与导出修复；`v1.2.1` 完成了直接 ProPhoto 解码、LinearRaw DNG 支持、Canon CR2 预览与统一现代解码入口。
 
 ### NexFilm 是什么
 
@@ -83,15 +71,17 @@ NexFilm Engine 用于将相机翻拍或扫描仪输出的胶片负片转换为�
 ### 主要功能
 
 - **胶卷与散张工作流**：按画幅、相机、胶片型号、日期和备注导入整卷，也可直接拖入散张；备注用于区分同一款胶片的多卷素材，并显示在胶卷卡片与胶卷资料中；支持继续编辑、追加画面、修改胶卷信息、筛选归档、重定位缺失文件和删除记录。
-- **自动胶片范围识别**：自动检测有效成像区域，也可拖动四角或边缘手动修正；范围仅用于内容分析与边缘排除，不会自动改变画面透视。固定机位扫描时可将范围批量应用到同卷其他画面。
-- **密度域反相与自动校色**：基于线性透射率进行密度转换、片基扣除与统一的通道响应补偿，输入域逐帧记录；提供 Color / B&W、D-Min / D-Max、Printer Lights、曝光、Gamma、对比度、高光、阴影、饱和度、色温和色调控制。算法细节见 [统一密度管线说明](docs/unified-density-pipeline.md) 与 [数据处理管线说明](data_process_pipeline_doc.md)。
+- **本地 AI 胶片范围识别**：三阶段片门检测结合 135 齿孔先验、格式候选框四角神经网络验证与梯度/轮廓兜底，自动对齐 EXIF 方向；可拖动四角或边缘手动修正，固定机位时可批量应用到同卷其他画面。范围仅用于内容分析与边缘排除，不自动改变透视；顶部 **Tools → Export Annotations** 可导出已确认选区的脱敏预览与标签。
+- **正片、负片与 Decode ≠ Develop**：基于线性透射率进行密度转换、片基扣除与统一的通道响应补偿，输入域逐帧记录；提供 **负片 / 正片 / 黑白** 三态切换，正片直接走物理透射密度路径，负片需手动执行 Auto Invert 才进入显影；支持 D-Min / D-Max、Printer Lights、曝光、Gamma、对比度、高光、阴影、饱和度、色温和色调控制。算法细节见 [统一密度管线说明](docs/unified-density-pipeline.md) 与 [数据处理管线说明](data_process_pipeline_doc.md)。
+- **1×N 长条拆帧与虚拟子帧**：顶部 **Tools → Strip Auto-Crop**（或 Library 右键）打开拆帧工作台，自动识别或手工增删长条画幅，支持引导线、倾角、安全内缩与应用到本卷其余长条；确认后创建共享源文件的虚拟子帧并独立保存每帧调整，不改动原始扫描文件，可随时恢复原长条。
 - **曲线与细节**：印片光之后是四条控制点曲线（RGB 主曲线加红绿蓝分通道，带直方图背景，可拖动、加点、删点；首尾端点可自由横移并显示实时坐标），观感调整之后是细节分组：锐化的数量 / 半径 / 细节 / 蒙版，以及纹理、清晰度、去朦胧。按住 <kbd>Alt</kbd> 拖动锐化参数可在预览中查看锐化信号或蒙版的灰度视图。半径按长边 2560 像素换算，预览与导出观感一致；每个分组标题右侧的三角可收起参数，状态全局保留。
 - **整卷标定与实验性硬件校正**：可按卷标定共享白点并整卷自动反相；硬件校正视图可管理采集校正配置（dark / open gate / flat / 透射目标）与扫描仪输入配置，用于固定的翻拍或扫描设备。该部分仍标记为实验性。
-- **实时 Develop 工作区**：WebGL 交互预览，支持裁切、拉直、透视、90 度旋转、水平/垂直翻转、缩放平移，以及直方图和波形图。
+- **实时 Develop 工作区**：WebGL 交互预览，支持裁切、拉直、透视、90 度旋转、水平/垂直翻转、缩放平移，以及直方图和波形图。顶部工具栏提供 **Dust & Scratch** 入口，打开独占的除尘与去划痕面板。
 - **设置复制与批处理**：可按类别选择要复制的校色、曲线、细节、LUT、齿孔和几何参数，再粘贴到其他相似画面。
-- **打印胶片模拟**：内置 23 款真 33³ `.cube.gz` LUT，按彩色相纸、电影印片、黑白多反差相纸和创意风格分组；彩色与电影印片来自 spektrafilm 光谱模型，风格化项来自 RawTherapee Film Simulation Collection。支持稳定逻辑 ID、自定义 <code>.cube</code> / <code>.cube.gz</code>、0–100% 强度、按需显示 Display sRGB / Cineon Log 输入域、纸基白点暖冷与印片反差。预览与 CPU 导出共用四面体插值。
-- **完整输出工具**：可导出选中画面或整卷，支持 16/8 位 TIFF、16 位 PNG、JPEG，以及线性 16 位 TIFF、线性 DNG 和相机 RAW DNG；提供输出色彩空间、尺寸、放大策略、锐化、JPEG 质量、命名模板、重名策略和可选 EXIF 胶卷信息。
-- **胶卷接触印样**：导出前预览整卷排版，支持包含或省略片边的严格排布，并以逐帧高清渲染合成带胶片型号、拍摄日期、相机和画面编号的 JPEG / PNG Contact Sheet。
+- **相纸分叉与打印胶片模拟**：内置 23 款真 33³ `.cube.gz` LUT，按彩色相纸、电影印片、黑白多反差相纸和创意风格分组；17 款基于官方 Datasheet 光谱与 H&D 曲线物理建模的相纸/电影印片（GPL-3.0-only）+ 6 款 RawTherapee Film Simulation Collection 风格化 LUT（CC BY-SA 4.0）。支持稳定逻辑 ID、自定义 <code>.cube</code> / <code>.cube.gz</code>、0–100% 强度、按需显示 Display sRGB / Cineon Log 输入域、纸基白点暖冷与印片反差；相纸类 LUT 自动进入 Tone Curves 前的 Cineon 前段分叉，预览与 CPU 导出共用四面体插值。
+- **非破坏性手动除尘与划痕修复**：在源线性域使用 Heal / Clone 修复灰尘、划痕与连续轨迹，支持笔刷大小、羽化、不透明度、污点检视与阈值、清除全部污点；快捷键为 <kbd>Q</kbd>/<kbd>J</kbd> 切换模式、<kbd>[</kbd>/<kbd>]</kbd> 调整大小（按住 <kbd>Shift</kbd> 调整羽化）、<kbd>A</kbd> 切换污点检视、<kbd>Alt</kbd> 临时选取仿制源点。除尘结果同步用于预览、16-bit 导出与接触印样。
+- **完整输出工具**：可导出选中画面或整卷，支持未反相原片的当前解码状态导出，以及 16/8 位 TIFF、16 位 PNG、JPEG、线性 16 位 TIFF、线性 DNG 和相机 RAW DNG；虚拟子帧自动追加稳定序号防止重名，Camera RAW DNG 不支持虚拟子帧（请改用 16-bit TIFF 或线性 DNG）；提供输出色彩空间、尺寸、放大策略、锐化、JPEG 质量、命名模板、重名策略和可选 EXIF 胶卷信息。
+- **胶卷接触印样**：导出前预览整卷排版，支持包含或省略片边的严格排布，并以逐帧高清渲染合成带胶片型号、拍摄日期、相机和画面编号的 JPEG / PNG Contact Sheet；除尘修复结果与 16-bit 导出同步生效。
 - **本地化与主题**：提供中文/英文界面和浅色/深色主题；前端样式随安装包本地打包，可离线使用，完整使用手册维护在 [docs/handbook](docs/handbook) 与官网文档中心。
 
 ### 快速开始
@@ -199,11 +189,11 @@ cargo tauri build --target aarch64-apple-darwin --bundles app,dmg
 cargo tauri build --target x86_64-apple-darwin --bundles app,dmg
 ~~~
 
-### 维护者：发布 v1.2.3
+### 维护者：发布 v1.3.0
 
-仓库使用单一的手动工作流 [Build and Release NexFilm 1.2.3](https://github.com/BillyDu-TJ/NexFilm/actions/workflows/release.yml)。运行时输入标签 <code>v1.2.3</code>；工作流会先执行 Rust 与前端校验，随后并行构建 Windows x64、macOS Apple Silicon 和 macOS Intel 安装包，并发布为正式 GitHub Release。
+仓库使用单一的手动工作流 [Build and Release NexFilm 1.3.0](https://github.com/BillyDu-TJ/NexFilm/actions/workflows/release.yml)。运行时输入标签 <code>v1.3.0</code>；工作流会先执行 Rust 与前端校验（含全部 v1.3 契约脚本与片门评估测试），随后并行构建 Windows x64、macOS Apple Silicon 和 macOS Intel 安装包，并发布为正式 GitHub Release。
 
-发布前请确认 <code>Cargo.toml</code>、<code>Cargo.lock</code> 与 <code>tauri.conf.json</code> 均为 <code>1.2.3</code>，已配置 <code>TAURI_SIGNING_PRIVATE_KEY</code> 与 <code>TAURI_SIGNING_PRIVATE_KEY_PASSWORD</code>，README 与发布说明已同步，提交并推送全部发布文件，再从 Actions 手动运行一次工作流。当前配置为 <code>releaseDraft: false</code>、<code>prerelease: false</code>。R2 同步会同时生成 <code>latest.json</code> 与 <code>updater.json</code>，详见 [下载镜像说明](docs/download-mirror.md)。
+发布前请确认 <code>Cargo.toml</code>、<code>Cargo.lock</code> 与 <code>tauri.conf.json</code> 均为 <code>1.3.0</code>，已配置 <code>TAURI_SIGNING_PRIVATE_KEY</code> 与 <code>TAURI_SIGNING_PRIVATE_KEY_PASSWORD</code>，README 与发布说明已同步，提交并推送全部发布文件，再从 Actions 手动运行一次工作流。当前配置为 <code>releaseDraft: false</code>、<code>prerelease: false</code>。R2 同步会同时生成 <code>latest.json</code> 与 <code>updater.json</code>，详见 [下载镜像说明](docs/download-mirror.md)。
 
 ### 已知限制
 
@@ -246,11 +236,11 @@ cargo tauri build --target x86_64-apple-darwin --bundles app,dmg
 ## English
 
 > [!IMPORTANT]
-> NexFilm Engine v1.2.3 is the current stable release. Windows and macOS packages are currently unsigned, and macOS DMGs are not notarized by Apple. Download only from this repository's Releases page, keep the original scans, and test a small export before processing a full roll.
+> NexFilm Engine v1.3.0 is the current stable release. Windows and macOS packages are currently unsigned, and macOS DMGs are not notarized by Apple. Download only from this repository's Releases page, keep the original scans, and test a small export before processing a full roll.
 
 ### Download and install
 
-Download the v1.2.3 package for your system from [GitHub Releases](https://github.com/BillyDu-TJ/NexFilm/releases/latest):
+Download the v1.3.0 package for your system from [GitHub Releases](https://github.com/BillyDu-TJ/NexFilm/releases/latest):
 
 | Platform | Package | Installation |
 | --- | --- | --- |
@@ -260,29 +250,17 @@ Download the v1.2.3 package for your system from [GitHub Releases](https://githu
 
 The automatically generated <code>Source code</code> archives are not application installers. If macOS blocks the first launch, verify that the DMG came from this repository, then right-click the app in Finder and choose **Open**, or allow it under **System Settings → Privacy & Security**.
 
-### What's new in v1.2.3
+### What's new in v1.3.0
 
-This release fixes compatibility and preview handling for grayscale TIFF scans. Users on v1.2.2 can update to v1.2.3 directly from inside the app; users on v1.2.1 or older need to install v1.2.3 manually once to enable in-app updates going forward.
+This release completes the physical positive path, strip auto-splitting, print LUTs, manual dust repair, and local film-gate detection. Users on v1.2.2 or v1.2.3 can update to v1.3.0 directly from inside the app, with automatic backup before installation; users on v1.2.1 or older need to install v1.3.0 manually once to enable in-app updates going forward.
 
-- **Grayscale TIFF support**: Fixes import, preview, and decode failures on 16-bit and 8-bit grayscale TIFF scans (such as B&W film scans from Plustek 8200-series scanners).
-- **Grayscale ICC profiles**: Parses embedded gray ICC profiles (`kTRC`) so linear or custom-gamma grayscale scans are no longer decoded with the fallback sRGB curve.
-- **Multi-page preview protection**: Prevents multi-page RGB + infrared grayscale TIFFs from showing the grayscale IR channel as the preview, and bounds fallback decode memory during batch import.
+- **Positive physical transmission density & Decode ≠ Develop**: Adds a physical transmission-density route for positive film and a three-state Negative / Positive / B&W selector; imports stay in the uninverted decoded state until Auto Invert is explicitly triggered.
+- **1×N strip auto-splitting & virtual subframes**: Detects long strip scans, reviews them in the split workbench, and creates virtual subframes that share the source file while keeping independent edit state and leaving the source untouched.
+- **Print-fork 3D LUTs**: 23 true 33³ grouped print/style LUTs with matching tetrahedral interpolation in preview and export; print LUTs enter the Cineon Log front fork before Tone Curves, with paper-base tint and print contrast.
+- **Non-destructive manual dust & scratch repair**: Source-linear Heal / Clone, continuous scratch strokes, Visualize Spots, and Q/J, [/], A, Alt shortcuts; repairs are shared by preview, 16-bit export, and contact sheets.
+- **Local AI film-area detection & sanitized annotation export**: Three-stage film-gate detection, EXIF orientation alignment, and privacy-sanitized preview/label export for local model evaluation and training.
 
-The previous `v1.2.2` release focused on stability, importing, and everyday editing:
-
-- **In-app updates**: Check for and install releases without leaving the app, with automatic backup before installation.
-- **More reliable editing**: Rotating, flipping, or quickly switching photos no longer leaves the preview blank, stuck, or missing the inverted result.
-- **Safer import and recovery**: Batch imports no longer drop photos. If files move, you can relocate a whole roll while keeping existing edits.
-- **Clearer previews and exports**: Preview sharpness is improved, and several issues with export sizes, contact sheet layouts, and high-resolution scans are fixed.
-- **Other fixes**: The date picker no longer cuts off the last calendar row, along with several small usability fixes.
-
-The previous `v1.2.1` decode-focused changes included:
-
-- **Direct RGB & scanned JPEG / PNG / TIFF straight to ProPhoto f32.** Scanned TIFF, JPEG, and PNG inputs bypass the legacy 16-bit linear-sRGB transport and luminance chroma compression, linearizing directly into `f32` ProPhoto RGB with `moxcms` ICC parsing, `f32`/`f64` float TIFF support, and EXIF orientation handling—so **standard scanner JPEGs now invert cleanly out of the box**.
-- **Complete LinearRaw & Lightroom stitched / merged DNG support.** Handles both IFD0 and SubIFD LinearRaw layouts, compressed LinearRaw decoding via `rawler`, DNG Stage-2 `OpcodeList2` (`MapTable` / `MapPolynomial`) inverse mapping prior to crop or downsampling, and linear color resolution via embedded ICC or dual-illuminant `ColorMatrix1/2` + `AsShotNeutral`.
-- **Unified modern decode entry & film-base anchoring.** Unifies preview, Roll anchor sampling, Contact Sheets, and batch export on one modern decode contract (`RAW_DECODE_VERSION = 15` / `DENSITY_WINDOW_RULE_VERSION = 6`), separating trusted bases (`d_min = 0`) from borderless content fallbacks and refreshing affected caches cleanly on upgrade.
-- **Canon `.CR2` preview & 135 sprocket border fixes.** Tightens embedded JPEG preview detection and skips raw slice IFDs (`0xC640`) so high-res `.CR2` files never read tens of megabytes of lossless sensor slices as thumbnails; recovers inward top/bottom bounds on horizontal `3:2` 135 scans when outer sprocket edges dominate gradient projections.
-- **Pipeline degradation warnings & copyable diagnostics.** Surface actionable stage errors in Toast notifications with a one-click **Copy details** button for ICC parse errors, DNG/scanner/camera-matrix fallbacks, and import, auto-invert, film-area, Develop, or batch-export failures.
+Earlier releases added grayscale TIFF/ICC handling and preview protection in `v1.2.3`, in-app updates, roll relocation, and stability fixes in `v1.2.2`, and direct ProPhoto decoding, LinearRaw DNG support, Canon CR2 preview recovery, and the unified modern decode entry in `v1.2.1`.
 
 ### What is NexFilm?
 
@@ -291,15 +269,17 @@ NexFilm Engine converts camera-scanned or scanner-produced film negatives into p
 ### Features
 
 - **Roll and loose-frame workflows** with format, camera, film stock, date, and note metadata. The note tells several rolls of the same film stock apart and appears on the roll card and in the roll details; drag-and-drop import, archived-roll editing, append, metadata editing, missing-file relocation, and deletion are all supported.
-- **Automatic film-area detection**, with manual corner/edge adjustment and batch reuse for consistently positioned scans. The detected area guides analysis and edge exclusion without automatically changing image perspective.
-- **Density-domain inversion and automatic grading** with per-channel film-base subtraction and one shared channel-response stage, with the input domain recorded per frame; Color / B&W modes, D-Min / D-Max, Printer Lights, exposure, gamma, contrast, highlights, shadows, saturation, temperature, and tint. See the [unified density pipeline](docs/unified-density-pipeline.md) and the [data-processing pipeline](data_process_pipeline_doc.md) for implementation details.
+- **Local AI film-area detection**: Three-stage film-gate detection combines 135 sprocket priors, a corner neural verifier over format-prior candidate boxes, and gradient/contour fallback; EXIF orientation is applied automatically. Corners and edges remain manually adjustable and can be batch-applied to consistently positioned frames. The area guides analysis and edge exclusion without changing perspective; **Tools → Export Annotations** exports sanitized previews and labels for confirmed selections.
+- **Positive film, negatives, and Decode ≠ Develop**: Per-channel film-base subtraction, a shared channel-response stage, and per-frame input-domain tracking; a Negative / Positive / B&W selector routes positive frames directly through physical transmission density while negatives require an explicit Auto Invert. Includes D-Min / D-Max, Printer Lights, exposure, gamma, contrast, highlights, shadows, saturation, temperature, and tint. See the [unified density pipeline](docs/unified-density-pipeline.md) and the [data-processing pipeline](data_process_pipeline_doc.md) for implementation details.
+- **1×N strip splitting and virtual subframes**: Open the split workbench from **Tools → Strip Auto-Crop** or the Library context menu to detect or draw strip frames, adjust guides, tilt, and safe insets, and apply the layout to other strips in the roll. Confirming creates virtual subframes that share one source file, keep independent edits, and can be restored to the original strip at any time.
 - **Tone curve and Detail**: four point curves after Printer Lights (composite RGB plus red, green, and blue channels, drawn over the frame's histogram, with dragging, adding, removing, and freely movable endpoints with a live coordinate readout), and a Detail group after Aesthetics covering sharpening (amount, radius, detail, masking) plus texture, clarity, and dehaze. Holding <kbd>Alt</kbd> while dragging a Sharpening control shows the sharpening signal or the mask as a grayscale view. Every radius is quoted at a 2560 px long edge, so the preview and the export show the same work; a triangle at the right of each section title folds the controls away and the state is remembered.
 - **Roll calibration and experimental hardware calibration**: measure a shared roll white point and run Roll auto invert; the calibration view manages capture profiles (dark / open gate / flat / transmission target) and scanner input profiles for a fixed copy stand or scanner. This part is still marked experimental.
-- **Real-time Develop workspace** powered by WebGL, with crop, straighten, perspective, quarter-turn rotation, horizontal/vertical flip, zoom/pan, histogram, and waveform.
+- **Real-time Develop workspace** powered by WebGL, with crop, straighten, perspective, quarter-turn rotation, horizontal/vertical flip, zoom/pan, histogram, and waveform. The top toolbar exposes **Dust & Scratch**, which opens an exclusive repair panel.
 - **Selective Copy Settings / Paste Settings** for grade, curve, detail, LUT, sprocket, and geometry groups.
-- **Print-film emulation** with 23 bundled true 33³ `.cube.gz` LUTs grouped into color paper, cinema print, B&W multigrade paper, and creative looks. Colour and cinema prints come from spektrafilm spectral models; stylized looks come from the RawTherapee Film Simulation Collection. Supports stable logical IDs, custom <code>.cube</code> / <code>.cube.gz</code> files, true 0–100% opacity, an on-demand Display sRGB / Cineon Log input-domain control, paper-base tint, print contrast, and matching tetrahedral interpolation in the preview and CPU export.
-- **Complete output tools** for selected frames or a full roll: 16/8-bit TIFF, 16-bit PNG, JPEG, linear 16-bit TIFF, linear DNG, and camera RAW DNG; output color space; resizing; optional enlargement; sharpening; JPEG quality; filename templates; conflict policies; and optional roll metadata in EXIF.
-- **Contact sheet preview and export**, with strict layouts that include or omit film borders and per-frame high-quality rendering into JPEG or PNG, labeled with film stock, date, camera, and frame number.
+- **Print-fork and print-film emulation**: 23 bundled true 33³ `.cube.gz` LUTs grouped into color paper, cinema print, B&W multigrade paper, and creative looks: 17 print/cinema models physically built from official Datasheet spectra and H&D curves (GPL-3.0-only) + 6 RawTherapee Film Simulation Collection stylized LUTs (CC BY-SA 4.0). Supports stable logical IDs, custom <code>.cube</code> / <code>.cube.gz</code> files, true 0–100% opacity, an on-demand Display sRGB / Cineon Log input-domain control, paper-base tint, print contrast, and matching tetrahedral interpolation in the preview and CPU export; paper LUTs automatically enter the Cineon fork before Tone Curves.
+- **Non-destructive manual dust and scratch repair**: Source-linear Heal / Clone spots and continuous scratch strokes with brush size, feather, opacity, Visualize Spots, threshold, and Clear All. Shortcuts are <kbd>Q</kbd>/<kbd>J</kbd> for mode, <kbd>[</kbd>/<kbd>]</kbd> for size (<kbd>Shift</kbd> for feather), <kbd>A</kbd> for spot visualization, and <kbd>Alt</kbd> to temporarily pick a clone source. Repairs apply consistently to preview, 16-bit export, and contact sheets.
+- **Complete output tools** for selected frames or a full roll: export currently decoded uninverted originals, 16/8-bit TIFF, 16-bit PNG, JPEG, linear 16-bit TIFF, linear DNG, and camera RAW DNG; virtual subframes receive stable numeric suffixes to avoid filename collisions, while camera RAW DNG does not support virtual subframes (use 16-bit TIFF or linear DNG); output color space, resizing, optional enlargement, sharpening, JPEG quality, filename templates, conflict policies, and optional roll metadata in EXIF.
+- **Contact sheet preview and export**, with strict layouts that include or omit film borders and per-frame high-quality rendering into JPEG or PNG, labeled with film stock, date, camera, and frame number; dust repairs are shared with 16-bit export.
 - **English/Chinese UI and light/dark themes**, with frontend styles bundled for offline use; full user manuals are maintained on the web docs hub and in [docs/handbook](docs/handbook).
 
 ### Quick start
@@ -386,11 +366,11 @@ cargo tauri build --target aarch64-apple-darwin --bundles app,dmg
 cargo tauri build --target x86_64-apple-darwin --bundles app,dmg
 ~~~
 
-### Maintainers: publish v1.2.3
+### Maintainers: publish v1.3.0
 
-The repository uses one manual workflow: [Build and Release NexFilm 1.2.3](https://github.com/BillyDu-TJ/NexFilm/actions/workflows/release.yml). Run it with tag <code>v1.2.3</code>. It verifies the Rust and frontend sources, then builds Windows x64, macOS Apple Silicon, and macOS Intel packages in parallel and publishes a stable GitHub Release.
+The repository uses one manual workflow: [Build and Release NexFilm 1.3.0](https://github.com/BillyDu-TJ/NexFilm/actions/workflows/release.yml). Run it with tag <code>v1.3.0</code>. It verifies the Rust and frontend sources—including all v1.3 contract scripts and the film-gate evaluation tests—then builds Windows x64, macOS Apple Silicon, and macOS Intel packages in parallel and publishes a stable GitHub Release.
 
-Before running it, confirm that <code>Cargo.toml</code>, <code>Cargo.lock</code>, and <code>tauri.conf.json</code> contain version <code>1.2.3</code>, the updater signing secrets are configured, and the README and release notes are synchronized. Then commit and push every release file. The current workflow uses <code>releaseDraft: false</code> and <code>prerelease: false</code>; the R2 mirror publishes both <code>latest.json</code> and <code>updater.json</code>.
+Before running it, confirm that <code>Cargo.toml</code>, <code>Cargo.lock</code>, and <code>tauri.conf.json</code> contain version <code>1.3.0</code>, the updater signing secrets are configured, and the README and release notes are synchronized. Then commit and push every release file. The current workflow uses <code>releaseDraft: false</code> and <code>prerelease: false</code>; the R2 mirror publishes both <code>latest.json</code> and <code>updater.json</code>.
 
 ### Known limitations
 

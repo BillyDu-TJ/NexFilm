@@ -687,6 +687,9 @@ const shimContent = `/**
         return [0.16, 0.44, 0.76];
 
       case 'analyze_proxy_density_limits':
+        if (args?.positiveOptimize) {
+          return { d_min: [0, 0, 0], d_max: [2.7, 2.7, 2.7] };
+        }
         return {
           d_min: [0.16, 0.44, 0.76],
           d_max: [1.86, 2.14, 2.46]
