@@ -310,11 +310,11 @@ async function auditTheme(browser, url, theme) {
         };
     });
     if (!bwSourceProbe.skipped
-        && (bwSourceProbe.positivePolarity !== 'negative'
-            || bwSourceProbe.positiveInversion !== true
+        && (bwSourceProbe.positivePolarity !== 'positive'
+            || bwSourceProbe.positiveInversion !== false
             || bwSourceProbe.bwMode !== 'BW'
-            || bwSourceProbe.bwPolarity !== 'negative'
-            || bwSourceProbe.bwInversion !== true
+            || bwSourceProbe.bwPolarity !== 'positive'
+            || bwSourceProbe.bwInversion !== false
             || bwSourceProbe.restoredMode !== 'Color'
             || bwSourceProbe.restoredInversion !== false)) {
         throw new Error(`BW source probe failed: ${JSON.stringify(bwSourceProbe)}`);
