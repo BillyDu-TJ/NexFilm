@@ -16470,22 +16470,31 @@ pub async fn restore_image_edit_state(
         flush_dust_spots_persist_queue();
         let connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open image database: {error}"))?;
-        persist_restored_image_state(&connection, &item, &params, &pipeline_state, &base_color)?;
-
-        item.params = params;
-        item.base_color = base_color;
-        item.pipeline_state = pipeline_state;
-        item.runtime_pipeline_state = None;
-        item.runtime_density_provenance = None;
-        item.runtime_pipeline_key = None;
-        item.runtime_frame_base = None;
-        item.runtime_frame_highlight = None;
-        item.rendered_thumbnail_base64 = None;
-        item.pristine_proxy = None;
-        Ok(item.pipeline_state.clone())
+        apply_restored_image_state(&connection, &mut item, params, pipeline_state, base_color)
     })
     .await
     .map_err(|error| format!("Restore worker failed: {error}"))?
+}
+
+fn apply_restored_image_state(
+    connection: &rusqlite::Connection,
+    item: &mut FilmItem,
+    params: TuningParams,
+    pipeline_state: PipelineState,
+    base_color: BaseColor,
+) -> Result<PipelineState, String> {
+    persist_restored_image_state(connection, item, &params, &pipeline_state, &base_color)?;
+    item.params = params;
+    item.base_color = base_color;
+    item.pipeline_state = pipeline_state;
+    item.runtime_pipeline_state = None;
+    item.runtime_density_provenance = None;
+    item.runtime_pipeline_key = None;
+    item.runtime_frame_base = None;
+    item.runtime_frame_highlight = None;
+    item.rendered_thumbnail_base64 = None;
+    item.pristine_proxy = None;
+    Ok(item.pipeline_state.clone())
 }
 
 fn persist_restored_image_state(
@@ -18511,6 +18520,8 @@ pub async fn set_frames_film_polarity(
             item.runtime_pipeline_state = None;
             item.runtime_density_provenance = None;
             item.runtime_pipeline_key = None;
+            item.runtime_frame_base = None;
+            item.runtime_frame_highlight = None;
         }
         Ok::<_, String>(())
     })
@@ -18605,6 +18616,8 @@ pub async fn set_roll_film_polarity(
             item.runtime_pipeline_state = None;
             item.runtime_density_provenance = None;
             item.runtime_pipeline_key = None;
+            item.runtime_frame_base = None;
+            item.runtime_frame_highlight = None;
         }
         Ok::<_, String>(())
     })
@@ -42518,11 +42531,12 @@ mod import_contract_tests {
 #[cfg(test)]
 mod library_management_contract_tests {
     use super::{
-        activate_library_roll, clear_library_membership, load_all_image_states_from_connection,
-        migrate_legacy_loose_roll, normalize_path, persist_import_batch, persist_reset_image_state,
-        persist_restored_image_state, persist_tuning_parameters_on_connection,
-        preserve_virtual_source_region, process_source_paths, read_lock, strip_candidate_id,
-        sync_roll_frame_ids_with_persist, write_lock, DeleteRollsResult,
+        activate_library_roll, apply_restored_image_state, clear_library_membership,
+        load_all_image_states_from_connection, migrate_legacy_loose_roll, normalize_path,
+        persist_import_batch, persist_reset_image_state, persist_restored_image_state,
+        persist_tuning_parameters_on_connection, preserve_virtual_source_region,
+        process_source_paths, read_lock, strip_candidate_id, sync_roll_frame_ids_with_persist,
+        write_lock, DeleteRollsResult,
     };
     use crate::app_state::{
         BaseColor, EngineState, FilmItem, GeometryState, PipelineState, Roll, SourceRegion,
@@ -42761,6 +42775,94 @@ mod library_management_contract_tests {
         .unwrap();
         stored.params = restored;
         assert_source_region(&stored);
+    }
+
+    #[test]
+    fn restore_image_edit_state_persists_cross_polarity_columns_and_thumbnail_fallback() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        crate::persistence::init_schema(&connection).unwrap();
+        let mut stored = item("restore-polarity", "roll-restore", "restore.dng", true);
+        stored.embedded_thumbnail_base64 = "embedded-restore".to_string();
+        stored.rendered_thumbnail_base64 = Some("rendered-restore".to_string());
+        stored.params.film_polarity = crate::app_state::FilmPolarity::Negative;
+        stored.params.inversion_enabled = true;
+        stored.params.density.d_min = [0.2, 0.2, 0.2];
+        stored.params.density.d_max = [1.8, 1.8, 1.8];
+        persist_import_batch(&mut connection, std::slice::from_ref(&stored)).unwrap();
+
+        let mut positive = TuningParams::for_polarity(crate::app_state::FilmPolarity::Positive);
+        positive.density.d_min = [0.0, 0.0, 0.0];
+        positive.density.d_max = [3.0, 3.0, 3.0];
+        positive.inversion_enabled = false;
+        let restored_pipeline = PipelineState::default();
+        let base_color = stored.base_color.clone();
+        apply_restored_image_state(
+            &connection,
+            &mut stored,
+            positive.clone(),
+            restored_pipeline.clone(),
+            base_color,
+        )
+        .unwrap();
+        assert_eq!(stored.params.film_polarity.as_str(), "positive");
+        assert!(!stored.params.inversion_enabled);
+        assert!(stored.rendered_thumbnail_base64.is_none());
+
+        let read_row = || {
+            connection
+                .query_row(
+                    "SELECT params, film_polarity, inversion_enabled,
+                            rendered_thumb_base64, thumbnail_base64
+                     FROM image_states WHERE frame_id = 'restore-polarity'",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+
+        let (params_json, polarity, inversion_enabled, rendered, thumbnail) = read_row();
+        let persisted_params: TuningParams = serde_json::from_str(&params_json).unwrap();
+        assert_eq!(polarity, "positive");
+        assert_eq!(inversion_enabled, 0);
+        assert_eq!(persisted_params.film_polarity.as_str(), "positive");
+        assert!(!persisted_params.inversion_enabled);
+        assert_eq!(rendered, None);
+        assert_eq!(thumbnail, "embedded-restore");
+
+        let mut negative = TuningParams::for_polarity(crate::app_state::FilmPolarity::Negative);
+        negative.inversion_enabled = true;
+        negative.density.d_min = [0.15, 0.15, 0.15];
+        negative.density.d_max = [2.1, 2.1, 2.1];
+        let base_color = stored.base_color.clone();
+        apply_restored_image_state(
+            &connection,
+            &mut stored,
+            negative.clone(),
+            restored_pipeline.clone(),
+            base_color,
+        )
+        .unwrap();
+        assert_eq!(stored.params.film_polarity.as_str(), "negative");
+        assert!(stored.params.inversion_enabled);
+        assert!(stored.rendered_thumbnail_base64.is_none());
+
+        let (params_json, polarity, inversion_enabled, rendered, thumbnail) = read_row();
+        let persisted_params: TuningParams = serde_json::from_str(&params_json).unwrap();
+        assert_eq!(polarity, "negative");
+        assert_eq!(inversion_enabled, 1);
+        assert_eq!(persisted_params.film_polarity.as_str(), "negative");
+        assert!(persisted_params.inversion_enabled);
+        assert_eq!(persisted_params.density.d_min, [0.15, 0.15, 0.15]);
+        assert_eq!(rendered, None);
+        assert_eq!(thumbnail, "embedded-restore");
     }
 
     #[test]

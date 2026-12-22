@@ -180,6 +180,9 @@
         if (selectedSettings.includes('sprocketPoint')) {
             mergeSprocketPointParams(nextParams, payload?.params);
         }
+        if (targetPolarity === 'positive') {
+            nextParams.inversion_enabled = false;
+        }
 
         const result = { params: nextParams, geom: nextGeom, extra: nextExtra };
         if (polarityMismatch) {

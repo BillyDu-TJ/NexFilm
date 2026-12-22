@@ -44,10 +44,34 @@ assert.match(main, /function selectFilmMode\(/);
 assert.match(main, /function updateFilmModeButtons\(/);
 assert.match(main, /currentFilmMode/);
 assert.match(main, /currentFilmMode === 'BW'/);
-assert.match(main, /physicalPositive \|\| currentInversionEnabled[\s\S]{0,40}?'btn-mode-positive'/);
-assert.match(main, /btnModeNegative\.disabled = !activeId \|\| physicalPositive;/);
-assert.match(main, /if \(currentFilmPolarity === 'positive'\) \{/);
-assert.match(main, /setActiveFrameInversion\(nextInversion/);
+assert.match(
+    main,
+    /const activeButtonId = currentFilmMode === 'BW'[\s\S]{0,180}?'btn-mode-negative';/,
+    'the capsule must highlight BW, then physical positive, otherwise physical negative',
+);
+assert.doesNotMatch(
+    main,
+    /physicalPositive/,
+    'the capsule must not use the removed physicalPositive shortcut',
+);
+assert.match(
+    main,
+    /if \(btnModeNegative\) btnModeNegative\.disabled = !activeId;\s*if \(btnModePositive\) btnModePositive\.disabled = !activeId;\s*if \(btnModeBw\) btnModeBw\.disabled = !activeId;/,
+    'all three capsule buttons stay clickable whenever a frame is active',
+);
+const selectFilmModeStart = main.indexOf('async function selectFilmMode(');
+const selectFilmModeEnd = main.indexOf('async function setActiveFrameInversion(', selectFilmModeStart);
+const selectFilmModeSource = main.slice(selectFilmModeStart, selectFilmModeEnd);
+assert.ok(selectFilmModeStart >= 0 && selectFilmModeEnd > selectFilmModeStart);
+assert.match(selectFilmModeSource, /invoke\('set_frames_film_polarity'/);
+assert.doesNotMatch(
+    selectFilmModeSource,
+    /setActiveFrameInversion/,
+    'the Positive capsule button must switch physical polarity instead of inverting a negative',
+);
+assert.match(selectFilmModeSource, /flushPendingBackendSync\(\)/);
+assert.match(selectFilmModeSource, /ensureProxyDisplayed\(targetId, \{ persistThumbnail: false \}\)/);
+assert.match(selectFilmModeSource, /renderLibraryAndFilmstrip\(true\)/);
 assert.match(main, /function setActiveFrameInversion\(/);
 assert.match(main, /invoke\('set_frame_inversion'/);
 assert.match(main, /resetLocalDensityDefaults\(polarity\);/);
@@ -73,6 +97,13 @@ assert.match(main, /function runAutoOptimize\(/);
 assert.match(main, /positiveOptimize: true/);
 assert.match(main, /if \(currentFilmPolarity === 'positive'\)[\s\S]{0,80}?await runAutoOptimize\(\);/);
 assert.match(main, /'develop\.autoOptimize'/);
+assert.match(main, /'develop\.autoPreprocessRoll'/);
+assert.match(main, /function positiveFrameHasProcessedState\(/);
+assert.match(
+    main,
+    /const needsPrimaryAction = currentFilmPolarity === 'positive'[\s\S]{0,100}?!positiveFrameHasProcessedState\(\)/,
+    'Positive must highlight Preprocess until its preprocess state is present',
+);
 assert.match(
     main,
     /const shouldInvert = positiveFilm \|\| \(currentInversionEnabled && proxyHasAnalyzedBase\);/,
@@ -80,11 +111,62 @@ assert.match(
 );
 assert.match(
     main,
-    /proxyHasAnalyzedBase = proxyAnalyzedBaseIds\.has\(targetId\)[\s\S]{0,100}?currentInversionEnabled/,
-    'polarity changes must not invent an analysed base',
+    /if \(polarity === 'negative' && currentInversionEnabled\) \{\s*proxyHasAnalyzedBase = proxyAnalyzedBaseIds\.has\(targetId\);/,
+    'polarity changes must not invent an analysed base for a positive',
+);
+assert.match(
+    main,
+    /proxyHasAnalyzedBase = currentFilmPolarity !== 'positive'[\s\S]{0,120}?autoInvertAppliedActiveImage;/,
+    'loading a positive proxy must not attach a negative film base',
+);
+assert.match(
+    main,
+    /const keepRollAnchorNegative = currentFilmPolarity !== 'positive'[\s\S]{0,160}?pipelineHasCompleteRollAnchors\(currentPipelineState\)/,
+    'a positive frame must never stay on the negative roll-anchor placeholder',
+);
+assert.match(
+    main,
+    /const revealed = revealPreviewCanvasIfReady\(targetId, token\);[\s\S]{0,120}?histogramReadbackReady = false;[\s\S]{0,80}?renderWebGL\(\);/,
+    'loading a proxy must render once and refresh the histogram after reveal',
+);
+assert.match(
+    main,
+    /currentState\?\.params\?\.film_polarity !== nextState\.params\?\.film_polarity[\s\S]{0,240}?currentState\?\.params\?\.inversion_enabled !== nextState\.params\?\.inversion_enabled/,
+    'Undo/Redo must restore cross-polarity state through the pipeline restore path',
+);
+assert.match(main, /applyCachedFrameState\(imageId, null/);
+assert.match(main, /updatePolarityUI\(\);\s*updateDustModeAvailability\(\);/);
+const pasteHandlerSource =
+    main.match(/btnPasteSettings\.addEventListener\('click', async \(\) => \{[\s\S]*?\n\}\);/)?.[0] || '';
+assert.ok(pasteHandlerSource, 'the Paste Settings handler was not found');
+assert.match(
+    pasteHandlerSource,
+    /currentFilmPolarity === 'negative'[\s\S]{0,120}?!polarityProtected[\s\S]{0,120}?settings\.has\('filmBase'\)/,
+    'apply_film_base must only run for a negative target outside a polarity-protected paste',
+);
+assert.match(
+    pasteHandlerSource,
+    /if \(currentFilmPolarity === 'positive' \|\| proxyHasAnalyzedBase \|\| currentInversionEnabled\) \{\s*requestThumbnailSync\(\);/,
+    'pasting onto a positive frame must refresh its thumbnail',
 );
 assert.match(main, /const resetPositiveFilm = currentFilmPolarity === 'positive';/);
 assert.match(main, /autoInvertAppliedActiveImage = resetPositiveFilm;/);
+const resetStart = main.indexOf("btnResetColor.addEventListener('click'");
+const resetEnd = main.indexOf('\n});', resetStart);
+const resetSource = main.slice(resetStart, resetEnd > resetStart ? resetEnd : undefined);
+assert.ok(resetStart >= 0 && resetEnd > resetStart, 'Reset handler was not found');
+assert.match(resetSource, /densityDefaultsForPolarity\(currentFilmPolarity\)/);
+assert.match(resetSource, /currentInversionEnabled = false;/);
+assert.match(
+    resetSource,
+    /publishThumbnailUpdate\(targetId, item\.embedded_thumbnail_base64, \{ rendered: false \}\)/,
+    'Reset must fall back to the embedded original thumbnail',
+);
+assert.match(
+    resetSource,
+    /ensureProxyDisplayed\(targetId, \{ prepare: true, persistThumbnail: false \}\)/,
+    'Reset must immediately re-display the canvas and histogram',
+);
 assert.match(
     main,
     /generation === developOperationRevision\) \{[\s\S]{0,120}?updatePolarityUI\(\);/,
@@ -115,6 +197,11 @@ assert.doesNotMatch(
 
 assert.match(i18n, /'develop\.positiveFilm'/);
 assert.match(i18n, /'develop\.autoOptimize'/);
+assert.match(i18n, /'develop\.autoPreprocessRoll'/);
+assert.match(i18n, /'develop\.autoOptimize': 'Preprocess'/);
+assert.match(i18n, /'develop\.autoOptimize': '预处理'/);
+assert.match(i18n, /'develop\.autoPreprocessRoll': 'Preprocess Roll'/);
+assert.match(i18n, /'develop\.autoPreprocessRoll': '预处理整卷'/);
 assert.match(i18n, /'develop\.filmLook'/);
 assert.match(i18n, /'develop\.originalNegative'/);
 assert.match(i18n, /'develop\.dustProxyNotReady'/);
@@ -131,6 +218,16 @@ assert.match(commands, /params\.inversion_enabled = true;/);
 assert.match(commands, /pub async fn set_frames_film_polarity\(/);
 assert.match(commands, /pub async fn set_frame_inversion\(/);
 assert.match(commands, /pub async fn set_roll_film_polarity\(/);
+assert.match(
+    commands,
+    /film_polarity = \?5, inversion_enabled = \?6/,
+    'restore_image_edit_state must persist the restored polarity and inversion columns',
+);
+assert.match(
+    commands,
+    /rendered_thumb_base64 = NULL,\s*thumbnail_base64 = embedded_thumb_base64/,
+    'restore_image_edit_state must clear the rendered thumbnail and fall back to the embedded original',
+);
 assert.match(mainRs, /commands::set_frames_film_polarity/);
 assert.match(mainRs, /commands::set_frame_inversion/);
 assert.match(mainRs, /commands::set_roll_film_polarity/);
@@ -166,6 +263,11 @@ assert.match(
 
 assert.match(settingsCopy, /film_polarity_mismatch/);
 assert.match(settingsCopy, /selectedSettings = selectedSettings\.filter/);
+assert.match(
+    settingsCopy,
+    /if \(targetPolarity === 'positive'\) \{\s*nextParams\.inversion_enabled = false;/,
+    'a positive paste must never carry inversion_enabled = true',
+);
 assert.match(batchSettings, /read_frame_polarity/);
 assert.match(batchSettings, /film_polarity_mismatch/);
 

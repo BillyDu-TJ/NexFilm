@@ -417,6 +417,73 @@ function resetLocalDensityDefaults(polarity) {
     updateDMinMaxDisplay();
     applyMasterDensityOffsetSliders();
 }
+
+function positiveFrameHasProcessedState() {
+    const params = activeId ? imageStates.get(activeId)?.params : null;
+    if (params?.positive_preprocess?.enabled) return true;
+    const defaults = densityDefaultsForPolarity('positive');
+    const endpointsChanged = currentDMin.some(
+        (value, index) => Math.abs(Number(value) - defaults.dMin[index]) > 1e-4
+    ) || currentDMax.some(
+        (value, index) => Math.abs(Number(value) - defaults.dMax[index]) > 1e-4
+    );
+    return endpointsChanged
+        || Math.abs(Number(currentDMinOffset)) > 1e-4
+        || Math.abs(Number(currentDMaxOffset)) > 1e-4;
+}
+
+function positiveFrameHasRenderedAdjustments(params) {
+    if (!params) return false;
+    if (params.positive_preprocess?.enabled) return true;
+    const defaults = densityDefaultsForPolarity('positive');
+    const numeric = (value, fallback) => {
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : fallback;
+    };
+    const changed = (value, fallback) => Math.abs(numeric(value, fallback) - fallback) > 1e-4;
+    const nonZero = value => Math.abs(numeric(value, 0)) > 1e-4;
+    const dMinChanged = Array.isArray(params.d_min)
+        && defaults.dMin.some((value, index) => Math.abs(numeric(params.d_min[index], value) - value) > 1e-4);
+    const dMaxChanged = Array.isArray(params.d_max)
+        && defaults.dMax.some((value, index) => Math.abs(numeric(params.d_max[index], value) - value) > 1e-4);
+    if (dMinChanged || dMaxChanged
+        || nonZero(params.d_min_offset) || nonZero(params.d_max_offset)) {
+        return true;
+    }
+    if (params.film_mode === 'BW'
+        || nonZero(params.exposure)
+        || changed(params.gamma, 1)
+        || nonZero(params.contrast)
+        || nonZero(params.saturation)
+        || nonZero(params.temperature)
+        || nonZero(params.tint)
+        || nonZero(params.exp_r)
+        || nonZero(params.exp_g)
+        || nonZero(params.exp_b)
+        || nonZero(params.highlights)
+        || nonZero(params.shadows)
+        || nonZero(params.sharpening_amount)
+        || changed(params.sharpening_radius, 1)
+        || changed(params.sharpening_detail, 25)
+        || nonZero(params.sharpening_masking)
+        || nonZero(params.texture)
+        || nonZero(params.clarity)
+        || nonZero(params.dehaze)
+        || Boolean(params.lut_path)
+        || Boolean(params.lut_id)
+        || changed(params.lut_opacity, 1)
+        || nonZero(params.print_paper_tint)
+        || nonZero(params.print_contrast)) {
+        return true;
+    }
+    if (typeof NexFilmToneCurve !== 'undefined' && typeof NexFilmToneCurve.curvesFromParams === 'function') {
+        const defaults = NexFilmToneCurve.defaultCurveState();
+        if (JSON.stringify(NexFilmToneCurve.curvesFromParams(params)) !== JSON.stringify(defaults)) {
+            return true;
+        }
+    }
+    return false;
+}
 // Master D-Min/D-Max sliders are a manual trim on top of the endpoints the
 // active route derived. Keeping them apart lets a sampled Roll keep its fixed
 // mapping while the preview stays adjustable.
@@ -861,6 +928,45 @@ function upsertLibraryItem(item) {
         allLibraryItems[idx] = { ...allLibraryItems[idx], ...known };
     } else {
         allLibraryItems.push(known);
+    }
+}
+
+function applyCachedFrameState(targetId, updatedItem, {
+    filmPolarity,
+    inversionEnabled = false,
+    baseAnalyzed = false,
+    fallbackToEmbedded = false,
+} = {}) {
+    if (!targetId) return;
+    liveThumbnailById.delete(targetId);
+    if (updatedItem) {
+        upsertLibraryItem(updatedItem);
+        rememberItem(updatedItem);
+    }
+    const polarity = filmPolarity === 'positive' ? 'positive' : 'negative';
+    const patch = {
+        film_polarity: polarity,
+        inversion_enabled: Boolean(inversionEnabled),
+        base_analyzed: polarity === 'negative' && Boolean(baseAnalyzed),
+    };
+    if (fallbackToEmbedded) {
+        patch.rendered_thumbnail_base64 = null;
+        patch.thumbnail_kind = 'embedded';
+    }
+    const known = findKnownItem(targetId);
+    if (known) {
+        Object.assign(known, patch);
+        if (fallbackToEmbedded && known.embedded_thumbnail_base64) {
+            known.thumbnail_base64 = known.embedded_thumbnail_base64;
+        }
+        rememberItem(known);
+    }
+    for (const item of allLibraryItems) {
+        if (!item || item.id !== targetId) continue;
+        Object.assign(item, patch);
+        if (fallbackToEmbedded && item.embedded_thumbnail_base64) {
+            item.thumbnail_base64 = item.embedded_thumbnail_base64;
+        }
     }
 }
 
@@ -1843,7 +1949,9 @@ function captureEditState() {
         params: {
             film_mode: mode,
             film_polarity: currentFilmPolarity,
-            inversion_enabled: Boolean(currentInversionEnabled),
+            inversion_enabled: currentFilmPolarity === 'positive'
+                ? false
+                : Boolean(currentInversionEnabled),
             dust_spots: JSON.parse(JSON.stringify(currentDustSpots)),
             d_min: currentDMin.slice(),
             d_max: currentDMax.slice(),
@@ -1940,14 +2048,18 @@ async function restoreEditHistory(direction) {
         const nextState = source.pop();
         if (!targetStacks[imageId]) targetStacks[imageId] = [];
         pushHistoryState(targetStacks[imageId], currentState);
-        const requiresPipelineRestore = Boolean(nextState.pipeline_state)
-            && (JSON.stringify(currentState?.pipeline_state) !== JSON.stringify(nextState.pipeline_state)
+        const polarityOrInversionChanged =
+            currentState?.params?.film_polarity !== nextState.params?.film_polarity
+            || currentState?.params?.inversion_enabled !== nextState.params?.inversion_enabled;
+        const requiresPipelineRestore = polarityOrInversionChanged
+            || (Boolean(nextState.pipeline_state)
+                && (JSON.stringify(currentState?.pipeline_state) !== JSON.stringify(nextState.pipeline_state)
                 || JSON.stringify(currentState?.base_density) !== JSON.stringify(nextState.base_density)
                 || JSON.stringify(currentState?.base_color) !== JSON.stringify(nextState.base_color)
                 || currentState?.auto_invert_applied !== nextState.auto_invert_applied
                 || currentState?.proxy_has_analyzed_base !== nextState.proxy_has_analyzed_base
                 || currentState?.keeps_roll_anchor_negative !== nextState.keeps_roll_anchor_negative
-                || currentState?.proxy_domain !== nextState.proxy_domain);
+                || currentState?.proxy_domain !== nextState.proxy_domain));
         const nextDustSpots = Array.isArray(nextState.params?.dust_spots)
             ? nextState.params.dust_spots
             : [];
@@ -1968,9 +2080,23 @@ async function restoreEditHistory(direction) {
             : currentBaseDensity;
         currentBaseColor = nextState.base_color ? { ...nextState.base_color } : null;
         autoInvertAppliedActiveImage = Boolean(nextState.auto_invert_applied);
-        proxyHasAnalyzedBase = Boolean(nextState.proxy_has_analyzed_base);
+        currentInversionEnabled = currentFilmPolarity === 'positive'
+            ? false
+            : Boolean(currentInversionEnabled);
+        proxyHasAnalyzedBase = currentFilmPolarity !== 'positive'
+            && Boolean(nextState.proxy_has_analyzed_base);
         activeFrameKeepsRollAnchorNegative = Boolean(nextState.keeps_roll_anchor_negative);
+        if (currentFilmPolarity === 'positive') {
+            activeFrameKeepsRollAnchorNegative = false;
+        }
         currentProxyDomain = nextState.proxy_domain ?? currentProxyDomain;
+        liveThumbnailById.delete(imageId);
+        applyCachedFrameState(imageId, null, {
+            filmPolarity: currentFilmPolarity,
+            inversionEnabled: currentInversionEnabled,
+            baseAnalyzed: proxyHasAnalyzedBase,
+            fallbackToEmbedded: true,
+        });
         imageStates.set(imageId, {
             ...cachedState,
             params: JSON.parse(JSON.stringify(nextState.params)),
@@ -1981,6 +2107,8 @@ async function restoreEditHistory(direction) {
         });
         updatePipelineStatus();
         updateAutoInvertAvailability();
+        updatePolarityUI();
+        updateDustModeAvailability();
         const keepsRollAnchorNegative = activeFrameKeepsRollAnchorNegative;
         let needsProxyReload = false;
         if (keepsRollAnchorNegative) {
@@ -2005,6 +2133,7 @@ async function restoreEditHistory(direction) {
         } else {
             revealPreviewCanvasIfReady(imageId, requestToken);
         }
+        histogramReadbackReady = false;
         updateCanvasTransform();
         requestRender();
         if (isCropMode) updateCropOverlay();
@@ -2032,15 +2161,26 @@ async function restoreEditHistory(direction) {
         if (needsProxyReload) {
             await reloadDevelopProxy(current_geom, {
                 showLoading: false,
+                persistThumbnail: false,
                 expectedId: imageId,
                 expectedToken: requestToken,
             });
             if (activeId !== imageId || requestToken !== currentImageRequestToken) return;
         } else if (!activeFrameKeepsRollAnchorNegative) {
-            revealPreviewCanvasIfReady(imageId, requestToken);
+            if (revealPreviewCanvasIfReady(imageId, requestToken)) {
+                histogramReadbackReady = false;
+                renderWebGL();
+            }
         }
+        updatePolarityUI();
+        updateDustModeAvailability();
+        histogramReadbackReady = false;
         requestRender();
-        if (autoInvertAppliedActiveImage) {
+        const restoredPositiveProcessed = currentFilmPolarity === 'positive'
+            && positiveFrameHasRenderedAdjustments(nextState.params);
+        const shouldSyncThumbnail = (currentFilmPolarity === 'negative' && currentInversionEnabled)
+            || restoredPositiveProcessed;
+        if (shouldSyncThumbnail) {
             requestThumbnailSync();
         } else {
             const item = findKnownItem(imageId);
@@ -2666,7 +2806,9 @@ function saveCurrentState() {
     const params = {
         film_mode: mode,
         film_polarity: currentFilmPolarity,
-        inversion_enabled: Boolean(currentInversionEnabled),
+        inversion_enabled: currentFilmPolarity === 'positive'
+            ? false
+            : Boolean(currentInversionEnabled),
         dust_spots: JSON.parse(JSON.stringify(currentDustSpots)),
         d_min: currentDMin.slice(),
         d_max: currentDMax.slice(),
@@ -4091,13 +4233,23 @@ function pipelineRequiresFilmArea(state = currentPipelineState) {
 
 function updateAutoColorActionLabel() {
     if (!btnAutoColor) return;
-    const actionKey = currentFilmPolarity === 'positive'
+    const positive = currentFilmPolarity === 'positive';
+    const actionKey = positive
         ? 'develop.autoOptimize'
         : 'develop.autoInvert';
     btnAutoColor.dataset.i18n = actionKey;
     btnAutoColor.textContent = i18nText(actionKey);
     btnAutoColor.title = i18nText(actionKey);
     btnAutoColor.setAttribute('aria-label', btnAutoColor.title);
+    if (btnAutoColorRoll) {
+        const rollActionKey = positive
+            ? 'develop.autoPreprocessRoll'
+            : 'develop.autoInvertRoll';
+        btnAutoColorRoll.dataset.i18n = rollActionKey;
+        btnAutoColorRoll.textContent = i18nText(rollActionKey);
+        btnAutoColorRoll.title = i18nText(rollActionKey);
+        btnAutoColorRoll.setAttribute('aria-label', btnAutoColorRoll.title);
+    }
 }
 
 function updatePipelineStatus() {
@@ -4106,10 +4258,6 @@ function updatePipelineStatus() {
     // Both the WebGL preview and the Rust render apply that trim, so the
     // controls stay enabled on the Roll Anchored route.
     updateAutoColorActionLabel();
-    if (btnAutoColorRoll) {
-        btnAutoColorRoll.title = i18nText('develop.autoInvertRoll');
-        btnAutoColorRoll.setAttribute('aria-label', btnAutoColorRoll.title);
-    }
     updateInvertActionLayout();
 }
 
@@ -4225,10 +4373,9 @@ function updateAutoInvertAvailability() {
 }
 
 function updateFilmModeButtons() {
-    const physicalPositive = currentFilmPolarity === 'positive';
     const activeButtonId = currentFilmMode === 'BW'
         ? 'btn-mode-bw'
-        : physicalPositive || currentInversionEnabled
+        : currentFilmPolarity === 'positive'
             ? 'btn-mode-positive'
             : 'btn-mode-negative';
     for (const button of [btnModeNegative, btnModePositive, btnModeBw]) {
@@ -4237,24 +4384,20 @@ function updateFilmModeButtons() {
         button.classList.toggle('is-active', active);
         button.setAttribute('aria-pressed', String(active));
     }
-    if (btnModeNegative) {
-        btnModeNegative.disabled = !activeId || physicalPositive;
-    }
-    if (btnModePositive) {
-        btnModePositive.disabled = !activeId
-            || (!physicalPositive && !currentInversionEnabled && !proxyHasAnalyzedBase);
-    }
-    if (btnModeBw) {
-        btnModeBw.disabled = !activeId;
-    }
+    if (btnModeNegative) btnModeNegative.disabled = !activeId;
+    if (btnModePositive) btnModePositive.disabled = !activeId;
+    if (btnModeBw) btnModeBw.disabled = !activeId;
 }
 
 function updatePolarityUI() {
     updateFilmModeButtons();
     updateAutoColorActionLabel();
+    const needsPrimaryAction = currentFilmPolarity === 'positive'
+        ? !positiveFrameHasProcessedState()
+        : !currentInversionEnabled;
     btnAutoColor.classList.toggle(
         'is-primary-invert',
-        currentFilmPolarity !== 'positive' && !currentInversionEnabled,
+        needsPrimaryAction,
     );
     updateAutoInvertAvailability();
 }
@@ -8045,8 +8188,9 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
         // A proxy is a clear, linear negative until Auto Invert explicitly
         // computes and persists the film-base estimate. Do not clear the
         // per-image state when the same proxy is reloaded after analysis.
-        proxyHasAnalyzedBase = currentFilmPolarity === 'positive'
-            || (baseAnalyzed && autoInvertAppliedActiveImage);
+        proxyHasAnalyzedBase = currentFilmPolarity !== 'positive'
+            && baseAnalyzed
+            && autoInvertAppliedActiveImage;
         updatePolarityUI();
         readyProxyIds.add(requestedId);
         if (Math.max(width, height) <= PREVIEW_PROXY_BASE_LONG_EDGE) {
@@ -8174,7 +8318,9 @@ function updateUIFromParams(params, geom) {
     updatePerspectiveUI();
     setMode(params.film_mode === 'BW' ? 'BW' : 'Color');
     currentFilmPolarity = params.film_polarity === 'positive' ? 'positive' : 'negative';
-    currentInversionEnabled = Boolean(params.inversion_enabled);
+    currentInversionEnabled = currentFilmPolarity === 'positive'
+        ? false
+        : Boolean(params.inversion_enabled);
     autoInvertAppliedActiveImage = currentFilmPolarity === 'positive' || currentInversionEnabled;
     updatePolarityUI();
     if (activeProxyIsFull && proxyPixels) migrateRetiredSprocketTargetColor();
@@ -10443,24 +10589,50 @@ async function applyLibraryPolarity(polarity) {
             polarity,
         });
         for (const item of updated || []) {
+            if (item?.id === activeId) continue;
+            liveThumbnailById.delete(item.id);
             upsertLibraryItem(item);
             rememberItem(item);
-            liveThumbnailById.delete(item.id);
         }
         if (activeId && ids.includes(activeId)) {
             const targetId = activeId;
             const activeItem = (updated || []).find(item => item.id === activeId);
+            const polarityChanged = currentFilmPolarity !== polarity;
             currentFilmPolarity = polarity;
-            currentInversionEnabled = Boolean(activeItem?.inversion_enabled);
-            resetLocalDensityDefaults(polarity);
+            currentInversionEnabled = polarity === 'positive'
+                ? false
+                : Boolean(activeItem?.inversion_enabled);
+            if (polarityChanged) {
+                resetLocalDensityDefaults(polarity);
+                activeFrameKeepsRollAnchorNegative = false;
+                proxyHasAnalyzedBase = false;
+            }
             autoInvertAppliedActiveImage = polarity === 'positive' || currentInversionEnabled;
-            activeFrameKeepsRollAnchorNegative = false;
-            proxyHasAnalyzedBase = proxyAnalyzedBaseIds.has(targetId)
-                && (polarity === 'positive' || currentInversionEnabled);
+            if (polarity === 'negative' && currentInversionEnabled) {
+                proxyHasAnalyzedBase = proxyAnalyzedBaseIds.has(targetId);
+            }
+            applyCachedFrameState(targetId, activeItem, {
+                filmPolarity: polarity,
+                inversionEnabled: currentInversionEnabled,
+                baseAnalyzed: proxyHasAnalyzedBase,
+                fallbackToEmbedded: polarityChanged,
+            });
+            const syncedParams = saveCurrentState();
+            await updateBackendParams(targetId, syncedParams, developOperationRevision);
+            if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
             updatePolarityUI();
             updateDustModeAvailability();
-            requestRender();
-            if (autoInvertAppliedActiveImage) requestThumbnailSync();
+            histogramReadbackReady = false;
+            if (polarityChanged && (!activeProxyIsFull || !proxyPixels)) {
+                void ensureProxyDisplayed(targetId, { persistThumbnail: false }).catch(() => {});
+            } else {
+                revealPreviewCanvasIfReady(targetId);
+                requestRender();
+            }
+            if ((polarity === 'negative' && currentInversionEnabled)
+                || (polarity === 'positive' && positiveFrameHasProcessedState())) {
+                requestThumbnailSync();
+            }
         }
         await renderLibraryAndFilmstrip(true);
         showToast(i18nText(polarity === 'positive'
@@ -11664,9 +11836,11 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
             ? 'positive'
             : 'negative';
         const explicitInversion = state.inversion_enabled ?? state.params?.inversion_enabled;
-        currentInversionEnabled = explicitInversion === undefined
-            ? developedFrame
-            : Boolean(explicitInversion);
+        currentInversionEnabled = currentFilmPolarity === 'positive'
+            ? false
+            : explicitInversion === undefined
+                ? developedFrame
+                : Boolean(explicitInversion);
         autoInvertAppliedActiveImage = developedFrame
             && (currentFilmPolarity === 'positive' || currentInversionEnabled);
         updatePolarityUI();
@@ -11753,7 +11927,8 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
         // Every Develop entry requests the same coalesced half-size linear
         // proxy. The embedded/rendered thumbnail remains visible while it is
         // decoding, so RAW work never blocks navigation or slider input.
-        const keepRollAnchorNegative = pipelineHasCompleteRollAnchors(currentPipelineState)
+        const keepRollAnchorNegative = currentFilmPolarity !== 'positive'
+            && pipelineHasCompleteRollAnchors(currentPipelineState)
             && !showsRenderedPreview
             && !autoInvertAppliedActiveImage;
         activeFrameKeepsRollAnchorNegative = keepRollAnchorNegative;
@@ -11801,42 +11976,149 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
 
 async function selectFilmMode(target) {
     if (!activeId || !['negative', 'positive', 'bw'].includes(target)) return;
+    const targetId = activeId;
+    const requestToken = currentImageRequestToken;
+
     if (target === 'bw') {
         if (currentFilmMode === 'BW') return;
         pushUndoState();
         setMode('BW');
         await updateBackendParams();
-        if (hasProcessedActiveImage) requestRender();
-        requestThumbnailSync();
+        if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+        updatePolarityUI();
+        if (activeProxyIsFull || hasProcessedActiveImage) {
+            histogramReadbackReady = false;
+            renderWebGL();
+            requestRender();
+        }
+        if (currentFilmPolarity === 'positive' || currentInversionEnabled) {
+            requestThumbnailSync();
+        }
         return;
     }
 
-    // Physical film polarity lives on the Roll and Library context menu.
-    // For a positive transparency, Positive returns from B&W to Color.
-    if (currentFilmPolarity === 'positive') {
-        if (target === 'negative' || currentFilmMode === 'Color') return;
+    if (target === 'positive') {
+        if (currentFilmPolarity === 'positive' && currentFilmMode === 'Color') return;
+        if (currentFilmPolarity === 'positive' && currentFilmMode === 'BW') {
+            pushUndoState();
+            setMode('Color');
+            await updateBackendParams();
+            if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+            updatePolarityUI();
+            histogramReadbackReady = false;
+            renderWebGL();
+            requestRender();
+            requestThumbnailSync();
+            return;
+        }
+
+        pushUndoState();
+        try {
+            await flushPendingBackendSync();
+            await flushDustCommitQueue();
+            if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+            const updated = await invoke('set_frames_film_polarity', {
+                frameIds: [targetId],
+                polarity: 'positive',
+            });
+            if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+            const updatedItem = Array.isArray(updated)
+                ? updated.find(item => item?.id === targetId) || null
+                : null;
+            currentFilmPolarity = 'positive';
+            currentInversionEnabled = false;
+            autoInvertAppliedActiveImage = true;
+            activeFrameKeepsRollAnchorNegative = false;
+            proxyHasAnalyzedBase = false;
+            setMode('Color');
+            resetLocalDensityDefaults('positive');
+            liveThumbnailById.delete(targetId);
+            applyCachedFrameState(targetId, updatedItem, {
+                filmPolarity: 'positive',
+                inversionEnabled: false,
+                baseAnalyzed: false,
+                fallbackToEmbedded: true,
+            });
+            saveCurrentState();
+            updatePolarityUI();
+            updateDustModeAvailability();
+            histogramReadbackReady = false;
+            if (!activeProxyIsFull || !proxyPixels) {
+                await ensureProxyDisplayed(targetId, { persistThumbnail: false });
+            } else {
+                revealPreviewCanvasIfReady(targetId, requestToken);
+                requestRender();
+            }
+            if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+            await renderLibraryAndFilmstrip(true);
+        } catch (error) {
+            if (activeId === targetId && requestToken === currentImageRequestToken) {
+                showToast(`Could not change film polarity: ${error}`, 'error');
+            }
+        }
+        return;
+    }
+
+    if (currentFilmPolarity === 'negative' && currentFilmMode === 'Color') return;
+    if (currentFilmPolarity === 'negative' && currentFilmMode === 'BW') {
         pushUndoState();
         setMode('Color');
         await updateBackendParams();
-        if (hasProcessedActiveImage) requestRender();
-        requestThumbnailSync();
+        if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+        updatePolarityUI();
+        histogramReadbackReady = false;
+        renderWebGL();
+        requestRender();
+        if (currentInversionEnabled) requestThumbnailSync();
         return;
     }
 
-    const nextInversion = target === 'positive';
-    if (currentFilmMode === 'Color' && currentInversionEnabled === nextInversion) return;
     pushUndoState();
-    const previousMode = currentFilmMode;
-    setMode('Color');
-    const applied = await setActiveFrameInversion(nextInversion, { recordHistory: false });
-    if (!applied) {
-        setMode(previousMode);
-        await updateBackendParams();
-        return;
+    try {
+        await flushPendingBackendSync();
+        await flushDustCommitQueue();
+        if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+        const updated = await invoke('set_frames_film_polarity', {
+            frameIds: [targetId],
+            polarity: 'negative',
+        });
+        if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+        const updatedItem = Array.isArray(updated)
+            ? updated.find(item => item?.id === targetId) || null
+            : null;
+        currentFilmPolarity = 'negative';
+        currentInversionEnabled = false;
+        autoInvertAppliedActiveImage = false;
+        activeFrameKeepsRollAnchorNegative = false;
+        proxyHasAnalyzedBase = false;
+        setMode('Color');
+        resetLocalDensityDefaults('negative');
+        liveThumbnailById.delete(targetId);
+        applyCachedFrameState(targetId, updatedItem, {
+            filmPolarity: 'negative',
+            inversionEnabled: false,
+            baseAnalyzed: false,
+            fallbackToEmbedded: true,
+        });
+        const syncedParams = saveCurrentState();
+        await updateBackendParams(targetId, syncedParams, developOperationRevision);
+        if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+        updatePolarityUI();
+        updateDustModeAvailability();
+        histogramReadbackReady = false;
+        if (!activeProxyIsFull || !proxyPixels) {
+            await ensureProxyDisplayed(targetId, { persistThumbnail: false });
+        } else {
+            revealPreviewCanvasIfReady(targetId, requestToken);
+            requestRender();
+        }
+        if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+        await renderLibraryAndFilmstrip(true);
+    } catch (error) {
+        if (activeId === targetId && requestToken === currentImageRequestToken) {
+            showToast(`Could not change film polarity: ${error}`, 'error');
+        }
     }
-    await updateBackendParams();
-    if (hasProcessedActiveImage) requestRender();
-    requestThumbnailSync();
 }
 
 async function setActiveFrameInversion(nextInversion, { recordHistory = true } = {}) {
@@ -13848,7 +14130,11 @@ async function reloadDevelopProxy(geomSnapshot = current_geom, options = {}) {
         }
 
         if (options.reveal !== false) {
-            revealPreviewCanvasIfReady(targetId, token);
+            const revealed = revealPreviewCanvasIfReady(targetId, token);
+            if (revealed) {
+                histogramReadbackReady = false;
+                renderWebGL();
+            }
         }
         hasProcessedActiveImage = true;
         if (options.persistThumbnail !== false) requestThumbnailSync();
@@ -13953,8 +14239,10 @@ async function refreshRollFilmstripThumbnails(rollId) {
                 // proxy render/reveal path.
                 if (item.id === activeId && item.rendered_thumbnail_base64) {
                     autoInvertAppliedActiveImage = true;
-                    currentInversionEnabled = Boolean(item.inversion_enabled);
-                    proxyHasAnalyzedBase = true;
+                    currentInversionEnabled = currentFilmPolarity === 'positive'
+                        ? false
+                        : Boolean(item.inversion_enabled);
+                    proxyHasAnalyzedBase = currentFilmPolarity !== 'positive';
                     activeFrameKeepsRollAnchorNegative = false;
                 }
             }
@@ -14013,10 +14301,14 @@ async function syncActiveFrameAfterRollInvert(rollId) {
     const developed = Boolean(activeState.developed);
     autoInvertAppliedActiveImage = developed;
     currentFilmPolarity = activeState.film_polarity === 'positive' ? 'positive' : 'negative';
-    currentInversionEnabled = Boolean(activeState.inversion_enabled);
-    proxyHasAnalyzedBase = developed;
+    currentInversionEnabled = currentFilmPolarity === 'positive'
+        ? false
+        : Boolean(activeState.inversion_enabled);
+    proxyHasAnalyzedBase = currentFilmPolarity !== 'positive' && developed;
     const keepRollAnchorNegative =
-        pipelineHasCompleteRollAnchors(currentPipelineState) && !developed;
+        currentFilmPolarity !== 'positive'
+        && pipelineHasCompleteRollAnchors(currentPipelineState)
+        && !developed;
     activeFrameKeepsRollAnchorNegative = keepRollAnchorNegative;
     updateDustModeAvailability();
     if (keepRollAnchorNegative) return;
@@ -14228,7 +14520,7 @@ async function runAutoInvert() {
         }
     } finally {
         if (targetId === activeId && generation === developOperationRevision) {
-            updateAutoInvertAvailability();
+            updatePolarityUI();
         }
     }
 }
@@ -14289,7 +14581,7 @@ async function runAutoOptimize() {
         return false;
     } finally {
         if (targetId === activeId && generation === developOperationRevision) {
-            updateAutoInvertAvailability();
+            updatePolarityUI();
         }
     }
 }
@@ -14702,6 +14994,7 @@ btnResetColor.addEventListener('click', async () => {
             geom: JSON.parse(JSON.stringify(current_geom)),
             pipeline_state: JSON.parse(JSON.stringify(currentPipelineState)),
         });
+        histogramReadbackReady = false;
         requestRender();
         // The reset may retire backend proxy state; re-display eagerly so the
         // canvas lands on the staging negative instead of an empty frame.
@@ -15207,7 +15500,8 @@ btnConfirmCopySettings.addEventListener('click', () => {
     const extra = {
         base_density: currentBaseDensity.slice(),
         film_polarity: currentFilmPolarity,
-        invert_active: Boolean(autoInvertAppliedActiveImage || proxyHasAnalyzedBase),
+        invert_active: currentFilmPolarity === 'negative'
+            && Boolean(autoInvertAppliedActiveImage || proxyHasAnalyzedBase),
         base_source: currentPipelineState?.processing_report?.base_source || 'detected_film_base',
     };
     copiedSettings = createCopyPayload(params, current_geom, settings, extra);
@@ -15248,6 +15542,10 @@ btnPasteSettings.addEventListener('click', async () => {
     try {
         current_geom = nextGeom;
         updateUIFromParams(nextParams, nextGeom);
+        if (currentFilmPolarity === 'positive') {
+            currentInversionEnabled = false;
+            proxyHasAnalyzedBase = false;
+        }
         if (settings.has('lut')) {
             await restoreLutForImage(nextParams, { targetId, token: targetToken });
             if (!targetIsCurrent()) return;
@@ -15264,7 +15562,11 @@ btnPasteSettings.addEventListener('click', async () => {
         if (!targetIsCurrent()) return;
         if (geometryChanged) await persistGeometryQueued(targetId, nextGeom);
         if (!targetIsCurrent()) return;
-        if (settings.has('filmBase') && copiedSettings.extra?.base_density && sourceWasInverted) {
+        if (currentFilmPolarity === 'negative'
+            && !polarityProtected
+            && settings.has('filmBase')
+            && copiedSettings.extra?.base_density
+            && sourceWasInverted) {
             // The film base belongs to one frame's own clear film. A base
             // measured on another frame of the Roll can sit a fifth of a
             // density unit away and print the whole frame red or cyan, so the
@@ -15313,7 +15615,7 @@ btnPasteSettings.addEventListener('click', async () => {
         requestRender();
         setBatchApplyDisabled(false);
         if (isCropMode) updateCropOverlay();
-        if (proxyHasAnalyzedBase) {
+        if (currentFilmPolarity === 'positive' || proxyHasAnalyzedBase || currentInversionEnabled) {
             requestThumbnailSync();
         }
         showToast(
