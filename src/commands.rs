@@ -124,6 +124,135 @@ fn claim_development_generation(
     }
 }
 
+#[cfg(test)]
+mod polarity_import_tests {
+    use super::*;
+    use crate::polarity_detect::PolarityConfidence;
+    use std::path::{Path, PathBuf};
+
+    fn real_test_picture_root() -> PathBuf {
+        if let Ok(explicit) = std::env::var("NEXFILM_TEST_PICTURE_DIR") {
+            let path = PathBuf::from(explicit);
+            assert!(
+                path.is_dir(),
+                "NEXFILM_TEST_PICTURE_DIR is not a readable directory: {}",
+                path.display()
+            );
+            return path;
+        }
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let portable = manifest_dir.join("test_picture");
+        if portable.is_dir() {
+            return portable;
+        }
+        // Git worktrees do not carry the gitignored fixtures. Read the main
+        // checkout's copy directly without creating links inside the worktree.
+        if let Some(code_dir) = manifest_dir
+            .parent()
+            .and_then(|worktrees| worktrees.parent())
+        {
+            let main_checkout = code_dir.join("NegativeConverter").join("test_picture");
+            if main_checkout.is_dir() {
+                return main_checkout;
+            }
+        }
+        panic!(
+            "real test_picture fixtures were not found; set NEXFILM_TEST_PICTURE_DIR to the read-only fixture directory"
+        );
+    }
+
+    fn classify_real_preview(
+        root: &Path,
+        relative: &str,
+    ) -> crate::polarity_detect::PolarityEstimate {
+        let path = root.join(relative);
+        assert!(path.is_file(), "missing real fixture: {}", path.display());
+        let preview =
+            decode_import_preview_result(path.to_string_lossy().as_ref(), IMPORT_PREVIEW_LONG_EDGE)
+                .unwrap_or_else(|error| panic!("preview decode failed for {relative}: {error}"));
+        estimate_import_preview_polarity(&preview)
+    }
+
+    #[test]
+    fn roll_polarity_batch_requires_majority_and_respects_high_confidence_negative_conflicts() {
+        assert!(roll_polarity_batch_promotes_positive(2, 2, 0));
+        assert!(roll_polarity_batch_promotes_positive(3, 2, 0));
+        assert!(!roll_polarity_batch_promotes_positive(2, 1, 0));
+        assert!(!roll_polarity_batch_promotes_positive(0, 0, 0));
+        assert!(roll_polarity_batch_promotes_positive(4, 3, 1));
+        assert!(!roll_polarity_batch_promotes_positive(3, 2, 1));
+        assert!(!roll_polarity_batch_promotes_positive(5, 3, 1));
+        assert!(roll_polarity_batch_promotes_positive(5, 4, 1));
+    }
+
+    #[test]
+    fn real_material_polarity_classifier_regression() {
+        let root = real_test_picture_root();
+        let positive_fixtures = [
+            "正片翻拍/_1464033.RW2",
+            "正片翻拍/_1464037.RW2",
+            "正片翻拍/_1464043.RW2",
+            "正片翻拍/_1464069.RW2",
+            "正片翻拍/_1464071.RW2",
+            "正片翻拍/_1464073.RW2",
+        ];
+        for relative in positive_fixtures {
+            let estimate = classify_real_preview(&root, relative);
+            println!("{relative}: {estimate:?}");
+            assert_eq!(
+                estimate.polarity,
+                FilmPolarity::Positive,
+                "{relative} must be detected as positive: {estimate:?}"
+            );
+            assert_eq!(
+                estimate.confidence,
+                PolarityConfidence::High,
+                "{relative} must be a high-confidence positive: {estimate:?}"
+            );
+        }
+
+        let mut negative_fixtures = vec![
+            "佳能5DS/4 (11).CR2".to_string(),
+            "佳能5DS/4 (12).CR2".to_string(),
+            "DSC00416.ARW".to_string(),
+            "维罗纳 135 全能4000363.ARW".to_string(),
+            "乐凯_异常/000947900001.tif".to_string(),
+            "lr拼接/_DSC7782-Pano.dng".to_string(),
+            "lr拼接_黑白/_DSC7807-Pano.dng".to_string(),
+            "红外除尘扫描原片/2026-08-11-0001.tif".to_string(),
+        ];
+        let nef_dir = root.join("尼康NEF 翻拍");
+        let mut nef_files: Vec<String> = std::fs::read_dir(&nef_dir)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", nef_dir.display()))
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let extension = path.extension()?.to_str()?;
+                if !extension.eq_ignore_ascii_case("nef") {
+                    return None;
+                }
+                Some(format!(
+                    "尼康NEF 翻拍/{}",
+                    path.file_name()?.to_string_lossy()
+                ))
+            })
+            .collect();
+        nef_files.sort();
+        assert!(nef_files.len() >= 3, "expected at least 3 NEF fixtures");
+        negative_fixtures.extend(nef_files.into_iter().take(3));
+
+        for relative in negative_fixtures {
+            let estimate = classify_real_preview(&root, &relative);
+            println!("{relative}: {estimate:?}");
+            assert_eq!(
+                estimate.polarity,
+                FilmPolarity::Negative,
+                "{relative} must stay negative: {estimate:?}"
+            );
+        }
+    }
+}
+
 fn ensure_current_development_generation(epoch: &AtomicU64, generation: u64) -> Result<(), String> {
     (epoch.load(Ordering::Acquire) == generation)
         .then_some(())
@@ -9558,6 +9687,34 @@ fn default_pipeline_state_for_import_with_profiles(
         .unwrap_or_else(PipelineState::smart_auto)
 }
 
+#[derive(Default)]
+struct ImportPolarityBatch {
+    evaluated: usize,
+    positive_high: usize,
+    negative_high: usize,
+    new_frame_ids: Vec<String>,
+    loose_positive_count: usize,
+}
+
+fn roll_polarity_batch_promotes_positive(
+    evaluated: usize,
+    positive_high: usize,
+    negative_high: usize,
+) -> bool {
+    evaluated > 0
+        && positive_high * 2 > evaluated
+        && (negative_high == 0 || positive_high * 4 >= evaluated * 3)
+}
+
+fn estimate_import_preview_polarity(
+    preview_base64: &str,
+) -> crate::polarity_detect::PolarityEstimate {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(preview_base64)
+        .unwrap_or_default();
+    crate::polarity_detect::estimate_polarity_from_encoded_preview(&bytes)
+}
+
 #[tauri::command]
 pub async fn import_images(
     paths: Vec<String>,
@@ -9566,6 +9723,7 @@ pub async fn import_images(
     roll_id: Option<String>,
     is_historical: Option<bool>,
     replace_library: Option<bool>,
+    auto_detect_polarity: Option<bool>,
     state: State<'_, EngineState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
@@ -9577,6 +9735,7 @@ pub async fn import_images(
         roll_id,
         is_historical,
         replace_library,
+        auto_detect_polarity,
         state,
         app_handle,
         import_activity,
@@ -9591,6 +9750,7 @@ async fn import_images_with_guard(
     roll_id: Option<String>,
     is_historical: Option<bool>,
     replace_library: Option<bool>,
+    auto_detect_polarity: Option<bool>,
     state: State<'_, EngineState>,
     app_handle: tauri::AppHandle,
     import_activity: ImportActivityGuard,
@@ -9604,6 +9764,9 @@ async fn import_images_with_guard(
         .unwrap_or_else(|| "LOOSE_DEFAULT".to_string());
     let loose = is_loose.unwrap_or(false);
     let in_lib = in_library.unwrap_or(true);
+    let auto_detect_polarity = auto_detect_polarity.unwrap_or(false);
+    let polarity_batch = Arc::new(std::sync::Mutex::new(ImportPolarityBatch::default()));
+    let polarity_batch_producer = polarity_batch.clone();
     let calibration_profiles = load_calibration_profile_views().unwrap_or_default();
     let default_pipeline_state = {
         let rolls = read_lock(&state.rolls);
@@ -9639,6 +9802,8 @@ async fn import_images_with_guard(
     let app_handle_consumer = app_handle.clone();
     let paths_consumer = paths.clone();
     let roll_id_consumer = roll_id.clone();
+    let target_roll_consumer = target_roll.clone();
+    let polarity_batch_consumer = polarity_batch.clone();
     let import_total = Arc::new(AtomicUsize::new(paths_consumer.len()));
     let import_total_consumer = import_total.clone();
     let consumer_activity = import_activity.clone();
@@ -9676,6 +9841,7 @@ async fn import_images_with_guard(
                         "roll_id": roll_id_consumer,
                         "session_id": session_id,
                         "imported_paths": [],
+                        "auto_detected_positive_count": 0,
                     }),
                 );
                 return;
@@ -9814,6 +9980,93 @@ async fn import_images_with_guard(
             &total_for_progress,
         );
 
+        let mut auto_detected_positive_count = 0usize;
+        if auto_detect_polarity {
+            if loose {
+                auto_detected_positive_count = polarity_batch_consumer
+                    .lock()
+                    .map(|batch| batch.loose_positive_count)
+                    .unwrap_or(0);
+            } else {
+                let (promote, candidate_ids) = {
+                    let batch = polarity_batch_consumer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let promote = roll_polarity_batch_promotes_positive(
+                        batch.evaluated,
+                        batch.positive_high,
+                        batch.negative_high,
+                    );
+                    (promote, batch.new_frame_ids.clone())
+                };
+                if promote {
+                    let mut applied_ids = Vec::new();
+                    for frame_id in candidate_ids {
+                        let Some(entry) = state.items.get(&frame_id) else {
+                            continue;
+                        };
+                        let item_arc = entry.value().clone();
+                        drop(entry);
+                        let params = {
+                            let mut item = write_lock(&item_arc);
+                            if item.roll_id != target_roll_consumer {
+                                continue;
+                            }
+                            if item.params.film_polarity != FilmPolarity::Positive {
+                                item.params
+                                    .reset_density_for_polarity(FilmPolarity::Positive);
+                            }
+                            item.rendered_thumbnail_base64 = None;
+                            item.runtime_pipeline_state = None;
+                            item.runtime_density_provenance = None;
+                            item.runtime_pipeline_key = None;
+                            item.params.clone()
+                        };
+                        if let Err(error) =
+                            persist_tuning_parameters_on_connection(&conn, &frame_id, &params)
+                        {
+                            eprintln!(
+                                "[Import Consumer] Failed to persist auto-detected polarity for {frame_id}: {error}"
+                            );
+                            continue;
+                        }
+                        applied_ids.push(frame_id);
+                    }
+                    if !applied_ids.is_empty() {
+                        let _mutation = state.roll_mutation.blocking_lock();
+                        let mut rolls = read_lock(&state.rolls).clone();
+                        if let Some(roll) = rolls
+                            .iter_mut()
+                            .find(|roll| roll.roll_id == target_roll_consumer)
+                        {
+                            roll.film_polarity = FilmPolarity::Positive;
+                            match persist_roll_snapshot(&rolls) {
+                                Ok(()) => {
+                                    update_rolls_compatibility_mirror(&rolls);
+                                    *write_lock(&state.rolls) = rolls;
+                                    auto_detected_positive_count = applied_ids.len();
+                                    let _ = app_handle_consumer.emit(
+                                        "import_polarity_updated",
+                                        serde_json::json!({
+                                            "roll_id": target_roll_consumer,
+                                            "polarity": "positive",
+                                            "frame_ids": applied_ids,
+                                            "session_id": session_id,
+                                        }),
+                                    );
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "[Import Consumer] Failed to persist auto-detected roll polarity: {error}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(roll_id) = roll_id_consumer.as_deref() {
             if !failed_roll_paths.is_empty() {
                 let cleanup = (|| -> Result<Option<Vec<Roll>>, String> {
@@ -9872,6 +10125,7 @@ async fn import_images_with_guard(
                 "roll_id": roll_id_consumer,
                 "session_id": session_id,
                 "imported_paths": imported_paths,
+                "auto_detected_positive_count": auto_detected_positive_count,
             }),
         );
     });
@@ -10069,7 +10323,35 @@ async fn import_images_with_guard(
                 let embedded_thumbnail_base64 =
                     decode_import_preview_result(path, IMPORT_PREVIEW_LONG_EDGE)?;
                 let id = uuid::Uuid::new_v4().to_string();
-                let params = TuningParams::for_polarity(target_polarity);
+                let mut params = TuningParams::for_polarity(target_polarity);
+                if auto_detect_polarity {
+                    let estimate = estimate_import_preview_polarity(&embedded_thumbnail_base64);
+                    if loose {
+                        if estimate.polarity == FilmPolarity::Positive
+                            && estimate.confidence
+                                == crate::polarity_detect::PolarityConfidence::High
+                        {
+                            params = TuningParams::for_polarity(FilmPolarity::Positive);
+                            if let Ok(mut batch) = polarity_batch_producer.lock() {
+                                batch.loose_positive_count += 1;
+                            }
+                        }
+                    } else if let Ok(mut batch) = polarity_batch_producer.lock() {
+                        batch.evaluated += 1;
+                        batch.new_frame_ids.push(id.clone());
+                        match (estimate.polarity, estimate.confidence) {
+                            (
+                                FilmPolarity::Positive,
+                                crate::polarity_detect::PolarityConfidence::High,
+                            ) => batch.positive_high += 1,
+                            (
+                                FilmPolarity::Negative,
+                                crate::polarity_detect::PolarityConfidence::High,
+                            ) => batch.negative_high += 1,
+                            _ => {}
+                        }
+                    }
+                }
                 let geom = crate::app_state::GeometryState::default();
 
                 Ok(FilmItem {
@@ -24315,6 +24597,7 @@ fn sync_roll_frame_ids_with_persist(
 pub async fn import_roll(
     mut roll: Roll,
     paths: Vec<String>,
+    auto_detect_polarity: Option<bool>,
     state: State<'_, EngineState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
@@ -24351,6 +24634,7 @@ pub async fn import_roll(
         Some(roll_id_clone),
         Some(false),
         Some(true),
+        auto_detect_polarity,
         state,
         app_handle,
         import_activity,
@@ -26192,6 +26476,7 @@ pub async fn append_to_roll(
         Some(roll_id),
         Some(false),
         Some(false),
+        None,
         state,
         app_handle,
         import_activity,
