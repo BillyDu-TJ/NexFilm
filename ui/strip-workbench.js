@@ -26,11 +26,20 @@
         return ((turns % 4) + 4) % 4;
     };
     const ORIENTATION_TOP_EDGES = ['top', 'left', 'bottom', 'right'];
+    const ORIENTATION_STATES = [
+        { topEdge: 'top', badge: '', stateKey: 'strip.orientation0' },
+        { topEdge: 'left', badge: '↻90°', stateKey: 'strip.orientationRight90' },
+        { topEdge: 'bottom', badge: '180°', stateKey: 'strip.orientation180' },
+        { topEdge: 'right', badge: '↺90°', stateKey: 'strip.orientationLeft90' },
+    ];
     function getFrameOrientation(frame) {
         const turns = normalizeQuarterTurns(frame?.rotate_90_count);
+        const state = ORIENTATION_STATES[turns] || ORIENTATION_STATES[0];
         return {
             turns,
-            topEdge: ORIENTATION_TOP_EDGES[turns],
+            topEdge: state.topEdge || ORIENTATION_TOP_EDGES[turns],
+            badge: state.badge,
+            stateKey: state.stateKey,
         };
     }
 
@@ -288,6 +297,24 @@
             const button = document.getElementById(id);
             if (button) button.disabled = !frame;
         }
+        const resetButton = document.getElementById('btn-strip-rotate-reset');
+        if (resetButton) {
+            resetButton.disabled = !frame
+                || normalizeQuarterTurns(frame.rotate_90_count) === 0;
+        }
+        const orientationState = document.getElementById('strip-orientation-state');
+        if (orientationState) {
+            if (frame) {
+                const orientation = getFrameOrientation(frame);
+                const frameNumber = frame.frame_index || selectedFrame + 1;
+                orientationState.textContent =
+                    `#${frameNumber} · ${t(orientation.stateKey)}`;
+                orientationState.dataset.state = orientation.stateKey;
+            } else {
+                orientationState.textContent = t('strip.orientationEmpty');
+                orientationState.dataset.state = 'none';
+            }
+        }
         const safeInset = document.getElementById('strip-safe-inset');
         const safeInsetValue = document.getElementById('strip-safe-inset-value');
         if (safeInset && safeInsetValue) {
@@ -340,7 +367,94 @@
         };
     }
 
+    function measureCanvasText(context, text, fallbackPerCharacter = 6.5) {
+        const measured = typeof context.measureText === 'function'
+            ? Number(context.measureText(text)?.width)
+            : NaN;
+        return Number.isFinite(measured) && measured > 0
+            ? measured
+            : String(text).length * fallbackPerCharacter;
+    }
+
+    function fillCanvasPill(context, x, y, width, height) {
+        if (typeof context.beginPath === 'function'
+            && typeof context.roundRect === 'function'
+            && typeof context.fill === 'function') {
+            context.beginPath();
+            context.roundRect(x, y, width, height, height / 2);
+            context.fill();
+            return;
+        }
+        context.fillRect?.(x, y, width, height);
+    }
+
+    function drawSelectedFramePreview() {
+        const previewCanvas = document.getElementById('strip-frame-preview-canvas');
+        const empty = document.getElementById('strip-orientation-empty');
+        const previewCtx = previewCanvas?.getContext?.('2d') || null;
+        const strip = activeStrip();
+        const frame = selectedRegion();
+        if (empty) empty.hidden = Boolean(frame);
+        if (!previewCanvas || !previewCtx) return;
+
+        const cssWidth = Math.max(1, Number(previewCanvas.clientWidth) || 240);
+        const cssHeight = Math.max(1, Number(previewCanvas.clientHeight) || 120);
+        const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
+        const pixelWidth = Math.max(1, Math.round(cssWidth * dpr));
+        const pixelHeight = Math.max(1, Math.round(cssHeight * dpr));
+        if (previewCanvas.width !== pixelWidth) previewCanvas.width = pixelWidth;
+        if (previewCanvas.height !== pixelHeight) previewCanvas.height = pixelHeight;
+        previewCtx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
+        previewCtx.clearRect?.(0, 0, cssWidth, cssHeight);
+        if (!strip?.image || !frame) return;
+
+        const image = strip.image;
+        const imageWidth = Math.max(1, Number(image.naturalWidth) || Number(strip.source_width) || 1);
+        const imageHeight = Math.max(1, Number(image.naturalHeight) || Number(strip.source_height) || 1);
+        const frameWidth = Math.max(1e-6, Number(frame.width) || 0) * imageWidth;
+        const frameHeight = Math.max(1e-6, Number(frame.height) || 0) * imageHeight;
+        const orientation = getFrameOrientation(frame);
+        const outputWidth = orientation.turns % 2 === 0 ? frameWidth : frameHeight;
+        const outputHeight = orientation.turns % 2 === 0 ? frameHeight : frameWidth;
+        const padding = 8;
+        const scale = Math.min(
+            Math.max(1, cssWidth - padding * 2) / outputWidth,
+            Math.max(1, cssHeight - padding * 2) / outputHeight
+        );
+        if (!(scale > 0) || !Number.isFinite(scale)) return;
+        const drawWidth = outputWidth * scale;
+        const drawHeight = outputHeight * scale;
+        const left = (cssWidth - drawWidth) / 2;
+        const top = (cssHeight - drawHeight) / 2;
+        const centerX = (frame.x + frame.width / 2) * imageWidth;
+        const centerY = (frame.y + frame.height / 2) * imageHeight;
+
+        previewCtx.save?.();
+        previewCtx.beginPath?.();
+        previewCtx.rect?.(left, top, drawWidth, drawHeight);
+        previewCtx.clip?.();
+        previewCtx.translate?.(cssWidth / 2, cssHeight / 2);
+        previewCtx.scale?.(scale, scale);
+        previewCtx.rotate?.((orientation.turns * Math.PI) / 2);
+        previewCtx.rotate?.((-Number(frame.angle_degrees || 0) * Math.PI) / 180);
+        previewCtx.translate?.(-centerX, -centerY);
+        previewCtx.drawImage?.(image, 0, 0, imageWidth, imageHeight);
+        previewCtx.restore?.();
+
+        previewCtx.save?.();
+        previewCtx.strokeStyle = 'rgba(244, 211, 94, .35)';
+        previewCtx.lineWidth = 1;
+        previewCtx.strokeRect?.(
+            left + 0.5,
+            top + 0.5,
+            Math.max(0, drawWidth - 1),
+            Math.max(0, drawHeight - 1)
+        );
+        previewCtx.restore?.();
+    }
+
     function draw() {
+        drawSelectedFramePreview();
         if (!ctx || !canvas) return;
         const size = canvasSize();
         ctx.clearRect(0, 0, size.width, size.height);
@@ -360,57 +474,90 @@
             ctx.fillStyle = index === selectedFrame ? 'rgba(244,211,94,.12)' : 'rgba(111,211,255,.06)';
             ctx.fillRect(-rect.width / 2, -rect.height / 2, rect.width, rect.height);
             ctx.strokeRect(-rect.width / 2, -rect.height / 2, rect.width, rect.height);
-            ctx.fillStyle = index === selectedFrame ? '#f4d35e' : '#6fd3ff';
-            ctx.font = '700 12px system-ui, sans-serif';
-            ctx.fillText(`#${frame.frame_index || index + 1}`, -rect.width / 2 + 7, -rect.height / 2 + 16);
             const orientation = getFrameOrientation(frame);
             const halfWidth = rect.width / 2;
             const halfHeight = rect.height / 2;
-            if (typeof ctx.beginPath === 'function'
+            const selected = index === selectedFrame;
+            const frameNumber = frame.frame_index || index + 1;
+            const label = `#${frameNumber}`;
+            if (orientation.turns === 0) {
+                ctx.fillStyle = selected ? '#f4d35e' : '#6fd3ff';
+                ctx.font = '700 12px system-ui, sans-serif';
+                ctx.fillText(label, -halfWidth + 7, -halfHeight + 16);
+            } else {
+                const badgeLabel = `${label} ${orientation.badge}`;
+                ctx.font = '700 11px system-ui, sans-serif';
+                const badgeWidth = Math.max(34, measureCanvasText(ctx, badgeLabel) + 14);
+                const badgeHeight = 18;
+                const badgeLeft = -halfWidth + 5;
+                const badgeTop = -halfHeight + 5;
+                ctx.fillStyle = 'rgba(12,14,18,.78)';
+                fillCanvasPill(ctx, badgeLeft, badgeTop, badgeWidth, badgeHeight);
+                ctx.fillStyle = selected ? '#ffd166' : '#ffb86b';
+                ctx.fillText(badgeLabel, badgeLeft + 7, badgeTop + 13);
+            }
+            if (selected
+                && orientation.turns !== 0
+                && typeof ctx.beginPath === 'function'
                 && typeof ctx.moveTo === 'function'
                 && typeof ctx.lineTo === 'function'
                 && typeof ctx.stroke === 'function'
-                && typeof ctx.closePath === 'function'
                 && typeof ctx.fill === 'function') {
                 ctx.strokeStyle = '#ff9f43';
                 ctx.fillStyle = '#ff9f43';
                 ctx.lineWidth = 3.5;
                 ctx.beginPath();
                 if (orientation.topEdge === 'top') {
-                    ctx.moveTo(-halfWidth + 2, -halfHeight);
-                    ctx.lineTo(halfWidth - 2, -halfHeight);
-                    ctx.stroke();
-                    ctx.beginPath();
-                    ctx.moveTo(0, -halfHeight - 8);
-                    ctx.lineTo(-6, -halfHeight + 2);
-                    ctx.lineTo(6, -halfHeight + 2);
+                    ctx.moveTo(-halfWidth + 2, -halfHeight + 1.5);
+                    ctx.lineTo(halfWidth - 2, -halfHeight + 1.5);
                 } else if (orientation.topEdge === 'bottom') {
-                    ctx.moveTo(-halfWidth + 2, halfHeight);
-                    ctx.lineTo(halfWidth - 2, halfHeight);
-                    ctx.stroke();
-                    ctx.beginPath();
-                    ctx.moveTo(0, halfHeight + 8);
-                    ctx.lineTo(-6, halfHeight - 2);
-                    ctx.lineTo(6, halfHeight - 2);
+                    ctx.moveTo(-halfWidth + 2, halfHeight - 1.5);
+                    ctx.lineTo(halfWidth - 2, halfHeight - 1.5);
                 } else if (orientation.topEdge === 'left') {
-                    ctx.moveTo(-halfWidth, -halfHeight + 2);
-                    ctx.lineTo(-halfWidth, halfHeight - 2);
-                    ctx.stroke();
-                    ctx.beginPath();
-                    ctx.moveTo(-halfWidth - 8, 0);
-                    ctx.lineTo(-halfWidth + 2, -6);
-                    ctx.lineTo(-halfWidth + 2, 6);
+                    ctx.moveTo(-halfWidth + 1.5, -halfHeight + 2);
+                    ctx.lineTo(-halfWidth + 1.5, halfHeight - 2);
                 } else {
-                    ctx.moveTo(halfWidth, -halfHeight + 2);
-                    ctx.lineTo(halfWidth, halfHeight - 2);
-                    ctx.stroke();
-                    ctx.beginPath();
-                    ctx.moveTo(halfWidth + 8, 0);
-                    ctx.lineTo(halfWidth - 2, -6);
-                    ctx.lineTo(halfWidth - 2, 6);
+                    ctx.moveTo(halfWidth - 1.5, -halfHeight + 2);
+                    ctx.lineTo(halfWidth - 1.5, halfHeight - 2);
                 }
-                ctx.closePath();
-                ctx.fill();
+                ctx.stroke();
+
+                const topText = t('strip.previewTopLabel');
+                ctx.font = '700 9px system-ui, sans-serif';
+                const topLabelWidth = Math.max(
+                    18,
+                    measureCanvasText(ctx, topText, 5.5) + 10
+                );
+                const topLabelHeight = 13;
+                let topLabelX = 0;
+                let topLabelY = 0;
+                if (orientation.topEdge === 'top') {
+                    topLabelY = -halfHeight + topLabelHeight / 2 + 5;
+                } else if (orientation.topEdge === 'bottom') {
+                    topLabelY = halfHeight - topLabelHeight / 2 - 5;
+                } else if (orientation.topEdge === 'left') {
+                    topLabelX = -halfWidth + topLabelWidth / 2 + 5;
+                } else {
+                    topLabelX = halfWidth - topLabelWidth / 2 - 5;
+                }
+                const maxLabelX = Math.max(0, halfWidth - topLabelWidth / 2 - 2);
+                const maxLabelY = Math.max(0, halfHeight - topLabelHeight / 2 - 2);
+                topLabelX = clamp(topLabelX, -maxLabelX, maxLabelX);
+                topLabelY = clamp(topLabelY, -maxLabelY, maxLabelY);
+                ctx.fillStyle = 'rgba(12,14,18,.82)';
+                fillCanvasPill(
+                    ctx,
+                    topLabelX - topLabelWidth / 2,
+                    topLabelY - topLabelHeight / 2,
+                    topLabelWidth,
+                    topLabelHeight
+                );
+                ctx.fillStyle = '#ff9f43';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(topText, topLabelX, topLabelY + 0.5);
+                ctx.textAlign = 'start';
+                ctx.textBaseline = 'alphabetic';
             }
             ctx.restore();
         });
@@ -568,6 +715,7 @@
             rotate_90_count: 0,
         });
         selectedFrame = strip.frames.length - 1;
+        syncControls();
         draw();
         renderStripList();
     }
@@ -578,6 +726,7 @@
         strip.frames.splice(selectedFrame, 1);
         strip.frames.forEach((frame, index) => { frame.frame_index = index + 1; });
         selectedFrame = Math.min(selectedFrame, strip.frames.length - 1);
+        syncControls();
         renderStripList();
         draw();
     }
@@ -587,6 +736,7 @@
         if (!strip) return;
         strip.frames = [];
         selectedFrame = -1;
+        syncControls();
         renderStripList();
         draw();
     }
@@ -851,6 +1001,13 @@
         document.getElementById('btn-strip-rotate-cw')?.addEventListener('click', () => {
             rotateSelectedFrame(1);
         });
+        document.getElementById('btn-strip-rotate-reset')?.addEventListener('click', () => {
+            const frame = selectedRegion();
+            if (!frame) return;
+            frame.rotate_90_count = 0;
+            syncControls();
+            draw();
+        });
         document.getElementById('btn-strip-apply-orientation')?.addEventListener('click', () => {
             const strip = activeStrip();
             const frame = selectedRegion();
@@ -930,6 +1087,7 @@
             constrainTiltedResize,
             getFrameOrientation,
             normalizeQuarterTurns,
+            drawSelectedFramePreview,
             getActiveFrames: () => activeStrip()?.frames || [],
             setOptions: (value) => {
                 options = value;

@@ -11038,9 +11038,8 @@ fn build_split_strip_children(
                     .clear();
                 reused.pipeline_state.processing_report.analysis_window_rule = 0;
                 reused.geom.crop_rect = crate::app_state::CropRect::default();
-                reused.geom.calibration_points =
-                    Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
-                reused.geom.calibration_confirmed = true;
+                reused.geom.calibration_points = None;
+                reused.geom.calibration_confirmed = false;
                 let dimensions = *source_dimensions
                     .get_or_init(|| strip_source_dimensions(&context.file_path).ok());
                 if let (Some(old_region), Some((source_width, source_height))) =
@@ -11072,8 +11071,8 @@ fn build_split_strip_children(
             params.source_region = Some(region.clone());
             let mut geom = GeometryState::default();
             geom.rotate_90_count = requested_rotation.unwrap_or(0);
-            geom.calibration_confirmed = true;
-            geom.calibration_points = Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+            geom.calibration_confirmed = false;
+            geom.calibration_points = None;
             FilmItem {
                 id,
                 roll_id: context.roll_id.clone(),
@@ -49626,9 +49625,8 @@ mod strip_subframe_regression_tests {
             let entry = state.items.get(&item.id).unwrap();
             let child = read_lock(entry.value());
             let mut expected_geom = GeometryState::default();
-            expected_geom.calibration_confirmed = true;
-            expected_geom.calibration_points =
-                Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+            expected_geom.calibration_confirmed = false;
+            expected_geom.calibration_points = None;
             assert_eq!(child.geom, expected_geom);
             assert_eq!(child.base_color, BaseColor::default());
             assert!(child.params.dust_spots.is_empty());
@@ -50132,11 +50130,8 @@ mod strip_subframe_regression_tests {
             preserved.geom.crop_rect,
             crate::app_state::CropRect::default()
         );
-        assert_eq!(
-            preserved.geom.calibration_points,
-            Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
-        );
-        assert!(preserved.geom.calibration_confirmed);
+        assert_eq!(preserved.geom.calibration_points, None);
+        assert!(!preserved.geom.calibration_confirmed);
         assert_eq!(preserved.base_color.base_r, 101);
         assert_eq!(
             preserved.pipeline_state.processing_report.render_route,
@@ -50519,11 +50514,8 @@ mod strip_subframe_regression_tests {
         assert_eq!(item.geom.angle, 2.5);
         assert_eq!(item.geom.rotate_90_count, 3);
         assert_eq!(item.geom.crop_rect, crate::app_state::CropRect::default());
-        assert_eq!(
-            item.geom.calibration_points,
-            Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
-        );
-        assert!(item.geom.calibration_confirmed);
+        assert_eq!(item.geom.calibration_points, None);
+        assert!(!item.geom.calibration_confirmed);
         assert_eq!(
             item.pipeline_state.processing_report.analysis_window_rule,
             0
@@ -51285,11 +51277,8 @@ mod strip_subframe_regression_tests {
                 thumbnail.width(),
                 thumbnail.height()
             );
-            assert!(item.geom.calibration_confirmed);
-            assert_eq!(
-                item.geom.calibration_points,
-                Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
-            );
+            assert!(!item.geom.calibration_confirmed);
+            assert_eq!(item.geom.calibration_points, None);
         }
 
         let child_id = children[0].id.clone();
@@ -51406,11 +51395,8 @@ mod strip_subframe_regression_tests {
             let entry = state.items.get(&child_id).unwrap();
             let item = read_lock(entry.value());
             assert_eq!(item.geom.rotate_90_count, 1);
-            assert!(item.geom.calibration_confirmed);
-            assert_eq!(
-                item.geom.calibration_points,
-                Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
-            );
+            assert!(!item.geom.calibration_confirmed);
+            assert_eq!(item.geom.calibration_points, None);
             assert_eq!(
                 item.params.dust_spots.len(),
                 1,
@@ -51567,6 +51553,12 @@ mod strip_subframe_regression_tests {
         )
         .unwrap();
         assert_eq!(children.len(), 3);
+        for child in &children {
+            let entry = state.items.get(&child.id).unwrap();
+            let item = read_lock(entry.value());
+            assert!(!item.geom.calibration_confirmed);
+            assert_eq!(item.geom.calibration_points, None);
+        }
         let child_ids = children
             .iter()
             .map(|child| child.id.clone())
@@ -51640,7 +51632,8 @@ mod strip_subframe_regression_tests {
             let entry = state.items.get(&child_ids[0]).unwrap();
             let item = read_lock(entry.value());
             assert_eq!(item.params.dust_spots.len(), 1);
-            assert!(item.geom.calibration_confirmed);
+            assert!(!item.geom.calibration_confirmed);
+            assert_eq!(item.geom.calibration_points, None);
             assert_eq!(item.geom.rotate_90_count, 1);
         }
 

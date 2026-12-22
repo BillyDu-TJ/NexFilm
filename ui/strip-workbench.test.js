@@ -133,6 +133,24 @@ assert.deepEqual(
     ['top', 'left', 'bottom', 'right'],
     'the indicator edge must name the source edge that becomes the top after rotating'
 );
+const orientationStates = [0, 1, 2, 3].map(value =>
+    getFrameOrientation({ rotate_90_count: value })
+);
+assert.deepEqual(
+    orientationStates.map(state => state.badge),
+    ['', '↻90°', '180°', '↺90°'],
+    'each quarter turn must map to its canvas badge'
+);
+assert.deepEqual(
+    orientationStates.map(state => state.stateKey),
+    [
+        'strip.orientation0',
+        'strip.orientationRight90',
+        'strip.orientation180',
+        'strip.orientationLeft90',
+    ],
+    'each quarter turn must map to its orientation state label'
+);
 
 function frameEdgeMidpoint(frame, edge, imageWidth, imageHeight) {
     const radians = (frame.angle_degrees || 0) * Math.PI / 180;
@@ -345,6 +363,14 @@ function createInteractiveWorkbench(cancelMode) {
 async function createOrientationWorkbench() {
     const source = fs.readFileSync(path.join(__dirname, 'strip-workbench.js'), 'utf8');
     const elements = new Map();
+    const preview = {
+        drawImages: 0,
+        rotations: [],
+    };
+    const mainDraw = {
+        strokes: 0,
+        texts: [],
+    };
     const ctx = {
         setTransform() {},
         clearRect() {},
@@ -360,8 +386,31 @@ async function createOrientationWorkbench() {
         closePath() {},
         moveTo() {},
         lineTo() {},
-        stroke() {},
+        stroke() {
+            mainDraw.strokes++;
+        },
         fill() {},
+    };
+    ctx.fillText = text => {
+        mainDraw.texts.push(String(text));
+    };
+    const previewCtx = {
+        setTransform() {},
+        clearRect() {},
+        save() {},
+        restore() {},
+        beginPath() {},
+        rect() {},
+        clip() {},
+        translate() {},
+        scale() {},
+        rotate(angle) {
+            preview.rotations.push(angle);
+        },
+        drawImage() {
+            preview.drawImages++;
+        },
+        strokeRect() {},
     };
     const createElement = () => ({
         style: {},
@@ -397,6 +446,13 @@ async function createOrientationWorkbench() {
                 element.width = 0;
                 element.height = 0;
                 element.getContext = () => ctx;
+            }
+            if (id === 'strip-frame-preview-canvas') {
+                element.clientWidth = 260;
+                element.clientHeight = 120;
+                element.width = 0;
+                element.height = 0;
+                element.getContext = () => previewCtx;
             }
             if (id === 'strip-safe-inset') element.value = '0.015';
             if (id === 'strip-frame-aspect') element.value = '1.5';
@@ -440,13 +496,26 @@ async function createOrientationWorkbench() {
                 ],
             };
         }
-        if (command === 'get_embedded_preview') return '';
+        if (command === 'get_embedded_preview') return 'preview-data';
         if (command === 'split_strip_frame') {
             splitFrames.push(...(args.frames || []));
             return [];
         }
         return {};
     };
+    class MockImage {
+        constructor() {
+            this.naturalWidth = 1200;
+            this.naturalHeight = 600;
+        }
+        set src(value) {
+            this._src = value;
+            this.onload?.();
+        }
+        get src() {
+            return this._src || '';
+        }
+    }
     const window = {
         __TAURI__: { core: { invoke } },
         devicePixelRatio: 1,
@@ -462,7 +531,7 @@ async function createOrientationWorkbench() {
         Array,
         Set,
         Map,
-        Image: class {},
+        Image: MockImage,
         HTMLElement: class {},
     });
     const workbench = window.NexFilmStripWorkbench;
@@ -476,6 +545,8 @@ async function createOrientationWorkbench() {
     const angle = getElementById('strip-frame-angle');
     const ccw = getElementById('btn-strip-rotate-ccw');
     const cw = getElementById('btn-strip-rotate-cw');
+    const reset = getElementById('btn-strip-rotate-reset');
+    const orientationState = getElementById('strip-orientation-state');
     const applyAll = getElementById('btn-strip-apply-orientation');
     const frames = workbench._test.getActiveFrames();
     assert.equal(frames.length, 2);
@@ -483,16 +554,53 @@ async function createOrientationWorkbench() {
     assert.equal(frames[1].angle_degrees, -2.0);
     assert.equal(frames[0].rotate_90_count, 0);
     assert.equal(frames[1].rotate_90_count, 2);
+    assert.equal(reset.disabled, true, 'reset is disabled at 0 degrees');
+    assert.equal(orientationState.textContent, '#1 · strip.orientation0');
+    assert.ok(preview.drawImages > 0, 'selecting a frame draws its local preview');
+    assert.ok(
+        mainDraw.texts.includes('#2 180°'),
+        'rotated frames show their rotation badge on the main canvas'
+    );
+    assert.equal(
+        mainDraw.strokes,
+        0,
+        'the selected 0-degree frame must not draw a direction indicator edge'
+    );
 
     angle.listeners.input[0]({ target: { value: '3.5' } });
     assert.equal(frames[0].angle_degrees, 3.5, 'tilt edit applies to the selected frame');
     assert.equal(frames[1].angle_degrees, -2.0, 'tilt edit must not touch other frames');
 
+    mainDraw.strokes = 0;
+    mainDraw.texts = [];
+    const previewDrawsBeforeRotate = preview.drawImages;
+    preview.rotations = [];
     cw.listeners.click[0]();
     assert.equal(frames[0].rotate_90_count, 1);
     assert.equal(frames[1].rotate_90_count, 2, 'single-frame rotate must not touch other frames');
+    assert.equal(reset.disabled, false, 'reset is enabled after rotating');
+    assert.equal(orientationState.textContent, '#1 · strip.orientationRight90');
+    assert.ok(
+        mainDraw.texts.includes('#1 ↻90°'),
+        'selected rotated frame shows the clockwise badge'
+    );
+    assert.ok(mainDraw.strokes > 0, 'selected rotated frame draws its top-edge highlight');
+    assert.ok(mainDraw.texts.includes('strip.previewTopLabel'));
+    assert.ok(preview.drawImages > previewDrawsBeforeRotate, 'rotation redraws the preview');
+    assert.ok(
+        preview.rotations.some(angleValue => Math.abs(angleValue - Math.PI / 2) < 1e-9),
+        'the preview applies the clockwise quarter turn'
+    );
     ccw.listeners.click[0]();
     assert.equal(frames[0].rotate_90_count, 0, 'counter-clockwise rotation normalizes modulo 4');
+    cw.listeners.click[0]();
+    assert.equal(frames[0].rotate_90_count, 1);
+
+    reset.listeners.click[0]();
+    assert.equal(frames[0].rotate_90_count, 0, 'reset returns the selected frame to 0 degrees');
+    assert.equal(frames[1].rotate_90_count, 2, 'reset must not touch other frames');
+    assert.equal(reset.disabled, true, 'reset is disabled again after returning to 0 degrees');
+    assert.equal(orientationState.textContent, '#1 · strip.orientation0');
     cw.listeners.click[0]();
     assert.equal(frames[0].rotate_90_count, 1);
 

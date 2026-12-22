@@ -2021,13 +2021,22 @@
                             <span id="strip-frame-angle-value" class="strip-workbench-value">0.0°</span>
                         </span>
                     </label>
-                    <div class="strip-workbench-field">
-                        <span data-i18n="strip.orientation">90° Orientation</span>
-                        <div class="strip-workbench-orientation">
-                            <button id="btn-strip-rotate-ccw" type="button" data-i18n="strip.rotateCcw">Rotate 90° CCW (↺)</button>
-                            <button id="btn-strip-rotate-cw" type="button" data-i18n="strip.rotateCw">Rotate 90° CW (↻)</button>
+                    <div class="strip-workbench-field strip-workbench-orientation-panel">
+                        <div class="strip-workbench-orientation-head">
+                            <span data-i18n="strip.orientation">Output Orientation</span>
+                            <span id="strip-orientation-state" class="strip-workbench-orientation-state"></span>
                         </div>
-                        <button id="btn-strip-apply-orientation" type="button" class="strip-workbench-wide-button" data-i18n="strip.applyOrientation">Apply orientation &amp; tilt to all frames in this strip</button>
+                        <div class="strip-workbench-preview">
+                            <canvas id="strip-frame-preview-canvas" data-i18n-aria-label="strip.previewAria" aria-label="Output orientation preview"></canvas>
+                            <div id="strip-orientation-empty" class="strip-workbench-preview-empty" data-i18n="strip.orientationEmpty">No frame selected</div>
+                        </div>
+                        <p class="strip-workbench-preview-hint" data-i18n="strip.orientationHint">Preview of the upright orientation in Develop and TIFF export</p>
+                        <div class="strip-workbench-orientation">
+                            <button id="btn-strip-rotate-ccw" type="button"><span class="strip-workbench-orientation-icon" aria-hidden="true">↺</span><span data-i18n="strip.rotateCcw">Turn Left 90°</span></button>
+                            <button id="btn-strip-rotate-reset" type="button" data-i18n="strip.rotateReset">Reset</button>
+                            <button id="btn-strip-rotate-cw" type="button"><span class="strip-workbench-orientation-icon" aria-hidden="true">↻</span><span data-i18n="strip.rotateCw">Turn Right 90°</span></button>
+                        </div>
+                        <button id="btn-strip-apply-orientation" type="button" class="strip-workbench-wide-button" data-i18n="strip.applyOrientation">Apply orientation &amp; tilt to all frames</button>
                     </div>
                     <label class="strip-workbench-check">
                         <input id="strip-save-tiff" type="checkbox">
