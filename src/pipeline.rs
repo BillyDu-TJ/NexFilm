@@ -332,6 +332,7 @@ mod tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         assert!(anchors.is_fully_anchored());
         let state = PipelineState::capture_corrected(anchors, false);
@@ -399,6 +400,7 @@ mod tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         state.contract = ProcessingContract::RollBaseProPhotoV11;
         let pipeline =

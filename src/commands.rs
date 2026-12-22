@@ -1482,13 +1482,19 @@ fn read_classic_tiff_subdirectory(
     read_classic_tiff_directory_impl(path, 0, Some(ifd_offset))
 }
 
-fn read_uncompressed_tiff_row(
+fn read_uncompressed_tiff_row_slice_with_cursor(
     file: &mut std::fs::File,
     directory: &ClassicTiffDirectory,
     row: u32,
+    roi_x0: u32,
+    roi_width: u32,
     row_bytes: usize,
     file_len: u64,
+    cursor: &mut Option<u64>,
 ) -> Result<Vec<u16>, String> {
+    if roi_width == 0 || roi_x0.saturating_add(roi_width) > directory.width {
+        return Err("TIFF scanline slice lies outside the image width".into());
+    }
     let strip_index = usize::try_from(row / directory.rows_per_strip)
         .map_err(|_| "TIFF strip index overflowed")?;
     let strip_offset = *directory
@@ -1496,7 +1502,7 @@ fn read_uncompressed_tiff_row(
         .get(strip_index)
         .ok_or("TIFF strip offset is missing")?;
     let row_in_strip = u64::from(row % directory.rows_per_strip);
-    let offset = strip_offset
+    let row_offset = strip_offset
         .checked_add(
             row_in_strip
                 .checked_mul(row_bytes as u64)
@@ -1507,32 +1513,54 @@ fn read_uncompressed_tiff_row(
         let strip_end = strip_offset
             .checked_add(*byte_count)
             .ok_or("TIFF strip length overflowed")?;
-        if offset
+        if row_offset
             .checked_add(row_bytes as u64)
             .is_none_or(|end| end > strip_end)
         {
             return Err("TIFF scanline exceeds its strip".into());
         }
     }
+    let samples_per_pixel = usize::from(directory.samples_per_pixel);
+    let bytes_per_sample = usize::from(directory.bits_per_sample[0] / 8);
+    let slice_bytes = usize::try_from(roi_width)
+        .ok()
+        .and_then(|width| width.checked_mul(samples_per_pixel))
+        .and_then(|samples| samples.checked_mul(bytes_per_sample))
+        .ok_or_else(|| "TIFF scanline slice length overflowed".to_string())?;
+    let offset = row_offset
+        .checked_add(
+            u64::try_from(roi_x0)
+                .ok()
+                .and_then(|x0| x0.checked_mul((samples_per_pixel * bytes_per_sample) as u64))
+                .ok_or("TIFF scanline slice offset overflowed")?,
+        )
+        .ok_or("TIFF scanline slice offset overflowed")?;
     if offset
-        .checked_add(row_bytes as u64)
+        .checked_add(slice_bytes as u64)
         .is_none_or(|end| end > file_len)
     {
         return Err(format!(
             "TIFF scanline ends beyond the {file_len}-byte file"
         ));
     }
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|error| format!("Cannot seek to TIFF scanline: {error}"))?;
+    if *cursor != Some(offset) {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|error| format!("Cannot seek to TIFF scanline: {error}"))?;
+    }
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(row_bytes).map_err(|_| {
-        format!("TIFF scanline needs {row_bytes} bytes, which does not fit in memory")
+    bytes.try_reserve_exact(slice_bytes).map_err(|_| {
+        format!("TIFF scanline needs {slice_bytes} bytes, which does not fit in memory")
     })?;
-    bytes.resize(row_bytes, 0);
+    bytes.resize(slice_bytes, 0);
     file.read_exact(&mut bytes)
         .map_err(|error| format!("Cannot read TIFF scanline: {error}"))?;
+    *cursor = Some(offset + slice_bytes as u64);
     let bits = directory.bits_per_sample[0];
-    let sample_count = if bits == 8 { row_bytes } else { row_bytes / 2 };
+    let sample_count = if bits == 8 {
+        slice_bytes
+    } else {
+        slice_bytes / 2
+    };
     let mut samples = Vec::new();
     samples.try_reserve_exact(sample_count).map_err(|_| {
         format!("TIFF scanline needs {sample_count} samples, which does not fit in memory")
@@ -1556,6 +1584,72 @@ fn read_uncompressed_tiff_row(
         }
     }
     Ok(samples)
+}
+
+fn read_uncompressed_tiff_row_with_cursor(
+    file: &mut std::fs::File,
+    directory: &ClassicTiffDirectory,
+    row: u32,
+    row_bytes: usize,
+    file_len: u64,
+    cursor: &mut Option<u64>,
+) -> Result<Vec<u16>, String> {
+    read_uncompressed_tiff_row_slice_with_cursor(
+        file,
+        directory,
+        row,
+        0,
+        directory.width,
+        row_bytes,
+        file_len,
+        cursor,
+    )
+}
+
+fn validate_uncompressed_tiff_stream(
+    path: &str,
+    directory: &ClassicTiffDirectory,
+) -> Result<(bool, usize, usize, usize, u64), String> {
+    validate_uncompressed_tiff_stream_with_orientation(path, directory, false)
+}
+
+fn validate_uncompressed_tiff_stream_with_orientation(
+    path: &str,
+    directory: &ClassicTiffDirectory,
+    allow_rotated: bool,
+) -> Result<(bool, usize, usize, usize, u64), String> {
+    let grayscale = matches!(directory.photometric, 0 | 1) && directory.samples_per_pixel >= 1;
+    let rgb = matches!(directory.photometric, 2 | 34892) && directory.samples_per_pixel >= 3;
+    if directory.compression != 1
+        || !(grayscale || rgb)
+        || directory.planar_configuration != 1
+        || (!allow_rotated && directory.orientation != 1)
+        || directory.strip_offsets.is_empty()
+    {
+        return Err("TIFF is not an uncompressed, top-left, chunky RGB or grayscale image".into());
+    }
+    if directory.bits_per_sample.is_empty()
+        || !directory
+            .bits_per_sample
+            .iter()
+            .all(|bits| *bits == directory.bits_per_sample[0])
+        || !matches!(directory.bits_per_sample[0], 8 | 16)
+    {
+        return Err("TIFF streaming decoder supports uniform 8-bit or 16-bit samples only".into());
+    }
+    let samples = usize::from(directory.samples_per_pixel);
+    let bytes_per_sample = usize::from(directory.bits_per_sample[0] / 8);
+    let row_bytes = usize::try_from(directory.width)
+        .ok()
+        .and_then(|width| width.checked_mul(samples))
+        .and_then(|count| count.checked_mul(bytes_per_sample))
+        .ok_or_else(|| "TIFF scanline length overflowed".to_string())?;
+    // An uncompressed page declares its own geometry, so a wrong or hostile
+    // header can ask for a buffer far larger than the file can possibly hold.
+    // Validate the source rows before allocating, even when the preview target
+    // is tiny and StripByteCounts is absent.
+    let file_len = validate_uncompressed_tiff_layout(path, directory, row_bytes)?;
+    Ok((grayscale, samples, bytes_per_sample, row_bytes, file_len))
 }
 
 /// Prove every source scanline lies inside the file before the decoder
@@ -1624,41 +1718,12 @@ fn decode_uncompressed_tiff_directory_reduced(
     directory: ClassicTiffDirectory,
     target_long_edge: u32,
 ) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
-    let grayscale = matches!(directory.photometric, 0 | 1) && directory.samples_per_pixel >= 1;
-    let rgb = matches!(directory.photometric, 2 | 34892) && directory.samples_per_pixel >= 3;
-    if directory.compression != 1
-        || !(grayscale || rgb)
-        || directory.planar_configuration != 1
-        || directory.orientation != 1
-        || directory.strip_offsets.is_empty()
-    {
-        return Err("TIFF is not an uncompressed, top-left, chunky RGB or grayscale image".into());
-    }
-    if directory.bits_per_sample.is_empty()
-        || !directory
-            .bits_per_sample
-            .iter()
-            .all(|bits| *bits == directory.bits_per_sample[0])
-        || !matches!(directory.bits_per_sample[0], 8 | 16)
-    {
-        return Err("TIFF streaming decoder supports uniform 8-bit or 16-bit samples only".into());
-    }
+    let (grayscale, samples, _bytes_per_sample, row_bytes, file_len) =
+        validate_uncompressed_tiff_stream(path, &directory)?;
     let scale = (target_long_edge.max(1) as f64 / f64::from(directory.width.max(directory.height)))
         .min(1.0);
     let output_width = (f64::from(directory.width) * scale).round().max(1.0) as u32;
     let output_height = (f64::from(directory.height) * scale).round().max(1.0) as u32;
-    let samples = usize::from(directory.samples_per_pixel);
-    let bytes_per_sample = usize::from(directory.bits_per_sample[0] / 8);
-    let row_bytes = usize::try_from(directory.width)
-        .ok()
-        .and_then(|width| width.checked_mul(samples))
-        .and_then(|count| count.checked_mul(bytes_per_sample))
-        .ok_or_else(|| "TIFF scanline length overflowed".to_string())?;
-    // An uncompressed page declares its own geometry, so a wrong or hostile
-    // header can ask for a buffer far larger than the file can possibly hold.
-    // Validate the source rows before allocating, even when the preview target
-    // is tiny and StripByteCounts is absent.
-    let file_len = validate_uncompressed_tiff_layout(path, &directory, row_bytes)?;
     let output_len = usize::try_from(output_width)
         .ok()
         .and_then(|width| usize::try_from(output_height).ok()?.checked_mul(width))
@@ -1673,11 +1738,18 @@ fn decode_uncompressed_tiff_directory_reduced(
     output.resize(output_len, 0u16);
     let mut file =
         std::fs::File::open(path).map_err(|error| format!("Cannot reopen TIFF {path}: {error}"))?;
+    let mut cursor: Option<u64> = None;
 
     if output_width == directory.width && output_height == directory.height {
         for output_y in 0..output_height {
-            let source_row =
-                read_uncompressed_tiff_row(&mut file, &directory, output_y, row_bytes, file_len)?;
+            let source_row = read_uncompressed_tiff_row_with_cursor(
+                &mut file,
+                &directory,
+                output_y,
+                row_bytes,
+                file_len,
+                &mut cursor,
+            )?;
             let output_start =
                 usize::try_from(output_y).unwrap() * usize::try_from(output_width).unwrap() * 3;
             let output_row = &mut output
@@ -1712,6 +1784,7 @@ fn decode_uncompressed_tiff_directory_reduced(
         })
         .collect::<Vec<_>>();
 
+    let mut cached_bottom: Option<(u32, Vec<u16>)> = None;
     for output_y in 0..output_height {
         let source_y = ((f64::from(output_y) + 0.5) * f64::from(directory.height)
             / f64::from(output_height)
@@ -1720,12 +1793,41 @@ fn decode_uncompressed_tiff_directory_reduced(
         let top = source_y.floor() as u32;
         let bottom = (top + 1).min(directory.height - 1);
         let vertical_weight = (source_y - f64::from(top)) as f32;
-        let top_row = read_uncompressed_tiff_row(&mut file, &directory, top, row_bytes, file_len)?;
-        let bottom_row = if bottom == top {
-            top_row.clone()
+        if cached_bottom
+            .as_ref()
+            .is_some_and(|(cached_row, _)| *cached_row != top && *cached_row != bottom)
+        {
+            cached_bottom = None;
+        }
+        let top_row = if matches!(cached_bottom.as_ref(), Some((cached_row, _)) if *cached_row == top)
+        {
+            cached_bottom.take().unwrap().1
         } else {
-            read_uncompressed_tiff_row(&mut file, &directory, bottom, row_bytes, file_len)?
+            read_uncompressed_tiff_row_with_cursor(
+                &mut file,
+                &directory,
+                top,
+                row_bytes,
+                file_len,
+                &mut cursor,
+            )?
         };
+        let bottom_row = if bottom == top {
+            None
+        } else if matches!(cached_bottom.as_ref(), Some((cached_row, _)) if *cached_row == bottom) {
+            Some(cached_bottom.take().unwrap().1)
+        } else {
+            Some(read_uncompressed_tiff_row_with_cursor(
+                &mut file,
+                &directory,
+                bottom,
+                row_bytes,
+                file_len,
+                &mut cursor,
+            )?)
+        };
+        let bottom_slice = bottom_row.as_deref().unwrap_or(top_row.as_slice());
+        let effective_vertical_weight = if bottom == top { 0.0 } else { vertical_weight };
         let row_start =
             usize::try_from(output_y).unwrap() * usize::try_from(output_width).unwrap() * 3;
         let output_row =
@@ -1736,9 +1838,10 @@ fn decode_uncompressed_tiff_directory_reduced(
             if grayscale {
                 let top_value = top_row[left] as f32 * (1.0 - horizontal_weight)
                     + top_row[right] as f32 * horizontal_weight;
-                let bottom_value = bottom_row[left] as f32 * (1.0 - horizontal_weight)
-                    + bottom_row[right] as f32 * horizontal_weight;
-                let value = (top_value * (1.0 - vertical_weight) + bottom_value * vertical_weight)
+                let bottom_value = bottom_slice[left] as f32 * (1.0 - horizontal_weight)
+                    + bottom_slice[right] as f32 * horizontal_weight;
+                let value = (top_value * (1.0 - effective_vertical_weight)
+                    + bottom_value * effective_vertical_weight)
                     .round()
                     .clamp(0.0, 65535.0) as u16;
                 output_row[output_x * 3..output_x * 3 + 3].copy_from_slice(&[value; 3]);
@@ -1746,20 +1849,255 @@ fn decode_uncompressed_tiff_directory_reduced(
                 for channel in 0..3 {
                     let top_value = top_row[left + channel] as f32 * (1.0 - horizontal_weight)
                         + top_row[right + channel] as f32 * horizontal_weight;
-                    let bottom_value = bottom_row[left + channel] as f32
+                    let bottom_value = bottom_slice[left + channel] as f32
                         * (1.0 - horizontal_weight)
-                        + bottom_row[right + channel] as f32 * horizontal_weight;
+                        + bottom_slice[right + channel] as f32 * horizontal_weight;
                     output_row[output_x * 3 + channel] =
-                        (top_value * (1.0 - vertical_weight) + bottom_value * vertical_weight)
+                        (top_value * (1.0 - effective_vertical_weight)
+                            + bottom_value * effective_vertical_weight)
                             .round()
                             .clamp(0.0, 65535.0) as u16;
                 }
             }
         }
+        cached_bottom = Some(match bottom_row {
+            Some(row) => (bottom, row),
+            None => (top, top_row),
+        });
     }
 
     ImageBuffer::from_raw(output_width, output_height, output)
         .ok_or_else(|| "Cannot construct reduced TIFF image".to_string())
+}
+
+fn decode_uncompressed_tiff_directory_region_reduced(
+    path: &str,
+    directory: ClassicTiffDirectory,
+    region: &SourceRegion,
+    target_long_edge: u32,
+) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
+    decode_uncompressed_tiff_directory_region_reduced_impl(
+        path,
+        directory,
+        region,
+        target_long_edge,
+        false,
+    )
+}
+
+fn decode_uncompressed_tiff_directory_region_reduced_impl(
+    path: &str,
+    directory: ClassicTiffDirectory,
+    region: &SourceRegion,
+    target_long_edge: u32,
+    allow_rotated: bool,
+) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
+    let directory = &directory;
+    let (grayscale, samples, _bytes_per_sample, row_bytes, file_len) =
+        validate_uncompressed_tiff_stream_with_orientation(path, directory, allow_rotated)?;
+    let bounds =
+        crate::source_region::region_source_bounds(directory.width, directory.height, region);
+    if bounds.width == 0 || bounds.height == 0 {
+        return Err("Virtual subframe ROI lies outside the TIFF image".to_string());
+    }
+
+    if region.angle_degrees.abs() < 0.0001 {
+        let direct = (|| -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
+            let (output_width, output_height) = crate::source_region::crop_output_size(
+                directory.width,
+                directory.height,
+                region,
+                Some(target_long_edge),
+            );
+            let (native_width, native_height) =
+                crate::source_region::region_pixel_size(directory.width, directory.height, region);
+            let scale_x = native_width as f32 / output_width.max(1) as f32;
+            let scale_y = native_height as f32 / output_height.max(1) as f32;
+            let x_offsets = crate::source_region::box_sample_offsets(scale_x);
+            let y_offsets = crate::source_region::box_sample_offsets(scale_y);
+            let x_taps = (0..output_width)
+                .map(|output_x| {
+                    let mut taps = Vec::with_capacity(x_offsets.len());
+                    for offset in &x_offsets {
+                        let (source_x, _) = crate::source_region::source_position(
+                            output_x as f32 + 0.5 + offset,
+                            0.5,
+                            output_width,
+                            output_height,
+                            directory.width,
+                            directory.height,
+                            region,
+                        );
+                        let position = (source_x.clamp(0.5, directory.width as f32 - 0.5) - 0.5)
+                            .clamp(0.0, directory.width.saturating_sub(1) as f32);
+                        let left = position.floor() as u32;
+                        let right = (left + 1).min(directory.width - 1);
+                        if left < bounds.x0 || right >= bounds.x0 + bounds.width {
+                            return Err(
+                                "TIFF ROI bounds do not cover horizontal samples".to_string()
+                            );
+                        }
+                        taps.push((left, right, position - left as f32));
+                    }
+                    Ok(taps)
+                })
+                .collect::<Result<Vec<Vec<(u32, u32, f32)>>, String>>()?;
+            let output_len = usize::try_from(output_width)
+                .ok()
+                .and_then(|width| usize::try_from(output_height).ok()?.checked_mul(width))
+                .and_then(|pixels| pixels.checked_mul(3))
+                .ok_or_else(|| "Reduced TIFF region buffer size overflowed".to_string())?;
+            let mut output = Vec::new();
+            output.try_reserve_exact(output_len).map_err(|_| {
+                format!("TIFF subframe needs {output_len} samples, which does not fit in memory")
+            })?;
+            output.resize(output_len, 0u16);
+            let mut file = std::fs::File::open(path)
+                .map_err(|error| format!("Cannot reopen TIFF {path}: {error}"))?;
+            let mut cursor: Option<u64> = None;
+            let mut row_cache: std::collections::HashMap<u32, Vec<u16>> =
+                std::collections::HashMap::new();
+            let row_len = output_width as usize * 3;
+            for output_y in 0..output_height {
+                let mut y_taps = Vec::with_capacity(y_offsets.len());
+                for offset in &y_offsets {
+                    let (_, source_y) = crate::source_region::source_position(
+                        0.5,
+                        output_y as f32 + 0.5 + offset,
+                        output_width,
+                        output_height,
+                        directory.width,
+                        directory.height,
+                        region,
+                    );
+                    let position = (source_y.clamp(0.5, directory.height as f32 - 0.5) - 0.5)
+                        .clamp(0.0, directory.height.saturating_sub(1) as f32);
+                    let top = position.floor() as u32;
+                    let bottom = (top + 1).min(directory.height - 1);
+                    if top < bounds.y0 || bottom >= bounds.y0 + bounds.height {
+                        return Err("TIFF ROI bounds do not cover vertical samples".to_string());
+                    }
+                    y_taps.push((top, bottom, position - top as f32));
+                }
+                row_cache.retain(|row, _| {
+                    y_taps
+                        .iter()
+                        .any(|(top, bottom, _)| row == top || row == bottom)
+                });
+                for (top, bottom, _) in &y_taps {
+                    for row in [*top, *bottom] {
+                        if !row_cache.contains_key(&row) {
+                            let samples = read_uncompressed_tiff_row_slice_with_cursor(
+                                &mut file,
+                                directory,
+                                row,
+                                bounds.x0,
+                                bounds.width,
+                                row_bytes,
+                                file_len,
+                                &mut cursor,
+                            )?;
+                            row_cache.insert(row, samples);
+                        }
+                    }
+                }
+                let sample_total = (y_taps.len() * x_offsets.len()) as f32;
+                let output_row =
+                    &mut output[output_y as usize * row_len..(output_y as usize + 1) * row_len];
+                for (output_x, taps) in x_taps.iter().enumerate() {
+                    let mut sums = [0.0f32; 3];
+                    for (top, bottom, vertical_weight) in &y_taps {
+                        let top_row = row_cache
+                            .get(top)
+                            .ok_or_else(|| "missing prefetched TIFF top row".to_string())?;
+                        let bottom_row = row_cache
+                            .get(bottom)
+                            .ok_or_else(|| "missing prefetched TIFF bottom row".to_string())?;
+                        let effective_vertical_weight =
+                            if bottom == top { 0.0 } else { *vertical_weight };
+                        for (left, right, horizontal_weight) in taps {
+                            let left = (*left - bounds.x0) as usize * samples;
+                            let right = (*right - bounds.x0) as usize * samples;
+                            if grayscale {
+                                let top_value = top_row[left] as f32 / 65535.0
+                                    * (1.0 - horizontal_weight)
+                                    + top_row[right] as f32 / 65535.0 * horizontal_weight;
+                                let bottom_value = bottom_row[left] as f32 / 65535.0
+                                    * (1.0 - horizontal_weight)
+                                    + bottom_row[right] as f32 / 65535.0 * horizontal_weight;
+                                let value = top_value * (1.0 - effective_vertical_weight)
+                                    + bottom_value * effective_vertical_weight;
+                                for channel in 0..3 {
+                                    sums[channel] += value;
+                                }
+                            } else {
+                                for channel in 0..3 {
+                                    let top_value = top_row[left + channel] as f32 / 65535.0
+                                        * (1.0 - horizontal_weight)
+                                        + top_row[right + channel] as f32 / 65535.0
+                                            * horizontal_weight;
+                                    let bottom_value = bottom_row[left + channel] as f32 / 65535.0
+                                        * (1.0 - horizontal_weight)
+                                        + bottom_row[right + channel] as f32 / 65535.0
+                                            * horizontal_weight;
+                                    sums[channel] += top_value * (1.0 - effective_vertical_weight)
+                                        + bottom_value * effective_vertical_weight;
+                                }
+                            }
+                        }
+                    }
+                    for channel in 0..3 {
+                        output_row[output_x * 3 + channel] =
+                            ((sums[channel] / sample_total).clamp(0.0, 1.0) * 65535.0).round()
+                                as u16;
+                    }
+                }
+            }
+            ImageBuffer::from_raw(output_width, output_height, output)
+                .ok_or_else(|| "Cannot construct reduced TIFF region image".to_string())
+        })();
+        if let Ok(image) = direct {
+            return Ok(image);
+        }
+    }
+
+    let mut roi = ImageBuffer::<Rgb<u16>, Vec<u16>>::new(bounds.width, bounds.height);
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("Cannot reopen TIFF {path}: {error}"))?;
+    let mut cursor: Option<u64> = None;
+    let row_len = bounds.width as usize * 3;
+    for local_y in 0..bounds.height {
+        let source_row = bounds.y0 + local_y;
+        let slice = read_uncompressed_tiff_row_slice_with_cursor(
+            &mut file,
+            directory,
+            source_row,
+            bounds.x0,
+            bounds.width,
+            row_bytes,
+            file_len,
+            &mut cursor,
+        )?;
+        let row = &mut roi.as_mut()[local_y as usize * row_len..(local_y as usize + 1) * row_len];
+        if grayscale {
+            row.par_chunks_exact_mut(3)
+                .zip(slice.par_chunks_exact(samples))
+                .for_each(|(target, source)| target.copy_from_slice(&[source[0]; 3]));
+        } else {
+            row.par_chunks_exact_mut(3)
+                .zip(slice.par_chunks_exact(samples))
+                .for_each(|(target, source)| target.copy_from_slice(&source[..3]));
+        }
+    }
+    Ok(crate::source_region::crop_u16_from_roi(
+        &roi,
+        bounds.x0,
+        bounds.y0,
+        directory.width,
+        directory.height,
+        region,
+        Some(target_long_edge),
+    ))
 }
 
 fn decode_uncompressed_tiff_reduced(
@@ -1768,6 +2106,15 @@ fn decode_uncompressed_tiff_reduced(
 ) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
     let directory = read_classic_tiff_directory(path, 0)?;
     decode_uncompressed_tiff_directory_reduced(path, directory, target_long_edge)
+}
+
+fn uncompressed_tiff_roi_stream_directory(path: &str) -> Option<ClassicTiffDirectory> {
+    if is_dng_extension(path) || !(is_tiff_extension(path) || is_scanner_fff_tiff(path)) {
+        return None;
+    }
+    let directory = read_classic_tiff_directory(path, 0).ok()?;
+    validate_uncompressed_tiff_stream(path, &directory).ok()?;
+    Some(directory)
 }
 
 const DEFAULT_TIFF_DECODE_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
@@ -2290,9 +2637,38 @@ fn decode_scanner_fff_prophoto_estimate(
     path: &str,
     target_long_edge: u32,
     profile: Option<&crate::scanner_profile::ScannerInputProfile>,
+    region: Option<&SourceRegion>,
 ) -> Result<ImageBuffer<Rgb<f32>, Vec<f32>>, String> {
-    let encoded = decode_uncompressed_tiff_reduced(path, target_long_edge)
-        .or_else(|_| decode_scanner_fff_tiff_page(path, 0))?;
+    let encoded = if let Some(region) = region {
+        let roi_attempt = read_classic_tiff_directory(path, 0).and_then(|directory| {
+            decode_uncompressed_tiff_directory_region_reduced(
+                path,
+                directory,
+                region,
+                target_long_edge,
+            )
+        });
+        match roi_attempt {
+            Ok(image) => image,
+            Err(_) => {
+                let parent = decode_uncompressed_tiff_reduced(path, u32::MAX)
+                    .or_else(|_| decode_scanner_fff_tiff_page(path, 0))?;
+                let (width, height) = parent.dimensions();
+                crate::source_region::crop_u16_from_roi(
+                    &parent,
+                    0,
+                    0,
+                    width,
+                    height,
+                    region,
+                    Some(target_long_edge),
+                )
+            }
+        }
+    } else {
+        decode_uncompressed_tiff_reduced(path, target_long_edge)
+            .or_else(|_| decode_scanner_fff_tiff_page(path, 0))?
+    };
     let input = scanner_fff_container_input(path).unwrap_or(ScannerFffInput::DOCUMENTED_DEFAULT);
     let working_space = if profile.is_some() {
         ColorSpaceId::SRgb
@@ -2378,6 +2754,22 @@ fn clear_film_border_cache_for_file(state: &EngineState, roll_id: &str, file_pat
     state
         .film_border_cache
         .retain(|key, _| !key.starts_with(&prefix));
+}
+
+/// Geometry is stored per frame id. A virtual subframe therefore clears only
+/// its own oriented border cache entries, leaving every sibling on the same
+/// source file intact.
+fn clear_film_border_cache_for_frame(
+    state: &EngineState,
+    roll_id: &str,
+    file_path: &str,
+    frame_id: &str,
+) {
+    let prefix = film_border_cache_prefix(roll_id, file_path);
+    let marker = format!("::frame:{frame_id}::");
+    state.film_border_cache.retain(|key, _| {
+        !(key.starts_with(&prefix) && (key.contains(&marker) || !key.contains("::frame:")))
+    });
 }
 
 fn is_direct_image_extension(path: &str) -> bool {
@@ -2770,7 +3162,7 @@ fn extract_tiff_jpeg_preview_base64(path: &str, max_edge: u32) -> Option<String>
 }
 
 fn decode_fff_fallback_preview_base64(path: &str, max_edge: u32) -> Option<String> {
-    let image = decode_reduced_tiff_for_working_space(path, max_edge).ok()?;
+    let image = decode_reduced_tiff_for_working_space(path, max_edge, None).ok()?;
     encode_stretched_preview_jpeg_base64(image::DynamicImage::ImageRgb16(image), max_edge, 86)
 }
 
@@ -5969,6 +6361,78 @@ fn preview_proxy_decode_mode(path: &str, target_long_edge: u32) -> DecodeMode {
     }
 }
 
+fn preview_proxy_decode_mode_for_region(
+    path: &str,
+    target_long_edge: u32,
+    region: Option<&SourceRegion>,
+) -> DecodeMode {
+    let Some(region) = region else {
+        return preview_proxy_decode_mode(path, target_long_edge);
+    };
+    if is_raw_extension(path)
+        && !is_scanner_fff_tiff(path)
+        && !is_dng_extension(path)
+        && !is_tiff_extension(path)
+    {
+        if let Ok((width, height)) = crate::raw_backend::raw_dimensions(path) {
+            let half_width = (width / 2).max(1);
+            let half_height = (height / 2).max(1);
+            let (subframe_width, subframe_height) =
+                crate::source_region::region_pixel_size(half_width, half_height, region);
+            return if subframe_width.max(subframe_height) >= target_long_edge {
+                DecodeMode::DevelopProxy
+            } else {
+                DecodeMode::ExportFull
+            };
+        }
+    }
+    DecodeMode::ExportFull
+}
+
+fn source_image_dimensions(path: &str) -> Option<(u32, u32)> {
+    if is_dng_extension(path) {
+        if let Some(directory) = dng_linear_raw_directory(path) {
+            let (_, _, width, height) =
+                linear_raw_crop_rect(&directory, directory.width, directory.height);
+            return Some(if matches!(directory.orientation, 5..=8) {
+                (height, width)
+            } else {
+                (width, height)
+            });
+        }
+        return crate::raw_backend::raw_dimensions(path).ok();
+    }
+    if is_raw_extension(path) && !is_scanner_fff_tiff(path) {
+        return crate::raw_backend::raw_dimensions(path).ok();
+    }
+    if is_tiff_extension(path) || is_scanner_fff_tiff(path) {
+        if let Ok(directory) = read_classic_tiff_directory(path, 0) {
+            return Some(if matches!(directory.orientation, 5..=8) {
+                (directory.height, directory.width)
+            } else {
+                (directory.width, directory.height)
+            });
+        }
+    }
+    image::image_dimensions(path).ok()
+}
+
+fn native_subframe_long_edge(path: &str, region: &SourceRegion) -> Option<u32> {
+    let (source_width, source_height) = source_image_dimensions(path)?;
+    let (subframe_width, subframe_height) =
+        crate::source_region::region_pixel_size(source_width, source_height, region);
+    Some(subframe_width.max(subframe_height).max(1))
+}
+
+impl DecodeMode {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::DevelopProxy => "develop_proxy",
+            Self::ExportFull => "export_full",
+        }
+    }
+}
+
 #[cfg(test)]
 mod preview_proxy_policy_tests {
     use super::*;
@@ -6042,9 +6506,44 @@ fn convert_encoded_u16_image_for_working_space(
 fn decode_reduced_tiff_for_working_space(
     path: &str,
     target_long_edge: u32,
+    region: Option<&SourceRegion>,
+) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
+    let image = if let Some(region) = region {
+        let roi_attempt = read_classic_tiff_directory(path, 0).and_then(|directory| {
+            decode_uncompressed_tiff_directory_region_reduced(
+                path,
+                directory,
+                region,
+                target_long_edge,
+            )
+        });
+        match roi_attempt {
+            Ok(image) => image,
+            Err(_) => {
+                let parent = decode_uncompressed_tiff_reduced(path, u32::MAX)?;
+                let (width, height) = parent.dimensions();
+                crate::source_region::crop_u16_from_roi(
+                    &parent,
+                    0,
+                    0,
+                    width,
+                    height,
+                    region,
+                    Some(target_long_edge),
+                )
+            }
+        }
+    } else {
+        decode_uncompressed_tiff_reduced(path, target_long_edge)?
+    };
+    finalize_reduced_tiff_for_working_space(path, image)
+}
+
+fn finalize_reduced_tiff_for_working_space(
+    path: &str,
+    image: ImageBuffer<Rgb<u16>, Vec<u16>>,
 ) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
     let requested_profile = DENSITY_CAPTURE_PROFILE;
-    let image = decode_uncompressed_tiff_reduced(path, target_long_edge)?;
     if is_scanner_fff_tiff(path) {
         let input =
             scanner_fff_container_input(path).unwrap_or(ScannerFffInput::DOCUMENTED_DEFAULT);
@@ -6073,7 +6572,7 @@ fn decode_tiff_for_smart_auto(
     // into a hard import failure. Such a file is read as sRGB (see
     // `decode_reduced_tiff_for_working_space`) and flagged as an estimated
     // input domain through `tiff_smart_auto_input_is_estimated`.
-    decode_reduced_tiff_for_working_space(path, target_long_edge)
+    decode_reduced_tiff_for_working_space(path, target_long_edge, None)
 }
 
 /// True when a TIFF has to be read as an estimated sRGB input because it packs
@@ -7052,7 +7551,44 @@ fn decode_direct_rgb_encoded_f32(
     path: &str,
     target_long_edge: u32,
     mode: DecodeMode,
+    region: Option<&SourceRegion>,
 ) -> Result<ImageBuffer<Rgb<f32>, Vec<f32>>, String> {
+    if let Some(region) = region {
+        if is_tiff_extension(path) {
+            let roi_attempt = read_classic_tiff_directory(path, 0).and_then(|directory| {
+                decode_uncompressed_tiff_directory_region_reduced(
+                    path,
+                    directory,
+                    region,
+                    target_long_edge,
+                )
+            });
+            if let Ok(encoded) = roi_attempt {
+                let mut rgb =
+                    ImageBuffer::<Rgb<f32>, Vec<f32>>::new(encoded.width(), encoded.height());
+                rgb.as_mut()
+                    .par_chunks_exact_mut(3)
+                    .zip(encoded.as_raw().par_chunks_exact(3))
+                    .for_each(|(target, source)| {
+                        for channel in 0..3 {
+                            target[channel] = f32::from(source[channel]) / 65535.0;
+                        }
+                    });
+                return Ok(rgb);
+            }
+        }
+        let parent = decode_direct_rgb_encoded_f32(path, u32::MAX, DecodeMode::ExportFull, None)?;
+        let (width, height) = parent.dimensions();
+        return Ok(crate::source_region::crop_f32_from_roi(
+            &parent,
+            0,
+            0,
+            width,
+            height,
+            region,
+            Some(target_long_edge),
+        ));
+    }
     let target_long_edge = if mode == DecodeMode::DevelopProxy {
         target_long_edge.min(MAX_PREVIEW_PROXY_LONG_EDGE)
     } else {
@@ -7080,15 +7616,25 @@ fn direct_rgb_icc_transform(path: &str, target: ColorSpaceId) -> Option<IccRgbTr
 /// formats fall back to the generic decoder. The samples are linearised in
 /// their declared source domain and mapped straight to ProPhoto, intentionally
 /// bypassing the clamping linear-sRGB u16 transport.
+#[cfg(test)]
 fn decode_direct_rgb_prophoto_estimate(
     path: &str,
     target_long_edge: u32,
     mode: DecodeMode,
 ) -> Result<ImageBuffer<Rgb<f32>, Vec<f32>>, String> {
+    decode_direct_rgb_prophoto_estimate_with_region(path, target_long_edge, mode, None)
+}
+
+fn decode_direct_rgb_prophoto_estimate_with_region(
+    path: &str,
+    target_long_edge: u32,
+    mode: DecodeMode,
+    region: Option<&SourceRegion>,
+) -> Result<ImageBuffer<Rgb<f32>, Vec<f32>>, String> {
     if is_scanner_fff_tiff(path) {
         return Err("scanner_fff_uses_scanner_linear_path".to_string());
     }
-    let mut estimate = decode_direct_rgb_encoded_f32(path, target_long_edge, mode)?;
+    let mut estimate = decode_direct_rgb_encoded_f32(path, target_long_edge, mode, region)?;
     let (source_profile, linear_transfer) = resolve_direct_encoded_space(path);
     if let Some(transform) = direct_rgb_icc_transform(path, ColorSpaceId::ProPhotoRgb) {
         transform.apply_encoded_rgb(estimate.as_mut())?;
@@ -7694,6 +8240,28 @@ fn decode_image_buffer(
     Ok(converted)
 }
 
+fn decode_image_buffer_for_region(
+    path: &str,
+    mode: DecodeMode,
+    target_long_edge: u32,
+    region: Option<&SourceRegion>,
+) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, String> {
+    if let Some(region) = region {
+        let parent = decode_image_buffer(path, DecodeMode::ExportFull)?;
+        let (width, height) = parent.dimensions();
+        return Ok(crate::source_region::crop_u16_from_roi(
+            &parent,
+            0,
+            0,
+            width,
+            height,
+            region,
+            Some(target_long_edge),
+        ));
+    }
+    decode_image_buffer(path, mode)
+}
+
 /// Long-edge target for a decode mode: the Develop transport stays inside the
 /// proxy contract, while an export reads the frame at its own resolution.
 fn estimate_target_long_edge(mode: DecodeMode) -> u32 {
@@ -7898,8 +8466,9 @@ fn decode_direct_rgb_linear_srgb_f32(
     path: &str,
     target_long_edge: u32,
     mode: DecodeMode,
+    region: Option<&SourceRegion>,
 ) -> Result<ImageBuffer<Rgb<f32>, Vec<f32>>, String> {
-    let mut linear = decode_direct_rgb_encoded_f32(path, target_long_edge, mode)?;
+    let mut linear = decode_direct_rgb_encoded_f32(path, target_long_edge, mode, region)?;
     let (source_profile, linear_transfer) = resolve_direct_encoded_space(path);
     if let Some(transform) = direct_rgb_icc_transform(path, ColorSpaceId::SRgb) {
         transform.apply_encoded_rgb(linear.as_mut())?;
@@ -7947,13 +8516,31 @@ fn decode_modern_input(
     target_long_edge: u32,
     suppress_chroma_noise: bool,
 ) -> Result<ModernDecodedInput, String> {
+    decode_modern_input_with_region(
+        path,
+        mode,
+        profile,
+        target_long_edge,
+        suppress_chroma_noise,
+        None,
+    )
+}
+
+fn decode_modern_input_with_region(
+    path: &str,
+    mode: DecodeMode,
+    profile: Option<&crate::scanner_profile::ScannerInputProfile>,
+    target_long_edge: u32,
+    suppress_chroma_noise: bool,
+    region: Option<&SourceRegion>,
+) -> Result<ModernDecodedInput, String> {
     let working_basis = smart_auto_working_basis(path);
     let input_domain = resolve_input_domain(path, profile);
     let dng_kind = is_dng_extension(path).then(|| dng_sample_kind(path));
 
     if is_scanner_fff_tiff(path) {
         return Ok(ModernDecodedInput {
-            image: decode_scanner_fff_prophoto_estimate(path, target_long_edge, profile)?,
+            image: decode_scanner_fff_prophoto_estimate(path, target_long_edge, profile, region)?,
             working_basis,
             input_domain,
             camera_to_display: None,
@@ -7961,8 +8548,23 @@ fn decode_modern_input(
     }
 
     if dng_kind == Some(DngSampleKind::LinearRaw) {
+        let image = if let Some(region) = region {
+            let parent = decode_linear_raw_dng_prophoto_estimate(path, u32::MAX)?;
+            let (width, height) = parent.dimensions();
+            crate::source_region::crop_f32_from_roi(
+                &parent,
+                0,
+                0,
+                width,
+                height,
+                region,
+                Some(target_long_edge),
+            )
+        } else {
+            decode_linear_raw_dng_prophoto_estimate(path, target_long_edge)?
+        };
         return Ok(ModernDecodedInput {
-            image: decode_linear_raw_dng_prophoto_estimate(path, target_long_edge)?,
+            image,
             working_basis,
             input_domain,
             camera_to_display: None,
@@ -7975,7 +8577,20 @@ fn decode_modern_input(
             mode,
             crate::raw_backend::WhiteBalancePolicy::NormalizedAsShot,
         )?;
-        estimate = fit_linear_transmission_long_edge(estimate, target_long_edge);
+        if let Some(region) = region {
+            let (width, height) = estimate.dimensions();
+            estimate = crate::source_region::crop_f32_from_roi(
+                &estimate,
+                0,
+                0,
+                width,
+                height,
+                region,
+                Some(target_long_edge),
+            );
+        } else {
+            estimate = fit_linear_transmission_long_edge(estimate, target_long_edge);
+        }
         if suppress_chroma_noise {
             suppress_raw_density_chroma_noise(&mut estimate);
         }
@@ -7988,7 +8603,7 @@ fn decode_modern_input(
     }
 
     if let Some(profile) = profile {
-        let linear_srgb = decode_direct_rgb_linear_srgb_f32(path, target_long_edge, mode)?;
+        let linear_srgb = decode_direct_rgb_linear_srgb_f32(path, target_long_edge, mode, region)?;
         return Ok(ModernDecodedInput {
             image: apply_bound_scanner_profile_to_prophoto(profile, linear_srgb)?,
             working_basis,
@@ -7998,7 +8613,12 @@ fn decode_modern_input(
     }
 
     Ok(ModernDecodedInput {
-        image: decode_direct_rgb_prophoto_estimate(path, target_long_edge, mode)?,
+        image: decode_direct_rgb_prophoto_estimate_with_region(
+            path,
+            target_long_edge,
+            mode,
+            region,
+        )?,
         working_basis,
         input_domain,
         camera_to_display: None,
@@ -8013,15 +8633,17 @@ fn decode_scanner_profiled_estimate_with_matrix(
     profile: Option<&crate::scanner_profile::ScannerInputProfile>,
     target_long_edge: u32,
 ) -> Result<(ImageBuffer<Rgb<f32>, Vec<f32>>, Option<[f32; 9]>), String> {
-    decode_scanner_profiled_estimate_with_matrix_options(
+    decode_scanner_profiled_estimate_with_matrix_for_region(
         path,
         mode,
         profile,
         target_long_edge,
         true,
+        None,
     )
 }
 
+#[cfg(test)]
 fn decode_scanner_profiled_estimate_with_matrix_options(
     path: &str,
     mode: DecodeMode,
@@ -8029,9 +8651,33 @@ fn decode_scanner_profiled_estimate_with_matrix_options(
     target_long_edge: u32,
     suppress_chroma_noise: bool,
 ) -> Result<(ImageBuffer<Rgb<f32>, Vec<f32>>, Option<[f32; 9]>), String> {
+    decode_scanner_profiled_estimate_with_matrix_for_region(
+        path,
+        mode,
+        profile,
+        target_long_edge,
+        suppress_chroma_noise,
+        None,
+    )
+}
+
+fn decode_scanner_profiled_estimate_with_matrix_for_region(
+    path: &str,
+    mode: DecodeMode,
+    profile: Option<&crate::scanner_profile::ScannerInputProfile>,
+    target_long_edge: u32,
+    suppress_chroma_noise: bool,
+    region: Option<&SourceRegion>,
+) -> Result<(ImageBuffer<Rgb<f32>, Vec<f32>>, Option<[f32; 9]>), String> {
     let profile = profile.filter(|_| !is_dng_extension(path));
-    let decoded =
-        decode_modern_input(path, mode, profile, target_long_edge, suppress_chroma_noise)?;
+    let decoded = decode_modern_input_with_region(
+        path,
+        mode,
+        profile,
+        target_long_edge,
+        suppress_chroma_noise,
+        region,
+    )?;
     Ok((decoded.image, decoded.camera_to_display))
 }
 
@@ -8132,6 +8778,7 @@ pub async fn analyze_roll_density_references(
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         })
     })
     .await
@@ -8451,7 +9098,7 @@ fn decode_export_source(path: &str) -> Result<ImageBuffer<Rgb<u16>, Vec<u16>>, S
             .or_else(|_| decode_image_buffer(path, DecodeMode::ExportFull));
     }
     if is_tiff_extension(path) || is_scanner_fff_tiff(path) {
-        return decode_reduced_tiff_for_working_space(path, u32::MAX)
+        return decode_reduced_tiff_for_working_space(path, u32::MAX, None)
             .or_else(|_| decode_image_buffer(path, DecodeMode::ExportFull));
     }
     decode_image_buffer(path, DecodeMode::ExportFull)
@@ -9478,6 +10125,7 @@ fn filmstrip_item(item: &FilmItem) -> FilmstripItem {
         roll_id: item.roll_id.clone(),
         file_path: item.file_path.clone(),
         source_region: item.params.source_region.clone(),
+        rotate_90_count: item.geom.rotate_90_count.rem_euclid(4),
         film_polarity: item.params.film_polarity,
         inversion_enabled: item.params.inversion_enabled,
         thumbnail_base64: item.preferred_thumbnail().to_string(),
@@ -9637,6 +10285,7 @@ pub async fn get_roll_filmstrip(
                 roll_id: roll_id.clone(),
                 file_path: path.clone(),
                 source_region: None,
+                rotate_90_count: 0,
                 film_polarity: roll.film_polarity,
                 inversion_enabled: false,
                 thumbnail_base64: if std::fs::File::open(path).is_ok() {
@@ -9656,7 +10305,7 @@ pub async fn get_roll_filmstrip(
     Ok(strip)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct StripFrameView {
     pub x: f32,
     pub y: f32,
@@ -9664,6 +10313,30 @@ pub struct StripFrameView {
     pub height: f32,
     pub angle_degrees: f32,
     pub frame_index: u32,
+    #[serde(default)]
+    pub existing_frame_id: Option<String>,
+    #[serde(default)]
+    pub rotate_90_count: i32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SplitStripFrameInput {
+    #[serde(flatten)]
+    pub region: SourceRegion,
+    #[serde(default)]
+    pub existing_frame_id: Option<String>,
+    #[serde(default)]
+    pub rotate_90_count: Option<i32>,
+}
+
+impl From<SourceRegion> for SplitStripFrameInput {
+    fn from(region: SourceRegion) -> Self {
+        Self {
+            region,
+            existing_frame_id: None,
+            rotate_90_count: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -9719,6 +10392,29 @@ fn existing_strip_children(state: &EngineState, parent_id: &str) -> Vec<String> 
         .collect::<Vec<_>>();
     children.sort_by_key(|(index, _)| *index);
     children.into_iter().map(|(_, id)| id).collect()
+}
+
+fn existing_strip_frame_views(state: &EngineState, parent_id: &str) -> Vec<StripFrameView> {
+    let mut frames = existing_strip_children(state, parent_id)
+        .into_iter()
+        .filter_map(|child_id| {
+            let entry = state.items.get(&child_id)?;
+            let item = read_lock(entry.value());
+            let region = item.params.source_region.clone()?;
+            Some(StripFrameView {
+                x: region.x,
+                y: region.y,
+                width: region.width,
+                height: region.height,
+                angle_degrees: region.angle_degrees,
+                frame_index: region.frame_index.unwrap_or(0),
+                existing_frame_id: Some(child_id),
+                rotate_90_count: item.geom.rotate_90_count.rem_euclid(4),
+            })
+        })
+        .collect::<Vec<_>>();
+    frames.sort_by_key(|frame| frame.frame_index);
+    frames
 }
 
 fn replace_roll_strip_group(
@@ -9825,26 +10521,7 @@ pub async fn detect_strip_frames(
         .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
     let gate_aspect = crate::strip_split::format_gate_aspect(&roll_format);
     if use_existing.unwrap_or(false) {
-        let mut frames = {
-            let children = existing_strip_children(&state, &parent_id);
-            children
-                .into_iter()
-                .filter_map(|child_id| {
-                    let entry = state.items.get(&child_id)?;
-                    let item = read_lock(entry.value());
-                    let region = item.params.source_region.clone()?;
-                    Some(StripFrameView {
-                        x: region.x,
-                        y: region.y,
-                        width: region.width,
-                        height: region.height,
-                        angle_degrees: region.angle_degrees,
-                        frame_index: region.frame_index.unwrap_or(0),
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
-        frames.sort_by_key(|frame| frame.frame_index);
+        let frames = existing_strip_frame_views(&state, &parent_id);
         if !frames.is_empty() {
             let dimensions_path = file_path.clone();
             let (source_width, source_height) =
@@ -9901,6 +10578,8 @@ pub async fn detect_strip_frames(
             height: frame.height,
             angle_degrees: frame.angle_degrees,
             frame_index: index as u32 + 1,
+            existing_frame_id: None,
+            rotate_90_count: 0,
         })
         .collect();
     Ok(StripDetectionView {
@@ -9976,6 +10655,15 @@ fn source_region_iou(left: &SourceRegion, right: &SourceRegion) -> f32 {
     }
 }
 
+fn source_region_geometry_changed(old_region: &SourceRegion, new_region: &SourceRegion) -> bool {
+    const EPSILON: f32 = 1.0e-4;
+    (old_region.x - new_region.x).abs() >= EPSILON
+        || (old_region.y - new_region.y).abs() >= EPSILON
+        || (old_region.width - new_region.width).abs() >= EPSILON
+        || (old_region.height - new_region.height).abs() >= EPSILON
+        || (old_region.angle_degrees - new_region.angle_degrees).abs() >= EPSILON
+}
+
 struct SplitStripContext {
     parent_id: String,
     parent_entry: Arc<RwLock<FilmItem>>,
@@ -10002,8 +10690,8 @@ struct SplitStripCommit {
 fn prepare_split_strip_frame(
     state: &EngineState,
     frame_id: &str,
-    frames: Vec<SourceRegion>,
-) -> Result<(SplitStripContext, Vec<SourceRegion>), String> {
+    frames: Vec<SplitStripFrameInput>,
+) -> Result<(SplitStripContext, Vec<SplitStripFrameInput>), String> {
     if frames.is_empty() {
         return Err("At least one subframe is required.".to_string());
     }
@@ -10066,9 +10754,184 @@ fn prepare_split_strip_frame(
     ))
 }
 
+const SUBFRAME_THUMBNAIL_LONG_EDGE: u32 = 1024;
+const SUBFRAME_PREVIEW_FALLBACK_MIN_EDGE: u32 = 512;
+const SUBFRAME_THUMBNAIL_QUALITY: u8 = 85;
+
+fn rotate_rgb16_by_exif_orientation(
+    image: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+    orientation: u16,
+) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+    if !matches!(orientation, 3 | 6 | 8) {
+        return image.clone();
+    }
+    let (width, height) = image.dimensions();
+    let (output_width, output_height) = if orientation != 3 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut output = ImageBuffer::<Rgb<u16>, Vec<u16>>::new(output_width, output_height);
+    for y in 0..height {
+        for x in 0..width {
+            let (target_x, target_y) = match orientation {
+                3 => (width - 1 - x, height - 1 - y),
+                6 => (height - 1 - y, x),
+                8 => (y, width - 1 - x),
+                _ => (x, y),
+            };
+            output.put_pixel(target_x, target_y, *image.get_pixel(x, y));
+        }
+    }
+    output
+}
+
+fn encode_subframe_thumbnail_from_u16(
+    raw_oriented: ImageBuffer<Rgb<u16>, Vec<u16>>,
+) -> Option<String> {
+    encode_stretched_preview_jpeg_base64(
+        image::DynamicImage::ImageRgb16(raw_oriented),
+        SUBFRAME_THUMBNAIL_LONG_EDGE,
+        SUBFRAME_THUMBNAIL_QUALITY,
+    )
+}
+
+fn build_split_subframe_thumbnails(
+    file_path: &str,
+    parent_thumbnail: &str,
+    orientation: u16,
+    frames: &[SourceRegion],
+) -> Vec<String> {
+    let fallback = || vec![FALLBACK_THUMB.to_string(); frames.len()];
+    if frames.is_empty() {
+        return Vec::new();
+    }
+
+    // Uncompressed TIFF/FFF scans can be decoded once per subframe directly
+    // from the needed ROI rows without loading the full strip.
+    if uncompressed_tiff_roi_stream_directory(file_path).is_some() {
+        let mut thumbnails = Vec::with_capacity(frames.len());
+        let mut all_decoded = true;
+        for region in frames {
+            let thumbnail = decode_reduced_tiff_for_working_space(
+                file_path,
+                SUBFRAME_THUMBNAIL_LONG_EDGE,
+                Some(region),
+            )
+            .ok()
+            .and_then(encode_subframe_thumbnail_from_u16);
+            match thumbnail {
+                Some(thumbnail) => thumbnails.push(thumbnail),
+                None => {
+                    all_decoded = false;
+                    break;
+                }
+            }
+        }
+        if all_decoded {
+            return thumbnails;
+        }
+    }
+
+    // One high-resolution parent preview is enough when every cropped child
+    // remains at least 512 px on its long edge.
+    if let Some(upright_preview) = decode_base64_image(parent_thumbnail)
+        .map(|image| image.to_rgb8())
+        .map(|image| rotate_rgb_by_exif_orientation(&image, orientation))
+    {
+        let (preview_width, preview_height) = upright_preview.dimensions();
+        let preview_is_enough = frames.iter().all(|region| {
+            let (width, height) =
+                crate::source_region::region_pixel_size(preview_width, preview_height, region);
+            width.max(height) >= SUBFRAME_PREVIEW_FALLBACK_MIN_EDGE
+        });
+        if preview_is_enough {
+            let mut thumbnails = Vec::with_capacity(frames.len());
+            let mut all_encoded = true;
+            for region in frames {
+                let cropped_upright = crate::source_region::crop_rgb8_from_roi(
+                    &upright_preview,
+                    0,
+                    0,
+                    preview_width,
+                    preview_height,
+                    region,
+                    Some(SUBFRAME_THUMBNAIL_LONG_EDGE),
+                );
+                let raw_child = if matches!(orientation, 3 | 6 | 8) {
+                    rotate_rgb_by_exif_orientation(
+                        &cropped_upright,
+                        inverse_exif_orientation(orientation),
+                    )
+                } else {
+                    cropped_upright
+                };
+                match encode_preview_jpeg_base64(
+                    image::DynamicImage::ImageRgb8(raw_child),
+                    SUBFRAME_THUMBNAIL_LONG_EDGE,
+                    SUBFRAME_THUMBNAIL_QUALITY,
+                ) {
+                    Some(thumbnail) => thumbnails.push(thumbnail),
+                    None => {
+                        all_encoded = false;
+                        break;
+                    }
+                }
+            }
+            if all_encoded {
+                return thumbnails;
+            }
+        }
+    }
+
+    // Fall back to one linear parent decode (half-size for camera RAW) and
+    // crop every sibling subframe in memory from that single parent.
+    let parent_u16 = if is_tiff_extension(file_path) || is_scanner_fff_tiff(file_path) {
+        decode_reduced_tiff_for_working_space(file_path, u32::MAX, None)
+            .ok()
+            .or_else(|| decode_image_buffer(file_path, DecodeMode::DevelopProxy).ok())
+    } else {
+        decode_image_buffer(file_path, DecodeMode::DevelopProxy).ok()
+    };
+    let Some(parent_u16) = parent_u16 else {
+        return fallback();
+    };
+    let parent_upright = if is_scanner_fff_tiff(file_path) && matches!(orientation, 3 | 6 | 8) {
+        rotate_rgb16_by_exif_orientation(&parent_u16, orientation)
+    } else {
+        parent_u16
+    };
+    let (parent_width, parent_height) = parent_upright.dimensions();
+    let mut thumbnails = Vec::with_capacity(frames.len());
+    for region in frames {
+        let cropped_upright = crate::source_region::crop_u16_from_roi(
+            &parent_upright,
+            0,
+            0,
+            parent_width,
+            parent_height,
+            region,
+            Some(SUBFRAME_THUMBNAIL_LONG_EDGE),
+        );
+        let raw_child = if matches!(orientation, 3 | 6 | 8) {
+            rotate_rgb16_by_exif_orientation(
+                &cropped_upright,
+                inverse_exif_orientation(orientation),
+            )
+        } else {
+            cropped_upright
+        };
+        thumbnails.push(
+            encode_subframe_thumbnail_from_u16(raw_child)
+                .unwrap_or_else(|| FALLBACK_THUMB.to_string()),
+        );
+    }
+    thumbnails
+}
+
 fn build_split_strip_children(
     context: &SplitStripContext,
-    frames: Vec<SourceRegion>,
+    frames: Vec<SplitStripFrameInput>,
 ) -> Result<(Vec<FilmItem>, Vec<String>, Vec<Roll>), String> {
     let mut rolls = context.rolls.clone();
     let roll = rolls
@@ -10078,20 +10941,39 @@ fn build_split_strip_children(
     let mut children = Vec::with_capacity(frames.len());
     let mut replacements = Vec::with_capacity(frames.len());
     let source_orientation = read_raw_tiff_orientation(&context.file_path);
+    let source_dimensions = std::cell::OnceCell::<Option<(u32, u32)>>::new();
+    let regions = frames
+        .iter()
+        .map(|frame| frame.region.clone())
+        .collect::<Vec<_>>();
+    let thumbnails = build_split_subframe_thumbnails(
+        &context.file_path,
+        &context.embedded_thumbnail,
+        source_orientation,
+        &regions,
+    );
     let mut used_old = vec![false; context.old_children.len()];
-    for (index, mut region) in frames.into_iter().enumerate() {
-        let frame_index = index as u32 + 1;
-        region.parent_frame_id = Some(context.parent_id.clone());
-        region.frame_index = Some(frame_index);
-        let thumbnail = crop_parent_embedded_thumbnail(
-            &context.embedded_thumbnail,
-            &region,
-            source_orientation,
-        )
-        .unwrap_or_else(|| FALLBACK_THUMB.to_string());
-        // Re-splitting an already split strip must not destroy edits made to
-        // existing subframes. Match by frame index first, then by the largest
-        // IoU overlap with the old source region.
+    let mut matched_old: Vec<Option<usize>> = vec![None; frames.len()];
+    // Reserve explicit ids first across the whole batch so a newly inserted
+    // frame that happens to overlap an old frame can never steal its edits.
+    for (index, input) in frames.iter().enumerate() {
+        let Some(wanted) = input.existing_frame_id.as_deref() else {
+            continue;
+        };
+        if let Some((old_index, _)) = context
+            .old_children
+            .iter()
+            .enumerate()
+            .find(|(old_index, (old_id, _, _))| !used_old[*old_index] && old_id == wanted)
+        {
+            used_old[old_index] = true;
+            matched_old[index] = Some(old_index);
+        }
+    }
+    for (index, input) in frames.iter().enumerate() {
+        if matched_old[index].is_some() {
+            continue;
+        }
         let best_match = context
             .old_children
             .iter()
@@ -10099,15 +10981,31 @@ fn build_split_strip_children(
             .filter(|(old_index, _)| !used_old[*old_index])
             .filter_map(|(old_index, (_, _, old_region))| {
                 let old_region = old_region.as_ref()?;
-                let index_match = old_region.frame_index == Some(frame_index);
-                let iou = source_region_iou(old_region, &region);
-                let eligible = index_match || iou > 0.15;
-                eligible.then_some((iou + if index_match { 0.25 } else { 0.0 }, old_index))
+                let iou = source_region_iou(old_region, &input.region);
+                (iou > 0.15).then_some((iou, old_index))
             })
             .max_by(|left, right| left.0.total_cmp(&right.0));
-        let child = if let Some((_, old_index)) = best_match {
+        if let Some((_, old_index)) = best_match {
             used_old[old_index] = true;
-            let (old_id, old_item, _) = &context.old_children[old_index];
+            matched_old[index] = Some(old_index);
+        }
+    }
+    for (index, input) in frames.into_iter().enumerate() {
+        let SplitStripFrameInput {
+            mut region,
+            existing_frame_id: _,
+            rotate_90_count,
+        } = input;
+        let frame_index = index as u32 + 1;
+        region.parent_frame_id = Some(context.parent_id.clone());
+        region.frame_index = Some(frame_index);
+        let requested_rotation = rotate_90_count.map(|value| value.rem_euclid(4));
+        let thumbnail = thumbnails
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| FALLBACK_THUMB.to_string());
+        let child = if let Some(old_index) = matched_old[index] {
+            let (old_id, old_item, old_region) = &context.old_children[old_index];
             let mut reused = old_item.clone();
             reused.id = old_id.clone();
             reused.roll_id = context.roll_id.clone();
@@ -10116,24 +11014,66 @@ fn build_split_strip_children(
             reused.in_library = true;
             reused.params.source_region = Some(region.clone());
             reused.embedded_thumbnail_base64 = thumbnail;
-            reused.rendered_thumbnail_base64 = None;
-            reused.original_proxy = None;
-            reused.proxy_image = None;
-            reused.prophoto_estimate_proxy = None;
-            reused.relative_transmission_proxy = None;
-            reused.relative_transmission_quality = None;
-            reused.pristine_proxy = None;
-            reused.runtime_pipeline_state = None;
-            reused.runtime_density_provenance = None;
-            reused.runtime_pipeline_key = None;
-            reused.runtime_frame_base = None;
-            reused.runtime_frame_highlight = None;
+            let geometry_changed = old_region.as_ref().map_or(true, |old_region| {
+                source_region_geometry_changed(old_region, &region)
+            });
+            if geometry_changed {
+                reused.rendered_thumbnail_base64 = None;
+                reused.original_proxy = None;
+                reused.proxy_image = None;
+                reused.prophoto_estimate_proxy = None;
+                reused.relative_transmission_proxy = None;
+                reused.relative_transmission_quality = None;
+                reused.pristine_proxy = None;
+                reused.runtime_pipeline_state = None;
+                reused.runtime_density_provenance = None;
+                reused.runtime_pipeline_key = None;
+                reused.runtime_frame_base = None;
+                reused.runtime_frame_highlight = None;
+                reused.pipeline_state.content_range = None;
+                reused
+                    .pipeline_state
+                    .processing_report
+                    .analysis_geometry_fingerprint
+                    .clear();
+                reused.pipeline_state.processing_report.analysis_window_rule = 0;
+                reused.geom.crop_rect = crate::app_state::CropRect::default();
+                reused.geom.calibration_points =
+                    Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+                reused.geom.calibration_confirmed = true;
+                let dimensions = *source_dimensions
+                    .get_or_init(|| strip_source_dimensions(&context.file_path).ok());
+                if let (Some(old_region), Some((source_width, source_height))) =
+                    (old_region.as_ref(), dimensions)
+                {
+                    reused.params.dust_spots =
+                        crate::source_region::remap_dust_spots_between_regions(
+                            &reused.params.dust_spots,
+                            source_width,
+                            source_height,
+                            old_region,
+                            &region,
+                        );
+                } else {
+                    reused.params.dust_spots.clear();
+                }
+            }
+            if let Some(rotation) = requested_rotation {
+                if reused.geom.rotate_90_count != rotation {
+                    reused.rendered_thumbnail_base64 = None;
+                }
+                reused.geom.rotate_90_count = rotation;
+            }
             reused
         } else {
             let id = uuid::Uuid::new_v4().to_string();
             let mut params = TuningParams::for_polarity(context.parent_polarity);
             params.film_mode = context.parent_film_mode.clone();
             params.source_region = Some(region.clone());
+            let mut geom = GeometryState::default();
+            geom.rotate_90_count = requested_rotation.unwrap_or(0);
+            geom.calibration_confirmed = true;
+            geom.calibration_points = Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
             FilmItem {
                 id,
                 roll_id: context.roll_id.clone(),
@@ -10154,7 +11094,7 @@ fn build_split_strip_children(
                 runtime_frame_highlight: None,
                 pipeline_state: context.pipeline_state.clone(),
                 params,
-                geom: GeometryState::default(),
+                geom,
                 is_loose: context.is_loose,
                 in_library: true,
             }
@@ -10180,7 +11120,7 @@ fn build_split_strip_children(
 
 fn commit_split_strip_frame(
     context: &SplitStripContext,
-    frames: Vec<SourceRegion>,
+    frames: Vec<SplitStripFrameInput>,
     connection: &mut rusqlite::Connection,
 ) -> Result<SplitStripCommit, String> {
     let (children, remove_ids, rolls) = build_split_strip_children(context, frames)?;
@@ -10196,6 +11136,7 @@ fn commit_split_strip_frame(
 }
 
 fn apply_split_strip_commit(state: &EngineState, commit: SplitStripCommit) -> Vec<FilmstripItem> {
+    clear_strip_parent_decode_cache(state);
     let SplitStripCommit {
         parent_id,
         parent_entry,
@@ -10269,7 +11210,7 @@ fn apply_split_strip_commit(state: &EngineState, commit: SplitStripCommit) -> Ve
 fn split_strip_frame_with_connection(
     state: &EngineState,
     frame_id: &str,
-    frames: Vec<SourceRegion>,
+    frames: Vec<SplitStripFrameInput>,
     connection: &mut rusqlite::Connection,
 ) -> Result<Vec<FilmstripItem>, String> {
     let (context, frames) = prepare_split_strip_frame(state, frame_id, frames)?;
@@ -10280,7 +11221,7 @@ fn split_strip_frame_with_connection(
 #[tauri::command]
 pub async fn split_strip_frame(
     frame_id: String,
-    frames: Vec<SourceRegion>,
+    frames: Vec<SplitStripFrameInput>,
     state: State<'_, EngineState>,
 ) -> Result<Vec<FilmstripItem>, String> {
     if frames.is_empty() {
@@ -10344,7 +11285,24 @@ pub async fn restore_strip_parent(
     })
     .await
     .map_err(|error| format!("Strip restore worker failed: {error}"))??;
-    for child_id in &old_child_ids {
+    Ok(apply_restored_strip_parent_state(
+        state.inner(),
+        &parent_id,
+        parent_entry,
+        &old_child_ids,
+        rolls,
+    ))
+}
+
+fn apply_restored_strip_parent_state(
+    state: &EngineState,
+    parent_id: &str,
+    parent_entry: Arc<RwLock<FilmItem>>,
+    old_child_ids: &[String],
+    rolls: Vec<Roll>,
+) -> FilmstripItem {
+    clear_strip_parent_decode_cache(state);
+    for child_id in old_child_ids {
         state.items.remove(child_id);
     }
     {
@@ -10357,21 +11315,173 @@ pub async fn restore_strip_parent(
             .iter()
             .position(|id| old_child_ids.iter().any(|child| child == id))
             .unwrap_or(order.len());
-        order.retain(|id| id != &parent_id && !old_child_ids.iter().any(|child| child == id));
+        order.retain(|id| id != parent_id && !old_child_ids.iter().any(|child| child == id));
         let insertion = insertion.min(order.len());
-        order.insert(insertion, parent_id.clone());
+        order.insert(insertion, parent_id.to_string());
         write_lock(&state.proxy_loaded_order)
             .retain(|id| !old_child_ids.iter().any(|child| child == id));
     }
     *write_lock(&state.rolls) = rolls;
     let result = filmstrip_item(&read_lock(&parent_entry));
-    Ok(result)
+    result
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExportStripSubframeInput {
+    #[serde(flatten)]
+    pub region: SourceRegion,
+    #[serde(default)]
+    pub rotate_90_count: Option<i32>,
+}
+
+fn workbench_exif_orientation(orientation: u16) -> u16 {
+    if matches!(orientation, 3 | 6 | 8) {
+        orientation
+    } else {
+        1
+    }
+}
+
+/// Map an upright workbench region back to the stored (unoriented) TIFF pixel
+/// frame so the ROI stream can read only the needed rows before rotating the
+/// cropped subframe upright.
+fn region_for_source_orientation(region: &SourceRegion, orientation: u16) -> SourceRegion {
+    let mut mapped = region.clone();
+    match orientation {
+        3 => {
+            mapped.x = 1.0 - region.x - region.width;
+            mapped.y = 1.0 - region.y - region.height;
+        }
+        6 => {
+            mapped.x = region.y;
+            mapped.y = 1.0 - region.x - region.width;
+            mapped.width = region.height;
+            mapped.height = region.width;
+        }
+        8 => {
+            mapped.x = 1.0 - region.y - region.height;
+            mapped.y = region.x;
+            mapped.width = region.height;
+            mapped.height = region.width;
+        }
+        _ => {}
+    }
+    mapped
+}
+
+fn rotate_rgb16_quarter_turns(
+    image: ImageBuffer<Rgb<u16>, Vec<u16>>,
+    turns: i32,
+) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+    match turns.rem_euclid(4) {
+        1 => image::imageops::rotate90(&image),
+        2 => image::imageops::rotate180(&image),
+        3 => image::imageops::rotate270(&image),
+        _ => image,
+    }
+}
+
+fn export_strip_subframes_to_tiff(
+    file_path: &str,
+    frames: &[ExportStripSubframeInput],
+    folder: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(folder)
+        .map_err(|error| format!("Failed to create {}: {error}", folder.display()))?;
+    let profile = export_profile_for_output(
+        ExportFormat::TiffLinear,
+        crate::color_science::DENSITY_CAPTURE_PROFILE,
+    )
+    .ok_or_else(|| "Could not build the TIFF colour profile".to_string())?;
+    let stem = std::path::Path::new(file_path)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let source_orientation = workbench_exif_orientation(read_raw_tiff_orientation(file_path));
+    let uncompressed_directory =
+        read_classic_tiff_directory(file_path, 0)
+            .ok()
+            .filter(|directory| {
+                validate_uncompressed_tiff_stream_with_orientation(file_path, directory, true)
+                    .is_ok()
+            });
+    // `read_raw_tiff_orientation` is allowed to short-circuit for some
+    // formats; the plain TIFF IFD0 orientation is authoritative for the
+    // uncompressed streaming path.
+    let effective_orientation = uncompressed_directory
+        .as_ref()
+        .map(|directory| {
+            if matches!(directory.orientation, 3 | 6 | 8) {
+                directory.orientation
+            } else {
+                source_orientation
+            }
+        })
+        .unwrap_or(source_orientation);
+    let mut decoded_source: Option<ImageBuffer<Rgb<u16>, Vec<u16>>> = None;
+    let mut written = Vec::with_capacity(frames.len());
+    for (index, frame) in frames.iter().enumerate() {
+        let mut suffix = format!("{:02}", index + 1);
+        let mut output = folder.join(format!("{stem}_subframe_{suffix}.tif"));
+        while output.exists() {
+            suffix.push_str("_1");
+            output = folder.join(format!("{stem}_subframe_{suffix}.tif"));
+        }
+        let cropped = if let Some(directory) = uncompressed_directory.as_ref() {
+            let source_region = if effective_orientation == 1 {
+                frame.region.clone()
+            } else {
+                region_for_source_orientation(&frame.region, effective_orientation)
+            };
+            let raw_crop = decode_uncompressed_tiff_directory_region_reduced_impl(
+                file_path,
+                directory.clone(),
+                &source_region,
+                u32::MAX,
+                true,
+            )?;
+            let converted = finalize_reduced_tiff_for_working_space(file_path, raw_crop)?;
+            if effective_orientation == 1 {
+                converted
+            } else {
+                rotate_rgb16_by_exif_orientation(&converted, effective_orientation)
+            }
+        } else {
+            if decoded_source.is_none() {
+                let mut source = decode_export_source(file_path)?;
+                if effective_orientation != 1
+                    && (is_tiff_extension(file_path)
+                        || is_scanner_fff_tiff(file_path)
+                        || is_direct_image_extension(file_path))
+                {
+                    source = rotate_rgb16_by_exif_orientation(&source, effective_orientation);
+                }
+                decoded_source = Some(source);
+            }
+            let source = decoded_source
+                .as_ref()
+                .ok_or_else(|| format!("Could not decode source for {file_path}"))?;
+            crate::source_region::crop_u16(source, &frame.region)
+        };
+        let output_image = rotate_rgb16_quarter_turns(cropped, frame.rotate_90_count.unwrap_or(0));
+        write_export_image_with_profile(
+            output_image,
+            &output,
+            ExportFormat::TiffLinear,
+            100,
+            None,
+            Some(&profile),
+        )?;
+        written.push(output.to_string_lossy().to_string());
+    }
+    Ok(written)
 }
 
 #[tauri::command]
 pub async fn export_strip_subframes_as_tiff(
     frame_id: String,
-    frames: Vec<SourceRegion>,
+    frames: Vec<ExportStripSubframeInput>,
     output_dir: Option<String>,
     state: State<'_, EngineState>,
 ) -> Result<Vec<String>, String> {
@@ -10399,39 +11509,7 @@ pub async fn export_strip_subframes_as_tiff(
         .ok_or_else(|| "Cancelled".to_string())?,
     };
     tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(&folder)
-            .map_err(|error| format!("Failed to create {}: {error}", folder.display()))?;
-        let source = decode_export_source(&file_path)?;
-        let profile = export_profile_for_output(
-            ExportFormat::TiffLinear,
-            crate::color_science::DENSITY_CAPTURE_PROFILE,
-        )
-        .ok_or_else(|| "Could not build the TIFF colour profile".to_string())?;
-        let stem = std::path::Path::new(&file_path)
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let mut written = Vec::with_capacity(frames.len());
-        for (index, region) in frames.into_iter().enumerate() {
-            let mut suffix = format!("{:02}", index + 1);
-            let mut output = folder.join(format!("{stem}_subframe_{suffix}.tif"));
-            while output.exists() {
-                suffix.push_str("_1");
-                output = folder.join(format!("{stem}_subframe_{suffix}.tif"));
-            }
-            let crop = crate::source_region::crop_u16(&source, &region);
-            write_export_image_with_profile(
-                crop,
-                &output,
-                ExportFormat::TiffLinear,
-                100,
-                None,
-                Some(&profile),
-            )?;
-            written.push(output.to_string_lossy().to_string());
-        }
-        Ok::<_, String>(written)
+        export_strip_subframes_to_tiff(&file_path, &frames, &folder)
     })
     .await
     .map_err(|error| format!("Subframe TIFF export worker failed: {error}"))?
@@ -12492,6 +13570,7 @@ pub async fn switch_active_image(
         }
         item.file_path.clone()
     };
+    evict_strip_parent_decode_cache_if_path_changed(&state, &file_path);
 
     let persisted_frame_id = id.clone();
     let persisted_roll_id = roll_id.clone();
@@ -12592,7 +13671,8 @@ pub async fn switch_active_image(
     })
 }
 
-struct PreparedProxy {
+#[derive(Clone)]
+pub(crate) struct PreparedProxy {
     transport: ImageBuffer<Rgb<u16>, Vec<u16>>,
     prophoto_estimate: Option<ImageBuffer<Rgb<f32>, Vec<f32>>>,
     capture_corrected: Option<CaptureCorrectedProxyData>,
@@ -12605,6 +13685,121 @@ struct PreparedProxy {
 
 fn retain_active_dust_work_proxy(state: &EngineState, active_id: &str) {
     state.dust_work_proxies.retain(|key, _| key == active_id);
+}
+
+fn clear_strip_parent_decode_cache(state: &EngineState) {
+    if let Ok(mut cache) = state.strip_parent_decode_cache.write() {
+        *cache = None;
+    }
+}
+
+fn evict_strip_parent_decode_cache_if_path_changed(state: &EngineState, file_path: &str) {
+    let normalized = normalize_path(file_path);
+    if let Ok(mut cache) = state.strip_parent_decode_cache.write() {
+        if cache
+            .as_ref()
+            .is_some_and(|cached| cached.key.normalized_file_path != normalized)
+        {
+            *cache = None;
+        }
+    }
+}
+
+fn prepared_proxy_estimated_bytes(prepared: &PreparedProxy) -> usize {
+    let transport_bytes = prepared
+        .transport
+        .as_raw()
+        .len()
+        .saturating_mul(std::mem::size_of::<u16>());
+    let prophoto_bytes = prepared
+        .prophoto_estimate
+        .as_ref()
+        .map(|image| {
+            image
+                .as_raw()
+                .len()
+                .saturating_mul(std::mem::size_of::<f32>())
+        })
+        .unwrap_or(0);
+    let capture_bytes = prepared
+        .capture_corrected
+        .as_ref()
+        .map(|capture| {
+            capture
+                .image
+                .as_raw()
+                .len()
+                .saturating_mul(std::mem::size_of::<f32>())
+                + capture.quality.valid.len()
+                + capture
+                    .quality
+                    .flags
+                    .len()
+                    .saturating_mul(std::mem::size_of::<crate::raw_backend::QualityFlags>())
+        })
+        .unwrap_or(0);
+    transport_bytes
+        .saturating_add(prophoto_bytes)
+        .saturating_add(capture_bytes)
+}
+
+fn crop_prepared_parent_to_region(
+    parent: &PreparedProxy,
+    region: &SourceRegion,
+    target_long_edge: u32,
+) -> PreparedProxy {
+    let (transport_width, transport_height) = parent.transport.dimensions();
+    let transport = crate::source_region::crop_u16_from_roi(
+        &parent.transport,
+        0,
+        0,
+        transport_width,
+        transport_height,
+        region,
+        Some(target_long_edge),
+    );
+    let prophoto_estimate = parent.prophoto_estimate.as_ref().map(|estimate| {
+        let (width, height) = estimate.dimensions();
+        crate::source_region::crop_f32_from_roi(
+            estimate,
+            0,
+            0,
+            width,
+            height,
+            region,
+            Some(target_long_edge),
+        )
+    });
+    let capture_corrected = parent.capture_corrected.as_ref().map(|capture| {
+        let (width, height) = capture.image.dimensions();
+        CaptureCorrectedProxyData {
+            image: crate::source_region::crop_f32_from_roi(
+                &capture.image,
+                0,
+                0,
+                width,
+                height,
+                region,
+                Some(target_long_edge),
+            ),
+            quality: crate::source_region::crop_quality_with_target(
+                &capture.quality,
+                width,
+                height,
+                region,
+                Some(target_long_edge),
+            ),
+        }
+    });
+    PreparedProxy {
+        transport,
+        prophoto_estimate,
+        capture_corrected,
+        fallback_reason: parent.fallback_reason.clone(),
+        input_domain: parent.input_domain.clone(),
+        camera_to_display: parent.camera_to_display,
+        working_basis: parent.working_basis,
+    }
 }
 
 fn prepare_proxy_decode_long_edge(
@@ -12795,6 +13990,16 @@ pub async fn prepare_proxy(
     target_long_edge: Option<u32>,
     state: State<'_, EngineState>,
 ) -> Result<PreparedProxyResult, String> {
+    prepare_proxy_core(state.inner(), id, target_long_edge, None, None).await
+}
+
+async fn prepare_proxy_core(
+    state: &EngineState,
+    id: String,
+    target_long_edge: Option<u32>,
+    profiles_override: Option<Vec<CalibrationProfileView>>,
+    scanner_profiles_override: Option<Vec<crate::scanner_profile::ScannerProfileRecord>>,
+) -> Result<PreparedProxyResult, String> {
     let target_long_edge = preview_proxy_target_long_edge(target_long_edge);
     let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
     let (
@@ -12846,14 +14051,36 @@ pub async fn prepare_proxy(
     let active_frame_has_dust_source = dust_spots_empty
         || read_lock(&state.active_id).as_deref() != Some(id.as_str())
         || state.dust_work_proxies.contains_key(&id);
-    let decode_target_long_edge = crate::source_region::region_adjusted_decode_target(
-        prepare_proxy_decode_long_edge(
-            target_long_edge,
-            current_long_edge,
-            active_frame_has_dust_source,
-        ),
-        source_region.as_ref(),
+    let native_subframe_edge = source_region
+        .as_ref()
+        .and_then(|region| native_subframe_long_edge(&file_path, region));
+    let effective_target_long_edge = native_subframe_edge
+        .map(|native_edge| target_long_edge.min(native_edge))
+        .unwrap_or(target_long_edge);
+    let subframe_decode_target = prepare_proxy_decode_long_edge(
+        effective_target_long_edge,
+        current_long_edge,
+        active_frame_has_dust_source,
     );
+    let streaming_region_eligible =
+        source_region.is_some() && uncompressed_tiff_roi_stream_directory(&file_path).is_some();
+    let streaming_region = if streaming_region_eligible {
+        source_region.clone()
+    } else {
+        None
+    };
+    let non_streaming_region = if source_region.is_some() && !streaming_region_eligible {
+        source_region.clone()
+    } else {
+        None
+    };
+    let decode_target_long_edge = if streaming_region.is_some() {
+        subframe_decode_target
+    } else if non_streaming_region.is_some() {
+        u32::MAX
+    } else {
+        subframe_decode_target
+    };
     let mut persisted_state = initial_persisted_state.clone();
     let rolls = read_lock(&state.rolls).clone();
     let roll = rolls.iter().find(|roll| roll.roll_id == roll_id);
@@ -12861,8 +14088,13 @@ pub async fn prepare_proxy(
         return Err(format!("Roll not found: {roll_id}"));
     }
     clear_retired_legacy_domain(&mut persisted_state);
-    let profiles = load_calibration_profile_views()?;
-    let scanner_profiles = {
+    let profiles = match profiles_override {
+        Some(profiles) => profiles,
+        None => load_calibration_profile_views()?,
+    };
+    let scanner_profiles = if let Some(profiles) = scanner_profiles_override {
+        profiles
+    } else {
         let connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open scanner database: {error}"))?;
         persistence::load_scanner_profiles(&connection)
@@ -12925,7 +14157,7 @@ pub async fn prepare_proxy(
         }
         _ => true,
     };
-    if current_long_edge >= target_long_edge
+    if current_long_edge >= effective_target_long_edge
         && cached_resolution_key.as_deref() == Some(initial_resolution_key.as_str())
         && auxiliary_ready
         && active_frame_has_dust_source
@@ -12972,13 +14204,105 @@ pub async fn prepare_proxy(
     } else {
         None
     };
+    let parent_decode_mode = preview_proxy_decode_mode_for_region(
+        &file_path,
+        subframe_decode_target,
+        source_region.as_ref(),
+    );
+    let normalized_source_path = normalize_path(&file_path);
+    let parent_cache_key = if non_streaming_region.is_some() {
+        let scanner_profile_key = scanner_profile
+            .as_ref()
+            .map(|profile| {
+                format!(
+                    "{}:{}:{}",
+                    profile.profile_id, profile.config_digest, profile.icc_digest
+                )
+            })
+            .or_else(|| roll.and_then(|roll| roll.scanner_profile_id.clone()));
+        Some(crate::app_state::CachedParentDecodeKey {
+            normalized_file_path: normalized_source_path.clone(),
+            contract_tag: format!("{contract:?}"),
+            scanner_profile_id: scanner_profile_key,
+            decode_mode: parent_decode_mode.tag().to_string(),
+            use_compat_proxy: use_smart_auto_compatibility_proxy,
+        })
+    } else {
+        None
+    };
+    let cached_parent = if parent_cache_key.is_some() {
+        state
+            .strip_parent_decode_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.as_ref().cloned())
+            .filter(|cached| {
+                cached.estimated_bytes <= crate::app_state::MAX_PARENT_DECODE_CACHE_BYTES
+                    && Some(&cached.key) == parent_cache_key.as_ref()
+            })
+    } else {
+        None
+    };
+    let sibling_regions: Vec<(String, SourceRegion)> = if non_streaming_region.is_some() {
+        let mut regions = Vec::new();
+        for entry in state.items.iter() {
+            let Ok(item) = entry.value().read() else {
+                continue;
+            };
+            if normalize_path(&item.file_path) != normalized_source_path {
+                continue;
+            }
+            if let Some(region) = item.params.source_region.clone() {
+                regions.push((entry.key().clone(), region));
+            }
+        }
+        if !regions.iter().any(|(sibling_id, _)| sibling_id == &id) {
+            if let Some(region) = non_streaming_region.clone() {
+                regions.push((id.clone(), region));
+            }
+        }
+        regions
+    } else {
+        Vec::new()
+    };
+    let cached_subframe = cached_parent
+        .as_ref()
+        .and_then(|cached| match &cached.payload {
+            crate::app_state::CachedParentDecodePayload::Subframes {
+                target_long_edge,
+                frames,
+                ..
+            } if *target_long_edge == subframe_decode_target => frames.get(&id).cloned(),
+            _ => None,
+        });
+    let cached_full_parent = cached_parent
+        .as_ref()
+        .filter(|cached| {
+            matches!(
+                &cached.payload,
+                crate::app_state::CachedParentDecodePayload::Parent(_)
+            )
+        })
+        .cloned();
 
     let decode_path = file_path.clone();
     let resolved_input_domain = input_domain.clone();
-    let source_region_for_decode = source_region.clone();
-    let mut prepared =
-        tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let decode_mode = preview_proxy_decode_mode(&decode_path, decode_target_long_edge);
+    let mut prepared = if let Some(subframe) = cached_subframe {
+        subframe
+    } else if let Some(cached) = cached_full_parent {
+        let crate::app_state::CachedParentDecodePayload::Parent(parent_prepared) = &cached.payload
+        else {
+            unreachable!("cached_full_parent only contains a parent payload");
+        };
+        let region = non_streaming_region
+            .as_ref()
+            .ok_or_else(|| "Parent decode cache lost its source region".to_string())?;
+        crop_prepared_parent_to_region(parent_prepared, region, subframe_decode_target)
+    } else {
+        let stream_region_for_decode = streaming_region.clone();
+        let decoded = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let decode_mode = parent_decode_mode;
+            let source_region_decoder = stream_region_for_decode.as_ref();
             if contract == ProcessingContract::CaptureCorrectedV11 {
                 let capture_attempt = capture_profile
                     .as_ref()
@@ -13003,11 +14327,13 @@ pub async fn prepare_proxy(
                             "[RAW Pipeline] Capture Corrected unavailable; falling back to Smart Auto / ProPhoto Estimate for this invocation: {error}"
                         );
                         let (mut estimate, camera_to_display) =
-                            decode_scanner_profiled_estimate_with_matrix(
+                            decode_scanner_profiled_estimate_with_matrix_for_region(
                                 &decode_path,
                                 decode_mode,
                                 scanner_profile.as_ref(),
                                 decode_target_long_edge,
+                                true,
+                                source_region_decoder,
                             )?;
                         let (width, height) = estimate.dimensions();
                         let ratio =
@@ -13038,12 +14364,35 @@ pub async fn prepare_proxy(
                 // to the same linear-sRGB u16 proxy used by legacy analysis.
                 let mut legacy = if is_dng_extension(&decode_path) {
                     decode_reduced_dng_for_working_space(&decode_path, decode_target_long_edge)
-                        .or_else(|_| decode_image_buffer(&decode_path, decode_mode))?
+                        .or_else(|_| {
+                            decode_image_buffer_for_region(
+                                &decode_path,
+                                decode_mode,
+                                decode_target_long_edge,
+                                source_region_decoder,
+                            )
+                        })?
                 } else if is_tiff_extension(&decode_path) || is_scanner_fff_tiff(&decode_path) {
-                    decode_reduced_tiff_for_working_space(&decode_path, decode_target_long_edge)
-                        .or_else(|_| decode_image_buffer(&decode_path, decode_mode))?
+                    decode_reduced_tiff_for_working_space(
+                        &decode_path,
+                        decode_target_long_edge,
+                        source_region_decoder,
+                    )
+                    .or_else(|_| {
+                        decode_image_buffer_for_region(
+                            &decode_path,
+                            decode_mode,
+                            decode_target_long_edge,
+                            source_region_decoder,
+                        )
+                    })?
                 } else {
-                    decode_image_buffer(&decode_path, decode_mode)?
+                    decode_image_buffer_for_region(
+                        &decode_path,
+                        decode_mode,
+                        decode_target_long_edge,
+                        source_region_decoder,
+                    )?
                 };
                 let (width, height) = legacy.dimensions();
                 let ratio =
@@ -13068,12 +14417,13 @@ pub async fn prepare_proxy(
                 });
             }
             if contract != ProcessingContract::LegacyV1 {
-                let decoded = decode_modern_input(
+                let decoded = decode_modern_input_with_region(
                     &decode_path,
                     decode_mode,
                     scanner_profile.as_ref(),
                     decode_target_long_edge,
                     true,
+                    source_region_decoder,
                 )?;
                 debug_assert_eq!(
                     decoded.working_basis,
@@ -13092,12 +14442,15 @@ pub async fn prepare_proxy(
             }
 
             if scanner_profile.is_some() && !is_raw_extension(&decode_path) {
-                let (mut estimate, camera_to_display) = decode_scanner_profiled_estimate_with_matrix(
-                    &decode_path,
-                    decode_mode,
-                    scanner_profile.as_ref(),
-                    decode_target_long_edge,
-                )?;
+                let (mut estimate, camera_to_display) =
+                    decode_scanner_profiled_estimate_with_matrix_for_region(
+                        &decode_path,
+                        decode_mode,
+                        scanner_profile.as_ref(),
+                        decode_target_long_edge,
+                        true,
+                        source_region_decoder,
+                    )?;
                 let (width, height) = estimate.dimensions();
                 let ratio =
                     (decode_target_long_edge as f32 / width.max(height) as f32).min(1.0);
@@ -13121,12 +14474,35 @@ pub async fn prepare_proxy(
             }
             let img_buffer = if is_dng_extension(&decode_path) {
                 decode_reduced_dng_for_working_space(&decode_path, decode_target_long_edge)
-                    .or_else(|_| decode_image_buffer(&decode_path, decode_mode))?
+                    .or_else(|_| {
+                        decode_image_buffer_for_region(
+                            &decode_path,
+                            decode_mode,
+                            decode_target_long_edge,
+                            source_region_decoder,
+                        )
+                    })?
             } else if is_tiff_extension(&decode_path) || is_scanner_fff_tiff(&decode_path) {
-                decode_reduced_tiff_for_working_space(&decode_path, decode_target_long_edge)
-                    .or_else(|_| decode_image_buffer(&decode_path, decode_mode))?
+                decode_reduced_tiff_for_working_space(
+                    &decode_path,
+                    decode_target_long_edge,
+                    source_region_decoder,
+                )
+                .or_else(|_| {
+                    decode_image_buffer_for_region(
+                        &decode_path,
+                        decode_mode,
+                        decode_target_long_edge,
+                        source_region_decoder,
+                    )
+                })?
             } else {
-                decode_image_buffer(&decode_path, decode_mode)?
+                decode_image_buffer_for_region(
+                    &decode_path,
+                    decode_mode,
+                    decode_target_long_edge,
+                    source_region_decoder,
+                )?
             };
             let (width, height) = img_buffer.dimensions();
             let ratio =
@@ -13153,18 +14529,68 @@ pub async fn prepare_proxy(
         })
         .await
         .map_err(|e| e.to_string())??;
-    if let Some(region) = source_region_for_decode.as_ref() {
-        prepared.transport = crate::source_region::crop_u16(&prepared.transport, region);
-        if let Some(estimate) = prepared.prophoto_estimate.as_mut() {
-            *estimate = crate::source_region::crop_f32(estimate, region);
+        if let Some(region) = non_streaming_region.as_ref() {
+            let parent_prepared = decoded;
+            let subframe_prepared =
+                crop_prepared_parent_to_region(&parent_prepared, region, subframe_decode_target);
+            let estimated_bytes = prepared_proxy_estimated_bytes(&parent_prepared);
+            if let Some(key) = parent_cache_key {
+                let mut cache = state
+                    .strip_parent_decode_cache
+                    .write()
+                    .map_err(|error| error.to_string())?;
+                if estimated_bytes <= crate::app_state::MAX_PARENT_DECODE_CACHE_BYTES {
+                    *cache = Some(std::sync::Arc::new(crate::app_state::CachedParentDecode {
+                        key,
+                        estimated_bytes,
+                        payload: crate::app_state::CachedParentDecodePayload::Parent(
+                            parent_prepared,
+                        ),
+                    }));
+                } else {
+                    // A 96 MP camera RAW can exceed the memory cap before
+                    // cropping. Keep only bounded subframe crops derived from
+                    // this single parent decode so sibling switches stay fast
+                    // without retaining the oversized parent buffer.
+                    let mut frames = std::collections::HashMap::new();
+                    let mut total_bytes = 0usize;
+                    for (sibling_id, sibling_region) in &sibling_regions {
+                        let subframe = if sibling_id == &id {
+                            subframe_prepared.clone()
+                        } else {
+                            crop_prepared_parent_to_region(
+                                &parent_prepared,
+                                sibling_region,
+                                subframe_decode_target,
+                            )
+                        };
+                        let subframe_bytes = prepared_proxy_estimated_bytes(&subframe);
+                        if total_bytes.saturating_add(subframe_bytes)
+                            <= crate::app_state::MAX_PARENT_DECODE_CACHE_BYTES
+                        {
+                            total_bytes += subframe_bytes;
+                            frames.insert(sibling_id.clone(), subframe);
+                        }
+                    }
+                    *cache = if frames.is_empty() {
+                        None
+                    } else {
+                        Some(std::sync::Arc::new(crate::app_state::CachedParentDecode {
+                            key,
+                            estimated_bytes: total_bytes,
+                            payload: crate::app_state::CachedParentDecodePayload::Subframes {
+                                target_long_edge: subframe_decode_target,
+                                frames,
+                            },
+                        }))
+                    };
+                }
+            }
+            subframe_prepared
+        } else {
+            decoded
         }
-        if let Some(capture) = prepared.capture_corrected.as_mut() {
-            let (width, height) = capture.image.dimensions();
-            capture.image = crate::source_region::crop_f32(&capture.image, region);
-            capture.quality =
-                crate::source_region::crop_quality(&capture.quality, width, height, region);
-        }
-    }
+    };
 
     let mut applied_spots = read_lock(&item_arc).params.dust_spots.clone();
     let dust_encoding = resolve_dust_proxy_encoding(
@@ -13551,12 +14977,13 @@ pub async fn analyze_proxy_base_color(
     // The first frame analysed on a Roll fixes its white point, so later frames
     // inherit the same mapping instead of each running its own auto exposure.
     {
-        let (item_roll_id, frame_highlight, frame_path) = {
+        let (item_roll_id, frame_highlight, frame_path, frame_id) = {
             let item = read_lock(&item_arc);
             (
                 item.roll_id.clone(),
                 item.runtime_frame_highlight,
                 item.file_path.clone(),
+                item.id.clone(),
             )
         };
         // A frame the Roll's anchors were sampled from carries the film's own
@@ -13567,7 +14994,9 @@ pub async fn analyze_proxy_base_color(
             .find(|roll| roll.roll_id == item_roll_id)
             .is_some_and(|roll| {
                 roll.density_anchors.highlight_fraction.is_none()
-                    && !roll.density_anchors.is_sampled_frame(&frame_path)
+                    && !roll
+                        .density_anchors
+                        .is_sampled_frame_id(&frame_id, &frame_path)
             });
         if roll_unmeasured {
             if let Some(fraction) = frame_highlight {
@@ -14014,7 +15443,7 @@ pub async fn apply_film_base(
     let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
     {
         let item = read_lock(&item_arc);
-        clear_film_border_cache_for_file(&state, &item.roll_id, &item.file_path);
+        clear_film_border_cache_for_frame(&state, &item.roll_id, &item.file_path, &item.id);
     }
     tokio::task::spawn_blocking(move || {
         ensure_current_development_generation(&epoch, generation)?;
@@ -14297,10 +15726,13 @@ fn compute_positive_auto_density_limits(
 /// Apply the fixed mapping for every frame in one Roll. The UI prepares each
 /// proxy before calling this command, so decoding and rendering stay on the
 /// blocking worker while progress events keep the Develop view responsive.
-fn auto_invert_roll_frame_arcs(
+/// Current logical frames of one Roll in display order. `frame_ids` is the
+/// authoritative order and hides split parents whose ids no longer appear in
+/// it; legacy Rolls without frame ids fall back to path order while still
+/// excluding hidden parents.
+fn roll_negative_frame_arcs(
     state: &EngineState,
     roll_id: &str,
-    requested_frame_id: Option<&str>,
 ) -> Vec<(String, Arc<RwLock<FilmItem>>)> {
     let Some(roll) = read_lock(&state.rolls)
         .iter()
@@ -14336,9 +15768,7 @@ fn auto_invert_roll_frame_arcs(
             };
             let item = read_lock(entry.value());
             if item.roll_id == roll_id && !item.params.film_polarity.is_positive() {
-                if requested_frame_id.is_none_or(|requested| requested == id) {
-                    result.push((id.clone(), entry.value().clone()));
-                }
+                result.push((id.clone(), entry.value().clone()));
             }
         }
         return result;
@@ -14377,11 +15807,20 @@ fn auto_invert_roll_frame_arcs(
         if !seen.insert(id.clone()) {
             continue;
         }
-        if requested_frame_id.is_none_or(|requested| requested == id) {
-            result.push((id, item_arc));
-        }
+        result.push((id, item_arc));
     }
     result
+}
+
+fn auto_invert_roll_frame_arcs(
+    state: &EngineState,
+    roll_id: &str,
+    requested_frame_id: Option<&str>,
+) -> Vec<(String, Arc<RwLock<FilmItem>>)> {
+    roll_negative_frame_arcs(state, roll_id)
+        .into_iter()
+        .filter(|(id, _)| requested_frame_id.is_none_or(|requested| requested == id))
+        .collect()
 }
 
 #[tauri::command]
@@ -14393,6 +15832,7 @@ pub async fn auto_invert_roll(
     app_handle: tauri::AppHandle,
 ) -> Result<AutoInvertRollResult, String> {
     let _activity = acquire_auto_invert_activity()?;
+    clear_strip_parent_decode_cache(&state);
     let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     state
         .roll_batch_cancellations
@@ -14419,11 +15859,11 @@ pub async fn auto_invert_roll(
         // measurement, so the Roll still gets one shared white point without
         // decoding every frame here. The UI measures the whole Roll before a
         // batch, so this only covers direct calls.
-        let cached = item_arcs.iter().find_map(|(_, item_arc)| {
+        let cached = item_arcs.iter().find_map(|(id, item_arc)| {
             let item = read_lock(item_arc);
             // A sampled frame is not a photograph, so its own measurement is
             // not a candidate for the Roll's white point either.
-            (!roll_anchors.is_sampled_frame(&item.file_path))
+            (!roll_anchors.is_sampled_frame_id(id, &item.file_path))
                 .then_some(item.runtime_frame_highlight)
                 .flatten()
         });
@@ -14467,7 +15907,7 @@ pub async fn auto_invert_roll(
             // not photographs: developing them would invent a picture the user
             // never took and would keep their density in the Roll's results.
             let frame_path = { read_lock(&item_arc).file_path.clone() };
-            if worker_anchors.is_sampled_frame(&frame_path) {
+            if worker_anchors.is_sampled_frame_id(&id, &frame_path) {
                 result.processed += 1;
                 result.skipped += 1;
                 if emit_progress {
@@ -14662,33 +16102,10 @@ async fn measure_roll_highlight_fraction(
     let Some(span) = roll_physical_density_span(&roll.density_anchors, anchor_base) else {
         return Ok(None);
     };
-    let normalized_roll_paths = roll
-        .image_paths
-        .iter()
-        .map(|path| path.replace('\\', "/").to_lowercase())
+    let item_arcs = roll_negative_frame_arcs(state, roll_id)
+        .into_iter()
+        .map(|(_, item_arc)| item_arc)
         .collect::<Vec<_>>();
-    let mut item_arcs = state
-        .items
-        .iter()
-        .filter_map(|entry| {
-            let item = read_lock(entry.value());
-            let normalized_path = item.file_path.replace('\\', "/").to_lowercase();
-            let listed_in_roll = normalized_roll_paths.is_empty()
-                || normalized_roll_paths
-                    .iter()
-                    .any(|path| path == &normalized_path);
-            (item.roll_id == roll_id && listed_in_roll && !item.params.film_polarity.is_positive())
-                .then(|| entry.value().clone())
-        })
-        .collect::<Vec<_>>();
-    item_arcs.sort_by_key(|item_arc| {
-        let item = read_lock(item_arc);
-        let path = item.file_path.replace('\\', "/").to_lowercase();
-        normalized_roll_paths
-            .iter()
-            .position(|candidate| candidate == &path)
-            .unwrap_or(usize::MAX)
-    });
     let total = item_arcs.len();
     if total == 0 {
         return Ok(None);
@@ -14759,6 +16176,49 @@ async fn measure_roll_highlight_fraction(
 /// onto the leader. The returned counts are `(brightest, measured, considered)`
 /// where `considered` excludes those frames, so "a frame could not be measured"
 /// keeps meaning a frame that hid part of the Roll.
+fn decode_highlight_frame_estimate(
+    path: &str,
+    region: Option<&SourceRegion>,
+    parent_cache: &mut Option<(String, ImageBuffer<Rgb<f32>, Vec<f32>>)>,
+) -> Result<ImageBuffer<Rgb<f32>, Vec<f32>>, String> {
+    let Some(region) = region else {
+        return decode_prophoto_estimate_image_buffer(path, DecodeMode::DevelopProxy);
+    };
+    if uncompressed_tiff_roi_stream_directory(path).is_some() {
+        return decode_modern_input_with_region(
+            path,
+            DecodeMode::DevelopProxy,
+            None,
+            PROXY_LONG_EDGE as u32,
+            false,
+            Some(region),
+        )
+        .map(|decoded| decoded.image);
+    }
+    let normalized = normalize_path(path);
+    if parent_cache
+        .as_ref()
+        .is_some_and(|(cached_path, _)| cached_path != &normalized)
+    {
+        *parent_cache = None;
+    }
+    if parent_cache.is_none() {
+        let parent = decode_prophoto_estimate_image_buffer(path, DecodeMode::DevelopProxy)?;
+        *parent_cache = Some((normalized, parent));
+    }
+    let parent = &parent_cache.as_ref().expect("parent cache populated").1;
+    let (width, height) = parent.dimensions();
+    Ok(crate::source_region::crop_f32_from_roi(
+        parent,
+        0,
+        0,
+        width,
+        height,
+        region,
+        Some(PROXY_LONG_EDGE as u32),
+    ))
+}
+
 fn measure_roll_highlight_frames(
     item_arcs: &[Arc<RwLock<FilmItem>>],
     anchors: &DensityAnchors,
@@ -14770,26 +16230,32 @@ fn measure_roll_highlight_frames(
     let mut brightest: Option<f32> = None;
     let mut measured = 0usize;
     let mut considered = 0usize;
+    let mut parent_cache: Option<(String, ImageBuffer<Rgb<f32>, Vec<f32>>)> = None;
     for (index, item_arc) in item_arcs.iter().enumerate() {
         if cancellation.load(Ordering::Acquire) {
             break;
         }
-        let (cached_highlight, path, frame_id) = {
+        let (cached_highlight, path, frame_id, source_region) = {
             let item = read_lock(item_arc);
             (
                 item.runtime_frame_highlight,
                 item.file_path.clone(),
                 item.id.clone(),
+                item.params.source_region.clone(),
             )
         };
-        if anchors.is_sampled_frame(&path) {
+        if anchors.is_sampled_frame_id(&frame_id, &path) {
             on_frame(index + 1);
             continue;
         }
         considered += 1;
         let fraction = match cached_highlight {
             Some(fraction) => Some(fraction),
-            None => match decode_prophoto_estimate_image_buffer(&path, DecodeMode::DevelopProxy) {
+            None => match decode_highlight_frame_estimate(
+                &path,
+                source_region.as_ref(),
+                &mut parent_cache,
+            ) {
                 Ok(estimate) => {
                     let detected_base = detect_frame_base_density(&estimate, anchor_base);
                     let base = detected_base.unwrap_or(anchor_base);
@@ -15182,7 +16648,7 @@ pub async fn update_geometry(
         let item = read_lock(&item_arc);
         (item.roll_id.clone(), item.file_path.clone())
     };
-    clear_film_border_cache_for_file(&state, &roll_id, &file_path);
+    clear_film_border_cache_for_frame(&state, &roll_id, &file_path, &id);
     tokio::task::spawn_blocking(move || {
         let mut item = write_lock(&item_arc);
         ensure_current_development_generation(&epoch, generation)?;
@@ -15434,7 +16900,7 @@ pub async fn get_source_orientation(file_path: String) -> Result<u16, String> {
 /// exists; the decoder applies the same tag to the proxy itself.
 fn read_raw_tiff_orientation(path: &str) -> u16 {
     use std::io::{Read, Seek, SeekFrom};
-    if !is_raw_extension(path) {
+    if !is_raw_extension(path) && !is_tiff_extension(path) {
         return 1;
     }
     let read = || -> std::io::Result<Option<u16>> {
@@ -15570,6 +17036,7 @@ fn orient_base64_preview_if_needed(
     encode_preview_jpeg_base64(upright, max_edge, 86)
 }
 
+#[cfg(test)]
 fn crop_parent_embedded_thumbnail(
     encoded: &str,
     region: &SourceRegion,
@@ -15717,6 +17184,8 @@ pub async fn auto_detect_film_border(
 #[derive(Clone, Debug, Serialize)]
 pub struct BatchFilmAreaDetection {
     pub file_path: String,
+    #[serde(default)]
+    pub frame_id: Option<String>,
     pub detection: crate::film_border::FilmBorderDetection,
 }
 
@@ -15727,6 +17196,7 @@ pub struct BatchFilmAreaDetection {
 pub async fn auto_detect_film_border_batch(
     roll_id: String,
     file_paths: Vec<String>,
+    frame_ids: Option<Vec<String>>,
     state: State<'_, EngineState>,
 ) -> Result<Vec<BatchFilmAreaDetection>, String> {
     let roll_format = state.rolls.read().ok().and_then(|rolls| {
@@ -15739,23 +17209,24 @@ pub async fn auto_detect_film_border_batch(
         let normalized = format.trim().to_ascii_lowercase();
         normalized != "loose" && normalized != "loose import"
     });
-    let in_memory_thumbnails = state
-        .items
-        .iter()
-        .filter_map(|entry| {
-            let item = read_lock(entry.value());
-            (item.roll_id == roll_id).then(|| {
-                (
-                    normalize_path(&item.file_path),
-                    (
-                        item.embedded_thumbnail_base64.clone(),
-                        item.geom.clone(),
-                        item.params.film_polarity,
-                    ),
-                )
-            })
-        })
-        .collect::<HashMap<_, _>>();
+    let mut in_memory_by_id = HashMap::new();
+    let mut in_memory_by_path = HashMap::new();
+    for entry in state.items.iter() {
+        let item = read_lock(entry.value());
+        if item.roll_id != roll_id {
+            continue;
+        }
+        let value = (
+            item.embedded_thumbnail_base64.clone(),
+            item.geom.clone(),
+            item.params.film_polarity,
+        );
+        in_memory_by_id.insert(item.id.clone(), value.clone());
+        in_memory_by_path
+            .entry(normalize_path(&item.file_path))
+            .or_insert(value);
+    }
+    let requested_frame_ids = frame_ids.unwrap_or_default();
 
     tokio::task::spawn_blocking(move || {
         let connection = persistence::open_connection()
@@ -15794,7 +17265,11 @@ pub async fn auto_detect_film_border_batch(
         let confirmed_roll_prior = crate::film_border::film_area_prior_from_samples(&samples);
 
         let mut results = Vec::with_capacity(file_paths.len());
-        for file_path in file_paths {
+        for (index, file_path) in file_paths.into_iter().enumerate() {
+            let requested_frame_id = requested_frame_ids
+                .get(index)
+                .filter(|value| !value.trim().is_empty())
+                .cloned();
             let mut prior = confirmed_roll_prior
                 .clone()
                 .or_else(|| crate::film_border::film_area_prior_from_samples(&samples));
@@ -15830,27 +17305,48 @@ pub async fn auto_detect_film_border_batch(
                 }
                 prior = crate::film_border::film_area_prior_from_common_area(&source_samples);
             }
-            let (encoded, geom, polarity) = if let Some((encoded, geom, polarity)) =
-                in_memory_thumbnails.get(&normalize_path(&file_path))
-            {
+            let memory_value = requested_frame_id
+                .as_deref()
+                .and_then(|frame_id| in_memory_by_id.get(frame_id))
+                .or_else(|| in_memory_by_path.get(&normalize_path(&file_path)));
+            let (encoded, geom, polarity) = if let Some((encoded, geom, polarity)) = memory_value {
                 (encoded.clone(), Some(geom.clone()), *polarity)
             } else {
-                let (encoded, geom, polarity) = connection
-                    .query_row(
-                        "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom, film_polarity
-                         FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
-                        rusqlite::params![roll_id, file_path],
-                        |row| {
-                            Ok((
-                                row.get::<_, Option<String>>(0)?,
-                                row.get::<_, Option<String>>(1)?,
-                                row.get::<_, Option<String>>(2)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(|error| format!("Failed to read cached thumbnail: {error}"))?
-                    .ok_or_else(|| format!("CACHED_THUMBNAIL_NOT_FOUND: {file_path}"))?;
+                let row = if let Some(frame_id) = requested_frame_id.as_deref() {
+                    connection
+                        .query_row(
+                            "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom, film_polarity
+                             FROM image_states WHERE frame_id = ?1",
+                            rusqlite::params![frame_id],
+                            |row| {
+                                Ok((
+                                    row.get::<_, Option<String>>(0)?,
+                                    row.get::<_, Option<String>>(1)?,
+                                    row.get::<_, Option<String>>(2)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .map_err(|error| format!("Failed to read cached thumbnail: {error}"))?
+                } else {
+                    connection
+                        .query_row(
+                            "SELECT COALESCE(embedded_thumb_base64, thumbnail_base64), geom, film_polarity
+                             FROM image_states WHERE roll_id = ?1 AND file_path = ?2",
+                            rusqlite::params![roll_id, file_path],
+                            |row| {
+                                Ok((
+                                    row.get::<_, Option<String>>(0)?,
+                                    row.get::<_, Option<String>>(1)?,
+                                    row.get::<_, Option<String>>(2)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .map_err(|error| format!("Failed to read cached thumbnail: {error}"))?
+                };
+                let (encoded, geom, polarity) =
+                    row.ok_or_else(|| format!("CACHED_THUMBNAIL_NOT_FOUND: {file_path}"))?;
                 let encoded =
                     encoded.ok_or_else(|| format!("CACHED_THUMBNAIL_NOT_FOUND: {file_path}"))?;
                 let geom =
@@ -15884,6 +17380,7 @@ pub async fn auto_detect_film_border_batch(
             }
             results.push(BatchFilmAreaDetection {
                 file_path,
+                frame_id: requested_frame_id,
                 detection,
             });
         }
@@ -16371,7 +17868,12 @@ pub async fn batch_copy_settings(
                         item.runtime_frame_highlight = None;
                     }
                     item.rendered_thumbnail_base64 = None;
-                    clear_film_border_cache_for_file(&state, &item.roll_id, &item.file_path);
+                    clear_film_border_cache_for_frame(
+                        &state,
+                        &item.roll_id,
+                        &item.file_path,
+                        &item.id,
+                    );
                 }
                 if inherited.contains(&key) {
                     if let Some(base_color) = parsed_base_color.as_ref() {
@@ -20456,10 +21958,18 @@ fn render_contact_sheet_snapshot(
     let rendered = if snapshot.pipeline_state.contract == ProcessingContract::LegacyV1
         || is_smart_auto_compatibility(&snapshot.pipeline_state)
     {
-        let mut transformed = decode_export_source(&snapshot.file_path)?;
-        if let Some(region) = params.source_region.as_ref() {
-            transformed = crate::source_region::crop_u16(&transformed, region);
-        }
+        let region = params.source_region.as_ref();
+        let mut transformed = if region.is_some()
+            && uncompressed_tiff_roi_stream_directory(&snapshot.file_path).is_some()
+        {
+            decode_reduced_tiff_for_working_space(&snapshot.file_path, u32::MAX, region)?
+        } else {
+            let source = decode_export_source(&snapshot.file_path)?;
+            match region {
+                Some(region) => crate::source_region::crop_u16(&source, region),
+                None => source,
+            }
+        };
         crate::dust_removal::apply_dust_spots_u16(&mut transformed, &params.dust_spots);
         if geom.angle.abs() > 0.01 {
             let angle_rad = geom.angle.to_radians();
@@ -20507,6 +22017,10 @@ fn render_contact_sheet_snapshot(
         }
         render_shader_equivalent(&transformed, &params, &geom, &base_color, parsed_lut)
     } else {
+        let region_stream_decoded = snapshot.pipeline_state.contract
+            != ProcessingContract::CaptureCorrectedV11
+            && params.source_region.is_some()
+            && uncompressed_tiff_roi_stream_directory(&snapshot.file_path).is_some();
         let decoded_f32 =
             if snapshot.pipeline_state.contract == ProcessingContract::CaptureCorrectedV11 {
                 let capture_result = snapshot
@@ -20533,6 +22047,16 @@ fn render_contact_sheet_snapshot(
                         .map(|(estimate, matrix)| (estimate, None, matrix))
                     }
                 }
+            } else if region_stream_decoded {
+                decode_scanner_profiled_estimate_with_matrix_for_region(
+                    &snapshot.file_path,
+                    DecodeMode::ExportFull,
+                    snapshot.scanner_profile.as_ref(),
+                    u32::MAX,
+                    true,
+                    params.source_region.as_ref(),
+                )
+                .map(|(estimate, matrix)| (estimate, None, matrix))
             } else {
                 decode_scanner_profiled_estimate_with_matrix(
                     &snapshot.file_path,
@@ -20543,11 +22067,14 @@ fn render_contact_sheet_snapshot(
                 .map(|(estimate, matrix)| (estimate, None, matrix))
             }?;
         let (mut input, mut quality_mask, camera_to_display) = decoded_f32;
-        if let Some(region) = params.source_region.as_ref() {
-            let (width, height) = input.dimensions();
-            input = crate::source_region::crop_f32(&input, region);
-            quality_mask = quality_mask
-                .map(|quality| crate::source_region::crop_quality(&quality, width, height, region));
+        if !region_stream_decoded {
+            if let Some(region) = params.source_region.as_ref() {
+                let (width, height) = input.dimensions();
+                input = crate::source_region::crop_f32(&input, region);
+                quality_mask = quality_mask.map(|quality| {
+                    crate::source_region::crop_quality(&quality, width, height, region)
+                });
+            }
         }
         crate::dust_removal::apply_dust_spots_f32(&mut input, &params.dust_spots);
         render_pipeline_state.processing_report.camera_to_display = camera_to_display;
@@ -20740,6 +22267,7 @@ pub async fn batch_export_images(
             warnings: Vec::new(),
         });
     }
+    clear_strip_parent_decode_cache(&state);
     if crate::updater::update_install_in_progress() {
         return Err(crate::updater::UPDATE_INSTALL_ACTIVE_ERROR.to_string());
     }
@@ -20999,6 +22527,16 @@ pub async fn batch_export_images(
         // Process one full-resolution image at a time. Each image still uses
         // Rayon internally, but the outer loop is deliberately sequential so
         // several decoded/rotated/graded 16-bit buffers cannot coexist.
+        // Adjacent virtual subframes share one source file. The one local
+        // parent cache per decode branch lets them reuse that decode and crop
+        // with Rayon, then drops every parent buffer when the batch ends.
+        let mut legacy_parent_cache: Option<(String, ImageBuffer<Rgb<u16>, Vec<u16>>)> = None;
+        let mut modern_parent_cache: Option<(
+            String,
+            ImageBuffer<Rgb<f32>, Vec<f32>>,
+            Option<[f32; 9]>,
+        )> = None;
+        let mut capture_parent_cache: Option<(String, CaptureCorrectedProxyData)> = None;
         export_snapshots.iter().for_each(|snapshot| {
             let file_path = snapshot.file_path.clone();
             // Say which frame is being worked on before the decode starts. A
@@ -21055,6 +22593,16 @@ pub async fn batch_export_images(
             let params_owned = inputs.params;
             let geom_owned = inputs.geom;
             let base_color_owned = inputs.base_color;
+            let normalized_file_path = normalize_path(&file_path);
+            let has_source_region = params_owned.source_region.is_some();
+            if !has_source_region {
+                // Parent buffers only exist to let sibling virtual subframes
+                // share one decode. A regular single-frame export moves its
+                // decoded buffer directly and must not retain any parent.
+                legacy_parent_cache = None;
+                capture_parent_cache = None;
+                modern_parent_cache = None;
+            }
             if snapshot.pipeline_state.processing_report.base_source
                 == crate::pipeline::INHERITED_FILM_BASE_SOURCE
                 && base_color_owned != snapshot.base_color
@@ -21068,14 +22616,51 @@ pub async fn batch_export_images(
             let decoded = if snapshot.pipeline_state.contract == ProcessingContract::LegacyV1
                 || is_smart_auto_compatibility(&snapshot.pipeline_state)
             {
-                decode_export_source(&file_path)
+                (|| -> Result<_, String> {
+                    let region = params_owned.source_region.as_ref();
+                    // Legacy render path: drop parent buffers from the other
+                    // render paths so at most one source parent is resident.
+                    capture_parent_cache = None;
+                    modern_parent_cache = None;
+                    if region.is_some()
+                        && uncompressed_tiff_roi_stream_directory(&file_path).is_some()
+                    {
+                        legacy_parent_cache = None;
+                        return decode_reduced_tiff_for_working_space(
+                            &file_path,
+                            u32::MAX,
+                            region,
+                        )
+                        .map(|crop| (crop, true));
+                    }
+                    let Some(region) = region else {
+                        legacy_parent_cache = None;
+                        let source = decode_export_source(&file_path)?;
+                        return Ok((source, false));
+                    };
+                    if legacy_parent_cache
+                        .as_ref()
+                        .is_some_and(|(cached_path, _)| cached_path != &normalized_file_path)
+                    {
+                        legacy_parent_cache = None;
+                    }
+                    if legacy_parent_cache.is_none() {
+                        let source = decode_export_source(&file_path)?;
+                        legacy_parent_cache = Some((normalized_file_path.clone(), source));
+                    }
+                    let source = &legacy_parent_cache
+                        .as_ref()
+                        .expect("legacy parent cache populated")
+                        .1;
+                    Ok((crate::source_region::crop_u16(source, region), true))
+                })()
             } else {
                 // The v1.1 branch decodes directly into ProPhoto f32 below.
                 // Avoid allocating and retaining a second full-size legacy image.
-                Ok(ImageBuffer::<Rgb<u16>, Vec<u16>>::new(1, 1))
+                Ok((ImageBuffer::<Rgb<u16>, Vec<u16>>::new(1, 1), false))
             };
             match decoded {
-                Ok(original) => {
+                Ok((original, legacy_region_applied)) => {
                     let params = &params_owned;
                     // Export renders the persisted base exactly as Develop
                     // shows it; it never re-measures or writes back.
@@ -21084,17 +22669,59 @@ pub async fn batch_export_images(
                         && !is_smart_auto_compatibility(&snapshot.pipeline_state)
                     {
                         let mut render_pipeline_state = persisted_pipeline_state;
-                        let decoded_f32 = if snapshot.pipeline_state.contract
-                            == ProcessingContract::CaptureCorrectedV11
-                        {
-                            let capture_result = snapshot
-                                .capture_profile
-                                .as_ref()
-                                .ok_or_else(|| "verified Capture Profile is missing".to_string())
-                                .and_then(|profile| decode_capture_corrected_image_buffer(&file_path, profile));
-                            match capture_result {
-                                Ok(capture) => Ok((capture.image, Some(capture.quality), None)),
-                                Err(error) => {
+                        let decoded_f32 = (|| -> Result<_, String> {
+                            if snapshot.pipeline_state.contract
+                                == ProcessingContract::CaptureCorrectedV11
+                            {
+                                let profile = snapshot
+                                    .capture_profile
+                                    .as_ref()
+                                    .ok_or_else(|| "verified Capture Profile is missing".to_string())?;
+                                // Capture render path: release other modes'
+                                // parent buffers before decoding or cropping.
+                                legacy_parent_cache = None;
+                                modern_parent_cache = None;
+                                let cache_key = params.source_region.as_ref().map(|_| {
+                                    format!(
+                                        "{}|capture:{}",
+                                        normalized_file_path, profile.profile_id
+                                    )
+                                });
+                                let mut capture_failure: Option<String> = None;
+                                if let Some(cache_key) = cache_key.as_ref() {
+                                    if capture_parent_cache
+                                        .as_ref()
+                                        .is_some_and(|(cached_key, _)| cached_key != cache_key)
+                                    {
+                                        capture_parent_cache = None;
+                                    }
+                                    if capture_parent_cache.is_none() {
+                                        match decode_capture_corrected_image_buffer(
+                                            &file_path,
+                                            profile,
+                                        ) {
+                                            Ok(capture) => {
+                                                capture_parent_cache =
+                                                    Some((cache_key.clone(), capture));
+                                            }
+                                            Err(error) => capture_failure = Some(error),
+                                        }
+                                    }
+                                } else {
+                                    capture_parent_cache = None;
+                                    match decode_capture_corrected_image_buffer(
+                                        &file_path,
+                                        profile,
+                                    ) {
+                                        Ok(capture) => {
+                                            let CaptureCorrectedProxyData { image, quality } =
+                                                capture;
+                                            return Ok((image, Some(quality), None, false));
+                                        }
+                                        Err(error) => capture_failure = Some(error),
+                                    }
+                                }
+                                if let Some(error) = capture_failure {
                                     let mut fallback_input = snapshot.resolver_input.clone();
                                     fallback_input.runtime_failure = Some(error.clone());
                                     let fallback = resolve_pipeline(&fallback_input);
@@ -21109,25 +22736,113 @@ pub async fn batch_export_images(
                                         fallback.resolved_path,
                                         fallback.processing_report.fallback_reasons.join(",")
                                     ));
+                                } else if let Some(cache_key) = cache_key.as_ref() {
+                                    if let Some((_, capture)) = capture_parent_cache
+                                        .as_ref()
+                                        .filter(|(cached_key, _)| cached_key == cache_key)
+                                    {
+                                        let (width, height) = capture.image.dimensions();
+                                        let region = params
+                                            .source_region
+                                            .as_ref()
+                                            .expect("capture cache requires a source region");
+                                        return Ok((
+                                            crate::source_region::crop_f32_from_roi(
+                                                &capture.image,
+                                                0,
+                                                0,
+                                                width,
+                                                height,
+                                                region,
+                                                None,
+                                            ),
+                                            Some(crate::source_region::crop_quality(
+                                                &capture.quality,
+                                                width,
+                                                height,
+                                                region,
+                                            )),
+                                            None,
+                                            true,
+                                        ));
+                                    }
+                                }
+                            }
+                            // Modern render path: only its own parent buffer
+                            // may remain resident.
+                            legacy_parent_cache = None;
+                            capture_parent_cache = None;
+                            if params.source_region.is_some()
+                                && uncompressed_tiff_roi_stream_directory(&file_path).is_some()
+                            {
+                                modern_parent_cache = None;
+                                return decode_scanner_profiled_estimate_with_matrix_for_region(
+                                    &file_path,
+                                    DecodeMode::ExportFull,
+                                    snapshot.scanner_profile.as_ref(),
+                                    u32::MAX,
+                                    true,
+                                    params.source_region.as_ref(),
+                                )
+                                .map(|(estimate, matrix)| (estimate, None, matrix, true));
+                            }
+                            let scanner_key = snapshot
+                                .scanner_profile
+                                .as_ref()
+                                .map(|profile| {
+                                    format!(
+                                        "{}:{}:{}",
+                                        profile.profile_id,
+                                        profile.config_digest,
+                                        profile.icc_digest
+                                    )
+                                })
+                                .unwrap_or_else(|| "none".to_string());
+                            let cache_key =
+                                format!("{normalized_file_path}|{scanner_key}");
+                            if modern_parent_cache
+                                .as_ref()
+                                .is_some_and(|(cached_key, _, _)| cached_key != &cache_key)
+                            {
+                                modern_parent_cache = None;
+                            }
+                            let Some(region) = params.source_region.as_ref() else {
+                                modern_parent_cache = None;
+                                let (estimate, matrix) =
                                     decode_scanner_profiled_estimate_with_matrix(
                                         &file_path,
                                         DecodeMode::ExportFull,
                                         snapshot.scanner_profile.as_ref(),
                                         u32::MAX,
-                                    )
-                                    .map(|(estimate, matrix)| (estimate, None, matrix))
-                                }
+                                    )?;
+                                return Ok((estimate, None, matrix, false));
+                            };
+                            if modern_parent_cache.is_none() {
+                                let (estimate, matrix) =
+                                    decode_scanner_profiled_estimate_with_matrix(
+                                        &file_path,
+                                        DecodeMode::ExportFull,
+                                        snapshot.scanner_profile.as_ref(),
+                                        u32::MAX,
+                                    )?;
+                                modern_parent_cache = Some((cache_key.clone(), estimate, matrix));
                             }
-                        } else {
-                            decode_scanner_profiled_estimate_with_matrix(
-                                &file_path,
-                                DecodeMode::ExportFull,
-                                snapshot.scanner_profile.as_ref(),
-                                u32::MAX,
-                            )
-                            .map(|(estimate, matrix)| (estimate, None, matrix))
-                        };
-                        let (mut input, mut quality_mask, camera_to_display) = match decoded_f32 {
+                            let (cached_key, estimate, matrix) = modern_parent_cache
+                                .as_ref()
+                                .expect("modern parent cache populated");
+                            debug_assert_eq!(cached_key, &cache_key);
+                            let (width, height) = estimate.dimensions();
+                            Ok((
+                                crate::source_region::crop_f32_from_roi(
+                                    estimate, 0, 0, width, height, region, None,
+                                ),
+                                None,
+                                *matrix,
+                                true,
+                            ))
+                        })();
+                        let (mut input, mut quality_mask, camera_to_display, region_applied) =
+                            match decoded_f32 {
                             Ok(decoded) => decoded,
                             Err(error) => {
                                 lock_mutex(&failures).push(modern_export_failure(
@@ -21139,7 +22854,8 @@ pub async fn batch_export_images(
                                 return;
                             }
                         };
-                        if let Some(region) = params.source_region.as_ref() {
+                        if !region_applied {
+                            if let Some(region) = params.source_region.as_ref() {
                             let (width, height) = input.dimensions();
                             input = crate::source_region::crop_f32(&input, region);
                             quality_mask = quality_mask.map(|quality| {
@@ -21150,6 +22866,7 @@ pub async fn batch_export_images(
                                     region,
                                 )
                             });
+                            }
                         }
                         crate::dust_removal::apply_dust_spots_f32(
                             &mut input,
@@ -21231,8 +22948,10 @@ pub async fn batch_export_images(
                     }
 
                     let mut transformed = original;
+                    if !legacy_region_applied {
                     if let Some(region) = params.source_region.as_ref() {
                         transformed = crate::source_region::crop_u16(&transformed, region);
+                    }
                     }
                     crate::dust_removal::apply_dust_spots_u16(
                         &mut transformed,
@@ -23944,6 +25663,7 @@ pub async fn delete_images(
             removed_state_count,
         )
     };
+    clear_strip_parent_decode_cache(&state);
 
     let ids_to_remove = state
         .items
@@ -24122,6 +25842,7 @@ pub async fn update_roll_density_anchors(
     roll_id: String,
     base: Option<DensityAnchor>,
     full_exposure: Option<DensityAnchor>,
+    sampled_frame_ids: Option<Vec<String>>,
     state: State<'_, EngineState>,
 ) -> Result<DensityAnchors, String> {
     if base.is_none() && full_exposure.is_none() {
@@ -24218,6 +25939,7 @@ pub async fn update_roll_density_anchors(
         .find(|roll| roll.roll_id == roll_id)
         .ok_or_else(|| format!("Roll not found: {roll_id}"))?;
     let mut anchors = roll.density_anchors.clone();
+    let previous_sampled_frame_ids = anchors.sampled_frame_ids.clone();
     // New endpoints invalidate the learned white point; it is re-measured from
     // the Roll's own frames on the next Auto Invert.
     anchors.highlight_fraction = None;
@@ -24236,17 +25958,28 @@ pub async fn update_roll_density_anchors(
     // anchors themselves record them, so re-sampling an endpoint on another
     // frame releases the frame it was measured on before.
     let sampled = sampled_frame_paths_from_anchors(&anchors);
-    anchors.sampled_frame_paths = roll
+    let matching_indices = roll
         .image_paths
         .iter()
-        .filter(|path| {
+        .enumerate()
+        .filter(|(_, path)| {
             sampled.iter().any(|frame| {
                 crate::app_state::normalize_frame_path(frame)
                     == crate::app_state::normalize_frame_path(path)
             })
         })
-        .cloned()
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    anchors.sampled_frame_paths = matching_indices
+        .iter()
+        .filter_map(|index| roll.image_paths.get(*index).cloned())
         .collect();
+    anchors.sampled_frame_ids = resolve_roll_sampled_frame_ids(
+        roll,
+        &matching_indices,
+        sampled_frame_ids,
+        &previous_sampled_frame_ids,
+    );
     if let (Some(base), Some(full)) = (
         anchors.d_min_base.as_ref(),
         anchors.d_max_full_exposure.as_ref(),
@@ -24342,6 +26075,50 @@ pub async fn update_roll_density_anchors(
         }
     }
     Ok(anchors)
+}
+
+fn resolve_roll_sampled_frame_ids(
+    roll: &Roll,
+    matching_indices: &[usize],
+    requested_frame_ids: Option<Vec<String>>,
+    previous_sampled_frame_ids: &[String],
+) -> Vec<String> {
+    let mut requested_ids = requested_frame_ids
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| roll.frame_ids.iter().any(|known| known == id))
+        .collect::<Vec<_>>();
+    let mut deduped_ids = Vec::new();
+    for id in requested_ids.drain(..) {
+        if !deduped_ids.contains(&id) {
+            deduped_ids.push(id);
+        }
+    }
+    if !deduped_ids.is_empty() {
+        return deduped_ids;
+    }
+    if !previous_sampled_frame_ids.is_empty() {
+        // A previous sample only remains valid while its frame still maps to
+        // one of the paths the current anchors were measured on.
+        let retained = previous_sampled_frame_ids
+            .iter()
+            .filter(|id| {
+                roll.frame_ids
+                    .iter()
+                    .position(|known| known == *id)
+                    .is_some_and(|index| matching_indices.contains(&index))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !retained.is_empty() {
+            return retained;
+        }
+    }
+    matching_indices
+        .iter()
+        .filter_map(|index| roll.frame_ids.get(*index).cloned())
+        .filter(|id| !id.is_empty())
+        .collect()
 }
 
 fn promote_roll_state(state: &EngineState, roll_id: &str) -> Result<(), String> {
@@ -27166,6 +28943,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         let state = PipelineState::from_roll_anchors(anchors);
         let mapping = fixed_roll_density_mapping(&state).expect("valid anchors");
@@ -27206,6 +28984,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         let mut state = PipelineState::from_roll_anchors(anchors);
         state.render_mapping = RenderMapping {
@@ -27283,6 +29062,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         let mut state = PipelineState::from_roll_anchors(anchors);
         state.render_mapping = RenderMapping {
@@ -30113,6 +31893,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         let rolls = vec![Roll {
             roll_id: "roll-a".into(),
@@ -30167,6 +31948,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         assert!(!full_only.is_fully_anchored());
         assert_eq!(
@@ -30180,6 +31962,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         assert!(!estimated_and_full.is_fully_anchored());
         assert_eq!(
@@ -30193,6 +31976,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         assert!(complete.is_fully_anchored());
         assert_eq!(
@@ -30225,6 +32009,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         let mut limits = AutoColorLimits {
             d_min: [0.20, 0.35, 0.48],
@@ -30279,6 +32064,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         let mut limits = AutoColorLimits {
             d_min: [0.20, 0.24, 0.32],
@@ -30499,6 +32285,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         let derived = sampled_frame_paths_from_anchors(&anchors);
         assert_eq!(derived, vec![r"G:\DCIM\755ND810\_DSC7758.NEF".to_string()]);
@@ -30532,6 +32319,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         // Every frame of a Roll shares one white point, so that white point has
         // to describe the brightest frame. Under the previous sample-of-five
@@ -30598,6 +32386,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         let mut state = PipelineState::from_roll_anchors(anchors);
         state.render_mapping = RenderMapping {
@@ -30707,6 +32496,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         let mut limits = AutoColorLimits {
             d_min: [0.12, 0.18, 0.24],
@@ -32355,7 +34145,7 @@ mod import_contract_tests {
         // The app auto-detects the film area on the u16 working image; a High
         // confidence gate becomes the frame's calibration points, and every
         // analysis below runs inside it just like Develop would.
-        let legacy_linear_full = decode_reduced_tiff_for_working_space(&frame, u32::MAX)
+        let legacy_linear_full = decode_reduced_tiff_for_working_space(&frame, u32::MAX, None)
             .unwrap_or_else(|error| panic!("working decode failed: {error}"));
         let border = crate::film_border::detect_film_border(&image::DynamicImage::ImageRgb16(
             legacy_linear_full.clone(),
@@ -33723,7 +35513,7 @@ mod import_contract_tests {
         edge: u32,
     ) -> Result<image::ImageBuffer<image::Rgb<u16>, Vec<u16>>, String> {
         if is_scanner_fff_tiff(path) || is_tiff_extension(path) {
-            return decode_reduced_tiff_for_working_space(path, edge)
+            return decode_reduced_tiff_for_working_space(path, edge, None)
                 .or_else(|_| decode_image_buffer(path, DecodeMode::DevelopProxy));
         }
         if is_dng_extension(path) {
@@ -33754,7 +35544,7 @@ mod import_contract_tests {
             return match decode_profiled_tiff_prophoto_estimate(path, edge) {
                 Ok(estimate) => Ok(estimate),
                 Err(_) => {
-                    let linear = decode_reduced_tiff_for_working_space(path, edge)?;
+                    let linear = decode_reduced_tiff_for_working_space(path, edge, None)?;
                     Ok(linear_srgb_u16_to_prophoto_f32(&linear))
                 }
             };
@@ -34185,6 +35975,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: detect_frame_highlight_fraction(estimate, base, span),
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         }
     }
 
@@ -35577,7 +37368,7 @@ mod import_contract_tests {
                 .unwrap();
         assert_estimate_matches(&direct, &expected);
 
-        let working = decode_reduced_tiff_for_working_space(&path_string, u32::MAX).unwrap();
+        let working = decode_reduced_tiff_for_working_space(&path_string, u32::MAX, None).unwrap();
         let generic = decode_image_buffer(&path_string, DecodeMode::ExportFull).unwrap();
         assert_eq!(working, generic);
         let source_pixel = encoded.get_pixel(2, 1).0;
@@ -35870,7 +37661,7 @@ mod import_contract_tests {
             assert_eq!(actual.0, [expected; 3]);
         }
         let working =
-            decode_reduced_tiff_for_working_space(&uncompressed_string, u32::MAX).unwrap();
+            decode_reduced_tiff_for_working_space(&uncompressed_string, u32::MAX, None).unwrap();
         for pixel in working.pixels() {
             let spread = pixel.0.iter().copied().max().unwrap_or_default()
                 - pixel.0.iter().copied().min().unwrap_or_default();
@@ -36928,7 +38719,8 @@ mod import_contract_tests {
         // The fixture really does exercise the divergence: the transport
         // clamps at least one mask channel, and its ProPhoto estimate therefore
         // differs from the direct conversion.
-        let transported = decode_reduced_tiff_for_working_space(&path_string, u32::MAX).unwrap();
+        let transported =
+            decode_reduced_tiff_for_working_space(&path_string, u32::MAX, None).unwrap();
         let mask = transported.get_pixel(6, 3).0;
         assert!(
             mask[0] == u16::MAX || mask[2] == 0,
@@ -39070,6 +40862,7 @@ mod import_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: Some(0.85),
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         });
         assert_eq!(
             fully_anchored.contract,
@@ -39392,7 +41185,7 @@ mod import_contract_tests {
         for path in paths {
             let decode_started = std::time::Instant::now();
             let decoded =
-                decode_reduced_tiff_for_working_space(path.to_string_lossy().as_ref(), 2560)
+                decode_reduced_tiff_for_working_space(path.to_string_lossy().as_ref(), 2560, None)
                     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             assert!(
                 decoded.width() > 256 && decoded.height() > 256,
@@ -39507,7 +41300,7 @@ mod import_contract_tests {
             );
 
             let proxy =
-                decode_reduced_tiff_for_working_space(path.to_string_lossy().as_ref(), 4096)
+                decode_reduced_tiff_for_working_space(path.to_string_lossy().as_ref(), 4096, None)
                     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             assert_eq!(proxy.width().max(proxy.height()), 4096);
             assert!(proxy.as_raw().iter().any(|value| *value > 0));
@@ -41174,6 +42967,7 @@ mod export_contract_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
 
         let source = ImageBuffer::from_pixel(
@@ -42296,6 +44090,7 @@ mod roll_render_tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         }
     }
 
@@ -47749,6 +49544,28 @@ mod strip_subframe_regression_tests {
             .insert(item.id.clone(), Arc::new(RwLock::new(item)));
     }
 
+    fn prepare_proxy_for_test(
+        state: &EngineState,
+        id: &str,
+        target_long_edge: u32,
+    ) -> Result<PreparedProxyResult, String> {
+        tauri::async_runtime::block_on(prepare_proxy_core(
+            state,
+            id.to_string(),
+            Some(target_long_edge),
+            Some(Vec::new()),
+            Some(Vec::new()),
+        ))
+    }
+
+    fn target_phase_a_dir(label: &str) -> PathBuf {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("phaseA-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
     fn subframe_region(
         x: f32,
         y: f32,
@@ -47766,6 +49583,10 @@ mod strip_subframe_regression_tests {
             parent_frame_id: Some(parent.to_string()),
             frame_index: Some(index),
         }
+    }
+
+    fn split_inputs(regions: Vec<SourceRegion>) -> Vec<SplitStripFrameInput> {
+        regions.into_iter().map(Into::into).collect()
     }
 
     #[test]
@@ -47793,10 +49614,10 @@ mod strip_subframe_regression_tests {
         let split = split_strip_frame_with_connection(
             &state,
             "parent",
-            vec![
+            split_inputs(vec![
                 subframe_region(0.0, 0.0, 0.5, 1.0, "parent", 1),
                 subframe_region(0.5, 0.0, 0.5, 1.0, "parent", 2),
-            ],
+            ]),
             &mut connection,
         )
         .unwrap();
@@ -47804,12 +49625,408 @@ mod strip_subframe_regression_tests {
         for item in split {
             let entry = state.items.get(&item.id).unwrap();
             let child = read_lock(entry.value());
-            assert_eq!(child.geom, GeometryState::default());
+            let mut expected_geom = GeometryState::default();
+            expected_geom.calibration_confirmed = true;
+            expected_geom.calibration_points =
+                Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+            assert_eq!(child.geom, expected_geom);
             assert_eq!(child.base_color, BaseColor::default());
             assert!(child.params.dust_spots.is_empty());
             assert_eq!(child.params.film_polarity, FilmPolarity::Positive);
             assert_eq!(child.params.film_mode, FilmMode::BW);
         }
+    }
+
+    fn write_synthetic_gray8_tiff(
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        use std::io::Write;
+        fn entry_u16(tag: u16, value: u16) -> [u8; 12] {
+            let mut entry = [0u8; 12];
+            entry[0..2].copy_from_slice(&tag.to_le_bytes());
+            entry[2..4].copy_from_slice(&3u16.to_le_bytes());
+            entry[4..8].copy_from_slice(&1u32.to_le_bytes());
+            entry[8..10].copy_from_slice(&value.to_le_bytes());
+            entry
+        }
+        fn entry_u32(tag: u16, value: u32) -> [u8; 12] {
+            let mut entry = [0u8; 12];
+            entry[0..2].copy_from_slice(&tag.to_le_bytes());
+            entry[2..4].copy_from_slice(&4u16.to_le_bytes());
+            entry[4..8].copy_from_slice(&1u32.to_le_bytes());
+            entry[8..12].copy_from_slice(&value.to_le_bytes());
+            entry
+        }
+        let entry_count = 11usize;
+        let data_offset = (8 + 2 + entry_count * 12 + 4) as u32;
+        let byte_count = width
+            .checked_mul(height)
+            .ok_or_else(|| "synthetic TIFF size overflow".to_string())?;
+        let mut file = std::fs::File::create(path)
+            .map_err(|error| format!("Cannot create synthetic TIFF: {error}"))?;
+        let mut header = Vec::new();
+        header.extend_from_slice(b"II");
+        header.extend_from_slice(&42u16.to_le_bytes());
+        header.extend_from_slice(&8u32.to_le_bytes());
+        header.extend_from_slice(&(entry_count as u16).to_le_bytes());
+        for entry in [
+            entry_u32(256, width),
+            entry_u32(257, height),
+            entry_u16(258, 8),
+            entry_u16(259, 1),
+            entry_u16(262, 1),
+            entry_u32(273, data_offset),
+            entry_u16(277, 1),
+            entry_u32(278, height),
+            entry_u32(279, byte_count),
+            entry_u16(284, 1),
+            entry_u16(274, 1),
+        ] {
+            header.extend_from_slice(&entry);
+        }
+        header.extend_from_slice(&0u32.to_le_bytes());
+        file.write_all(&header)
+            .map_err(|error| format!("Cannot write synthetic TIFF header: {error}"))?;
+        let mut row = vec![0u8; width as usize];
+        for y in 0..height {
+            for (x, value) in row.iter_mut().enumerate() {
+                *value = ((x * 3 + y as usize * 5) % 251) as u8;
+            }
+            file.write_all(&row)
+                .map_err(|error| format!("Cannot write synthetic TIFF row: {error}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn uncompressed_tiff_region_stream_returns_native_full_subframe_dimensions() {
+        let root = target_phase_a_dir("tiff-region-stream");
+        let path = root.join("long-strip.tif");
+        let width = 2000u32;
+        let height = 12000u32;
+        write_synthetic_gray8_tiff(&path, width, height).unwrap();
+        let path_text = path.to_string_lossy().to_string();
+        let directory = read_classic_tiff_directory(&path_text, 0).unwrap();
+        assert_eq!((directory.width, directory.height), (width, height));
+        let region = SourceRegion {
+            x: 0.1,
+            y: 0.3,
+            width: 0.45,
+            height: 0.15,
+            ..Default::default()
+        };
+        let image = decode_uncompressed_tiff_directory_region_reduced(
+            &path_text,
+            directory.clone(),
+            &region,
+            2560,
+        )
+        .unwrap();
+        assert_eq!(image.dimensions(), (900, 1800));
+        let expected_pixel = |x: usize, y: usize| {
+            let value = ((x * 3 + y * 5) % 251) as u16;
+            [value * 257; 3]
+        };
+        assert_eq!(image.get_pixel(0, 0).0, expected_pixel(200, 3600));
+        assert_eq!(image.get_pixel(899, 1799).0, expected_pixel(1099, 5399));
+
+        let thumbnail = build_split_subframe_thumbnails(
+            &path_text,
+            FALLBACK_THUMB,
+            1,
+            std::slice::from_ref(&region),
+        );
+        let thumbnail_image = decode_base64_image(&thumbnail[0]).unwrap();
+        assert_eq!(
+            thumbnail_image.width().max(thumbnail_image.height()),
+            SUBFRAME_THUMBNAIL_LONG_EDGE
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uncompressed_tiff_region_stream_matches_full_tilted_crop() {
+        let root = target_phase_a_dir("tiff-region-tilt");
+        let path = root.join("tilted.tif");
+        write_synthetic_gray8_tiff(&path, 420, 300).unwrap();
+        let path_text = path.to_string_lossy().to_string();
+        let directory = read_classic_tiff_directory(&path_text, 0).unwrap();
+        let region = SourceRegion {
+            x: 0.18,
+            y: 0.14,
+            width: 0.56,
+            height: 0.52,
+            angle_degrees: 7.5,
+            ..Default::default()
+        };
+        let full =
+            decode_uncompressed_tiff_directory_reduced(&path_text, directory.clone(), u32::MAX)
+                .unwrap();
+        let expected = crate::source_region::crop_u16_from_roi(
+            &full,
+            0,
+            0,
+            full.width(),
+            full.height(),
+            &region,
+            Some(180),
+        );
+        let actual = decode_uncompressed_tiff_directory_region_reduced(
+            &path_text,
+            directory.clone(),
+            &region,
+            180,
+        )
+        .unwrap();
+        assert_eq!(actual.dimensions(), expected.dimensions());
+        for (left, right) in actual.pixels().zip(expected.pixels()) {
+            for channel in 0..3 {
+                assert!(
+                    (i32::from(left[channel]) - i32::from(right[channel])).abs() <= 1,
+                    "tilted ROI decode differs from full crop by more than one LSB"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uncompressed_tiff_region_downsample_keeps_corner_colors_and_matches_full_crop() {
+        let root = target_phase_a_dir("tiff-region-corner-colors");
+        let path = root.join("four-color.tif");
+        let (width, height) = (400u32, 300u32);
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let color = if (x as i32 - 200).abs() < 20 && (y as i32 - 150).abs() < 20 {
+                    [60000, 4000, 60000]
+                } else if x < 200 && y < 150 {
+                    [60000, 4000, 4000]
+                } else if x >= 200 && y < 150 {
+                    [4000, 60000, 4000]
+                } else if x < 200 {
+                    [4000, 4000, 60000]
+                } else {
+                    [60000, 60000, 4000]
+                };
+                pixels.push(color);
+            }
+        }
+        write_test_rgb16_tiff(&path, width, height, 1, &pixels);
+        let path_text = path.to_string_lossy().to_string();
+        let directory = read_classic_tiff_directory(&path_text, 0).unwrap();
+        let region = SourceRegion {
+            x: 0.125,
+            y: 0.1,
+            width: 0.75,
+            height: 0.8,
+            ..Default::default()
+        };
+        let actual = decode_uncompressed_tiff_directory_region_reduced(
+            &path_text,
+            directory.clone(),
+            &region,
+            120,
+        )
+        .unwrap();
+        assert_eq!(actual.dimensions(), (120, 96));
+        let expected_corners = [
+            [60000u16, 4000, 4000],
+            [4000, 60000, 4000],
+            [4000, 4000, 60000],
+            [60000, 60000, 4000],
+        ];
+        let (output_width, output_height) = actual.dimensions();
+        let actual_corners = [
+            actual.get_pixel(0, 0).0,
+            actual.get_pixel(output_width - 1, 0).0,
+            actual.get_pixel(0, output_height - 1).0,
+            actual.get_pixel(output_width - 1, output_height - 1).0,
+        ];
+        for (index, (actual_corner, expected_corner)) in actual_corners
+            .iter()
+            .zip(expected_corners.iter())
+            .enumerate()
+        {
+            for channel in 0..3 {
+                assert!(
+                    (i32::from(actual_corner[channel]) - i32::from(expected_corner[channel])).abs()
+                        <= 2,
+                    "corner {index} channel {channel}: expected {expected_corner:?}, got {actual_corner:?}"
+                );
+            }
+        }
+        let actual_center = actual.get_pixel(output_width / 2, output_height / 2).0;
+        for channel in 0..3 {
+            assert!(
+                (i32::from(actual_center[channel]) - i32::from([60000u16, 4000, 60000][channel]))
+                    .abs()
+                    <= 2,
+                "center channel {channel}: expected [60000, 4000, 60000], got {actual_center:?}"
+            );
+        }
+
+        let full =
+            decode_uncompressed_tiff_directory_reduced(&path_text, directory, u32::MAX).unwrap();
+        let reference = crate::source_region::crop_u16_from_roi(
+            &full,
+            0,
+            0,
+            full.width(),
+            full.height(),
+            &region,
+            Some(120),
+        );
+        assert_eq!(actual.dimensions(), reference.dimensions());
+        for (streamed, cropped) in actual.pixels().zip(reference.pixels()) {
+            for channel in 0..3 {
+                assert!(
+                    (i32::from(streamed[channel]) - i32::from(cropped[channel])).abs() <= 1,
+                    "streamed downsampled TIFF differs from full crop by more than one LSB"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_parent_decode_cache_hits_siblings_evicts_on_file_change_and_restore_clears() {
+        let root = target_phase_a_dir("parent-cache");
+        let image_a = root.join("strip-a.png");
+        let image_b = root.join("strip-b.png");
+        image::DynamicImage::ImageRgb8(ImageBuffer::from_fn(1200, 800, |x, y| {
+            Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }))
+        .save_with_format(&image_a, image::ImageFormat::Png)
+        .unwrap();
+        image::DynamicImage::ImageRgb8(ImageBuffer::from_fn(900, 600, |x, y| {
+            Rgb([(y % 256) as u8, (x % 256) as u8, 80])
+        }))
+        .save_with_format(&image_b, image::ImageFormat::Png)
+        .unwrap();
+        let path_a = image_a.to_string_lossy().to_string();
+        let path_b = image_b.to_string_lossy().to_string();
+
+        let state = EngineState::new();
+        let mut roll = test_roll(
+            "cache-roll",
+            &[&path_a, &path_a, &path_b],
+            &["child-a1", "child-a2", "child-b"],
+        );
+        roll.film_polarity = crate::app_state::FilmPolarity::Negative;
+        for (id, path, region) in [
+            (
+                "child-a1",
+                path_a.as_str(),
+                SourceRegion {
+                    x: 0.05,
+                    y: 0.1,
+                    width: 0.4,
+                    height: 0.8,
+                    ..Default::default()
+                },
+            ),
+            (
+                "child-a2",
+                path_a.as_str(),
+                SourceRegion {
+                    x: 0.55,
+                    y: 0.1,
+                    width: 0.4,
+                    height: 0.8,
+                    ..Default::default()
+                },
+            ),
+            (
+                "child-b",
+                path_b.as_str(),
+                SourceRegion {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.8,
+                    height: 0.8,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut item = test_item(id, "cache-roll", path);
+            item.params.source_region = Some(region);
+            item.pipeline_state = PipelineState::smart_auto();
+            insert_item(&state, item);
+        }
+        *write_lock(&state.rolls) = vec![roll];
+        let run_prepare = |id: &str, target: u32| {
+            tauri::async_runtime::block_on(prepare_proxy_core(
+                &state,
+                id.to_string(),
+                Some(target),
+                Some(Vec::new()),
+                Some(Vec::new()),
+            ))
+            .unwrap()
+        };
+
+        let first = run_prepare("child-a1", 2560);
+        assert_eq!(first.long_edge, 640);
+        let cached_a = read_lock(&state.strip_parent_decode_cache)
+            .clone()
+            .expect("first sibling decode should populate the parent cache");
+        assert!(cached_a.key.normalized_file_path.ends_with("strip-a.png"));
+        assert!(cached_a.estimated_bytes <= crate::app_state::MAX_PARENT_DECODE_CACHE_BYTES);
+
+        let second = run_prepare("child-a2", 2560);
+        assert_eq!(second.long_edge, 640);
+        let cached_a_after = read_lock(&state.strip_parent_decode_cache)
+            .clone()
+            .expect("sibling should reuse the cached parent");
+        assert!(
+            std::sync::Arc::ptr_eq(&cached_a, &cached_a_after),
+            "second sibling must hit the one-slot parent cache without decoding again"
+        );
+
+        let third = run_prepare("child-b", 2560);
+        assert_eq!(third.long_edge, 720);
+        let cached_b = read_lock(&state.strip_parent_decode_cache)
+            .clone()
+            .expect("different source path should replace the cached parent");
+        assert!(!std::sync::Arc::ptr_eq(&cached_a, &cached_b));
+        assert!(cached_b.key.normalized_file_path.ends_with("strip-b.png"));
+
+        evict_strip_parent_decode_cache_if_path_changed(&state, &path_a);
+        assert!(
+            read_lock(&state.strip_parent_decode_cache).is_none(),
+            "switching to a different source path should evict the cached parent"
+        );
+        {
+            let entry = state.items.get("child-b").unwrap();
+            let mut item = write_lock(entry.value());
+            item.proxy_image = None;
+            item.runtime_pipeline_key = None;
+        }
+        let _ = run_prepare("child-b", 2560);
+        assert!(read_lock(&state.strip_parent_decode_cache).is_some());
+
+        let mut parent = test_item("parent-b", "cache-roll", &path_b);
+        parent.in_library = false;
+        let parent_entry = Arc::new(RwLock::new(parent));
+        state
+            .items
+            .insert("parent-b".to_string(), parent_entry.clone());
+        let restored = apply_restored_strip_parent_state(
+            &state,
+            "parent-b",
+            parent_entry.clone(),
+            &["child-b".to_string()],
+            vec![],
+        );
+        assert_eq!(restored.id, "parent-b");
+        assert!(read_lock(&state.strip_parent_decode_cache).is_none());
+        assert!(!state.items.contains_key("child-b"));
+        assert!(read_lock(&parent_entry).in_library);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -47825,9 +50042,13 @@ mod strip_subframe_regression_tests {
             subframe_region(0.0, 0.0, 0.5, 1.0, "parent", 1),
             subframe_region(0.5, 0.0, 0.5, 1.0, "parent", 2),
         ];
-        let first =
-            split_strip_frame_with_connection(&state, "parent", first_regions, &mut connection)
-                .unwrap();
+        let first = split_strip_frame_with_connection(
+            &state,
+            "parent",
+            split_inputs(first_regions),
+            &mut connection,
+        )
+        .unwrap();
         assert_eq!(first.len(), 2);
         let first_id = first[0].id.clone();
         let second_id = first[1].id.clone();
@@ -47875,7 +50096,7 @@ mod strip_subframe_regression_tests {
         let second = split_strip_frame_with_connection(
             &state,
             "parent",
-            vec![adjusted_first.clone(), adjusted_second],
+            split_inputs(vec![adjusted_first.clone(), adjusted_second]),
             &mut connection,
         )
         .unwrap();
@@ -47901,10 +50122,21 @@ mod strip_subframe_regression_tests {
             preserved.params.lut.lut_id.as_deref(),
             Some("builtin:cinema-print/kodak-2383")
         );
-        assert_eq!(preserved.params.dust_spots, vec![dust]);
+        assert!(
+            preserved.params.dust_spots.is_empty(),
+            "without readable source dimensions, changed regions cannot keep stale dust coordinates"
+        );
         assert_eq!(preserved.params.source_region, Some(adjusted_first.clone()));
         assert_eq!(preserved.geom.angle, 1.5);
-        assert_eq!(preserved.geom.crop_rect.x, 0.1);
+        assert_eq!(
+            preserved.geom.crop_rect,
+            crate::app_state::CropRect::default()
+        );
+        assert_eq!(
+            preserved.geom.calibration_points,
+            Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        );
+        assert!(preserved.geom.calibration_confirmed);
         assert_eq!(preserved.base_color.base_r, 101);
         assert_eq!(
             preserved.pipeline_state.processing_report.render_route,
@@ -47929,8 +50161,9 @@ mod strip_subframe_regression_tests {
         let geom: GeometryState = serde_json::from_str(&persisted.1).unwrap();
         let base_color: BaseColor = serde_json::from_str(&persisted.2).unwrap();
         assert!(params.inversion_enabled);
-        assert_eq!(params.dust_spots.len(), 1);
+        assert!(params.dust_spots.is_empty());
         assert_eq!(geom.angle, 1.5);
+        assert_eq!(geom.crop_rect, crate::app_state::CropRect::default());
         assert_eq!(base_color.base_r, 101);
         assert!(persisted.3.contains("custom-route"));
 
@@ -47938,7 +50171,7 @@ mod strip_subframe_regression_tests {
         let third = split_strip_frame_with_connection(
             &state,
             "parent",
-            vec![adjusted_first],
+            split_inputs(vec![adjusted_first]),
             &mut connection,
         )
         .unwrap();
@@ -47955,6 +50188,381 @@ mod strip_subframe_regression_tests {
             .unwrap();
         assert_eq!(remaining_second_rows, 0);
         assert_eq!(read_lock(&state.rolls)[0].frame_ids, vec![first_id]);
+    }
+
+    #[test]
+    fn strip_split_ipc_fields_round_trip_and_legacy_frames_stay_compatible() {
+        let input: SplitStripFrameInput = serde_json::from_str(
+            r#"{"x":0.1,"y":0.2,"width":0.3,"height":0.4,"angle_degrees":1.5,"parent_frame_id":"parent","frame_index":2,"existing_frame_id":"child-1","rotate_90_count":3}"#,
+        )
+        .unwrap();
+        assert_eq!(input.region.x, 0.1);
+        assert_eq!(input.region.parent_frame_id.as_deref(), Some("parent"));
+        assert_eq!(input.region.frame_index, Some(2));
+        assert_eq!(input.existing_frame_id.as_deref(), Some("child-1"));
+        assert_eq!(input.rotate_90_count, Some(3));
+
+        let legacy: SplitStripFrameInput = serde_json::from_str(
+            r#"{"x":0.1,"y":0.2,"width":0.3,"height":0.4,"angle_degrees":1.5}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.region.x, 0.1);
+        assert_eq!(legacy.existing_frame_id, None);
+        assert_eq!(legacy.rotate_90_count, None);
+
+        let view = StripFrameView {
+            x: 0.1,
+            y: 0.2,
+            width: 0.3,
+            height: 0.4,
+            angle_degrees: 1.5,
+            frame_index: 2,
+            existing_frame_id: Some("child-1".to_string()),
+            rotate_90_count: 3,
+        };
+        let encoded = serde_json::to_value(&view).unwrap();
+        assert_eq!(encoded["existing_frame_id"], "child-1");
+        assert_eq!(encoded["rotate_90_count"], 3);
+        let legacy_view: StripFrameView = serde_json::from_str(
+            r#"{"x":0.1,"y":0.2,"width":0.3,"height":0.4,"angle_degrees":1.5,"frame_index":2}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_view.existing_frame_id, None);
+        assert_eq!(legacy_view.rotate_90_count, 0);
+    }
+
+    #[test]
+    fn resplitting_matches_stable_frame_ids_across_insertions_and_deletions() {
+        let root = target_phase_a_dir("resplit-stable-ids");
+        let path = root.join("strip.tif");
+        write_synthetic_gray8_tiff(&path, 1200, 500).unwrap();
+        let path_text = path.to_string_lossy().to_string();
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        let state = EngineState::new();
+        let parent = test_item("parent", "strip-roll", &path_text);
+        insert_item(&state, parent);
+        *write_lock(&state.rolls) =
+            vec![test_roll("strip-roll", &[path_text.as_str()], &["parent"])];
+
+        let initial_regions = vec![
+            subframe_region(0.02, 0.02, 0.28, 0.96, "parent", 1),
+            subframe_region(0.35, 0.02, 0.28, 0.96, "parent", 2),
+            subframe_region(0.68, 0.02, 0.28, 0.96, "parent", 3),
+        ];
+        let initial = split_strip_frame_with_connection(
+            &state,
+            "parent",
+            split_inputs(initial_regions.clone()),
+            &mut connection,
+        )
+        .unwrap();
+        let ids = initial
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>();
+        let dust: DustSpot = serde_json::from_str(
+            r#"{"id":"dust-a","kind":"stroke","mode":"heal","points":[[0.2,0.2],[0.7,0.5]],"radius":0.015,"source_offset":[0.02,-0.01]}"#,
+        )
+        .unwrap();
+        for (index, id) in ids.iter().enumerate() {
+            let entry = state.items.get(id).unwrap();
+            let mut item = write_lock(entry.value());
+            item.params.tone.contrast = 11.0 + index as f32;
+            item.params.exposure.exposure = 0.25 * (index as f32 + 1.0);
+            item.params.dust_spots = vec![dust.clone()];
+            item.geom.angle = 0.5 * index as f32;
+            item.geom.crop_rect = crate::app_state::CropRect {
+                x: 0.05 + index as f32 * 0.02,
+                y: 0.06,
+                width: 0.7,
+                height: 0.8,
+            };
+            item.geom.rotate_90_count = index as i32;
+            item.geom.calibration_points = Some([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]);
+            item.geom.calibration_confirmed = true;
+            item.pipeline_state.processing_report.analysis_window_rule = 7;
+            item.pipeline_state
+                .processing_report
+                .analysis_geometry_fingerprint = format!("fingerprint-{index}");
+            item.pipeline_state.content_range = Some(ContentRange {
+                low: [0.01, 0.02, 0.03],
+                high: [0.8, 0.9, 1.0],
+                source_scope: crate::app_state::ContentRangeScope::FilmArea,
+                percentile_method: "test".to_string(),
+            });
+            item.rendered_thumbnail_base64 = Some("rendered".to_string());
+            item.original_proxy = Some(ImageBuffer::from_pixel(1, 1, Rgb([4, 5, 6])));
+            item.proxy_image = Some(ImageBuffer::from_pixel(1, 1, Rgb([7, 8, 9])));
+            item.runtime_pipeline_key = Some(format!("runtime-{index}"));
+        }
+
+        // Insert a new frame at the front that overlaps the first old region,
+        // and delete the middle old frame. Explicit ids must still win.
+        let inserted = subframe_region(0.02, 0.02, 0.12, 0.96, "parent", 1);
+        let inputs = vec![
+            SplitStripFrameInput {
+                region: inserted.clone(),
+                existing_frame_id: None,
+                rotate_90_count: Some(2),
+            },
+            SplitStripFrameInput {
+                region: initial_regions[0].clone(),
+                existing_frame_id: Some(ids[0].clone()),
+                rotate_90_count: Some(0),
+            },
+            SplitStripFrameInput {
+                region: initial_regions[2].clone(),
+                existing_frame_id: Some(ids[2].clone()),
+                rotate_90_count: Some(2),
+            },
+        ];
+        let second =
+            split_strip_frame_with_connection(&state, "parent", inputs, &mut connection).unwrap();
+        assert_eq!(second.len(), 3);
+        assert!(!second.iter().any(|item| item.id == ids[1]));
+        assert!(!state.items.contains_key(&ids[1]));
+        let new_child = second[0].id.clone();
+        assert_ne!(new_child, ids[0]);
+        assert_ne!(new_child, ids[2]);
+        assert_eq!(second[1].id, ids[0]);
+        assert_eq!(second[2].id, ids[2]);
+
+        for (index, id) in [ids[0].as_str(), ids[2].as_str()].into_iter().enumerate() {
+            let original_index = if index == 0 { 0 } else { 2 };
+            let entry = state.items.get(id).unwrap();
+            let item = read_lock(entry.value());
+            assert_eq!(item.params.tone.contrast, 11.0 + original_index as f32);
+            assert_eq!(item.params.dust_spots, vec![dust.clone()]);
+            assert_eq!(item.geom.angle, 0.5 * original_index as f32);
+            assert_eq!(
+                item.geom.crop_rect,
+                crate::app_state::CropRect {
+                    x: 0.05 + original_index as f32 * 0.02,
+                    y: 0.06,
+                    width: 0.7,
+                    height: 0.8,
+                }
+            );
+            assert_eq!(
+                item.geom.calibration_points,
+                Some([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]])
+            );
+            assert_eq!(
+                item.pipeline_state.processing_report.analysis_window_rule,
+                7
+            );
+            assert_eq!(
+                item.pipeline_state
+                    .processing_report
+                    .analysis_geometry_fingerprint,
+                format!("fingerprint-{original_index}")
+            );
+            assert!(item.pipeline_state.content_range.is_some());
+            assert_eq!(
+                item.geom.rotate_90_count,
+                if original_index == 0 { 0 } else { 2 }
+            );
+        }
+        let preserved_entry = state.items.get(&ids[2]).unwrap();
+        let preserved_original = read_lock(preserved_entry.value());
+        assert_eq!(
+            preserved_original.rendered_thumbnail_base64.as_deref(),
+            Some("rendered")
+        );
+        assert!(preserved_original.proxy_image.is_some());
+        assert_eq!(
+            preserved_original.runtime_pipeline_key.as_deref(),
+            Some("runtime-2")
+        );
+        drop(preserved_original);
+        let created_entry = state.items.get(&new_child).unwrap();
+        let created = read_lock(created_entry.value());
+        assert_eq!(created.geom.rotate_90_count, 2);
+        assert!(created.params.dust_spots.is_empty());
+        assert_eq!(created.params.tone.contrast, 0.0);
+        assert_eq!(
+            read_lock(&state.rolls)[0].frame_ids,
+            vec![new_child, ids[0].clone(), ids[2].clone()]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resplitting_changed_region_invalidates_analysis_remaps_dust_and_resets_film_area() {
+        let root = target_phase_a_dir("resplit-changed-region");
+        let path = root.join("strip.tif");
+        write_synthetic_gray8_tiff(&path, 1000, 600).unwrap();
+        let path_text = path.to_string_lossy().to_string();
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        let state = EngineState::new();
+        let parent = test_item("parent", "strip-roll", &path_text);
+        insert_item(&state, parent);
+        *write_lock(&state.rolls) =
+            vec![test_roll("strip-roll", &[path_text.as_str()], &["parent"])];
+        let old_region = subframe_region(0.10, 0.10, 0.40, 0.60, "parent", 1);
+        let initial = split_strip_frame_with_connection(
+            &state,
+            "parent",
+            split_inputs(vec![old_region.clone()]),
+            &mut connection,
+        )
+        .unwrap();
+        let child_id = initial[0].id.clone();
+        let spots: Vec<DustSpot> = vec![
+            serde_json::from_str(
+                r#"{"id":"spot","kind":"spot","mode":"heal","points":[[0.5,0.5]],"radius":0.03,"source_offset":[0.0,0.0]}"#,
+            )
+            .unwrap(),
+            serde_json::from_str(
+                r#"{"id":"clone","kind":"spot","mode":"clone","points":[[0.25,0.4]],"radius":0.02,"source_offset":[0.06,-0.04]}"#,
+            )
+            .unwrap(),
+            serde_json::from_str(
+                r#"{"id":"outside","kind":"spot","mode":"heal","points":[[0.0,0.0]],"radius":0.01,"source_offset":[0.0,0.0]}"#,
+            )
+            .unwrap(),
+        ];
+        {
+            let entry = state.items.get(&child_id).unwrap();
+            let mut item = write_lock(entry.value());
+            item.params.film_polarity = FilmPolarity::Positive;
+            item.params.inversion_enabled = true;
+            item.params.density.gamma = 1.4;
+            item.params.tone.contrast = 22.0;
+            item.params.exposure.exposure = 0.7;
+            item.params.detail.texture = 15.0;
+            item.params.lut.lut_id = Some("builtin:cinema-print/kodak-2383".to_string());
+            item.params.lut.lut_opacity = 0.8;
+            item.params.dust_spots = spots.clone();
+            item.geom.angle = 2.5;
+            item.geom.rotate_90_count = 1;
+            item.geom.crop_rect = crate::app_state::CropRect {
+                x: 0.12,
+                y: 0.15,
+                width: 0.5,
+                height: 0.6,
+            };
+            item.geom.calibration_points = Some([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]);
+            item.geom.calibration_confirmed = true;
+            item.base_color = BaseColor {
+                base_r: 111,
+                base_g: 222,
+                base_b: 333,
+            };
+            item.pipeline_state.processing_report.render_route = "custom-route".to_string();
+            item.pipeline_state.processing_report.analysis_window_rule = 9;
+            item.pipeline_state
+                .processing_report
+                .analysis_geometry_fingerprint = "old-fingerprint".to_string();
+            item.pipeline_state.content_range = Some(ContentRange {
+                low: [0.01, 0.02, 0.03],
+                high: [0.8, 0.9, 1.0],
+                source_scope: crate::app_state::ContentRangeScope::FilmArea,
+                percentile_method: "test".to_string(),
+            });
+            item.rendered_thumbnail_base64 = Some("rendered".to_string());
+            item.original_proxy = Some(ImageBuffer::from_pixel(1, 1, Rgb([1, 1, 1])));
+            item.proxy_image = Some(ImageBuffer::from_pixel(1, 1, Rgb([2, 2, 2])));
+            item.prophoto_estimate_proxy = Some(ImageBuffer::from_pixel(1, 1, Rgb([0.5f32; 3])));
+            item.runtime_pipeline_key = Some("runtime".to_string());
+            item.runtime_pipeline_state = Some(PipelineState::default());
+        }
+        let new_region = SourceRegion {
+            x: 0.12,
+            y: 0.05,
+            width: 0.42,
+            height: 0.70,
+            angle_degrees: 6.0,
+            parent_frame_id: Some("parent".to_string()),
+            frame_index: Some(1),
+        };
+        let changed = split_strip_frame_with_connection(
+            &state,
+            "parent",
+            vec![SplitStripFrameInput {
+                region: new_region.clone(),
+                existing_frame_id: Some(child_id.clone()),
+                rotate_90_count: Some(3),
+            }],
+            &mut connection,
+        )
+        .unwrap();
+        assert_eq!(changed[0].id, child_id);
+        let expected_dust = crate::source_region::remap_dust_spots_between_regions(
+            &spots,
+            1000,
+            600,
+            &old_region,
+            &new_region,
+        );
+        assert_eq!(expected_dust.len(), 2);
+        assert!(expected_dust.iter().all(|spot| spot.id != "outside"));
+        let entry = state.items.get(&child_id).unwrap();
+        let item = read_lock(entry.value());
+        assert_eq!(item.params.film_polarity, FilmPolarity::Positive);
+        assert!(item.params.inversion_enabled);
+        assert_eq!(item.params.density.gamma, 1.4);
+        assert_eq!(item.params.tone.contrast, 22.0);
+        assert_eq!(item.params.exposure.exposure, 0.7);
+        assert_eq!(item.params.detail.texture, 15.0);
+        assert_eq!(
+            item.params.lut.lut_id.as_deref(),
+            Some("builtin:cinema-print/kodak-2383")
+        );
+        assert_eq!(item.params.lut.lut_opacity, 0.8);
+        assert_eq!(item.params.dust_spots, expected_dust);
+        assert_eq!(item.params.source_region, Some(new_region.clone()));
+        assert_eq!(item.base_color.base_r, 111);
+        assert_eq!(item.geom.angle, 2.5);
+        assert_eq!(item.geom.rotate_90_count, 3);
+        assert_eq!(item.geom.crop_rect, crate::app_state::CropRect::default());
+        assert_eq!(
+            item.geom.calibration_points,
+            Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        );
+        assert!(item.geom.calibration_confirmed);
+        assert_eq!(
+            item.pipeline_state.processing_report.analysis_window_rule,
+            0
+        );
+        assert!(item
+            .pipeline_state
+            .processing_report
+            .analysis_geometry_fingerprint
+            .is_empty());
+        assert!(item.pipeline_state.content_range.is_none());
+        assert_eq!(
+            item.pipeline_state.processing_report.render_route,
+            "custom-route"
+        );
+        assert!(item.rendered_thumbnail_base64.is_none());
+        assert!(item.original_proxy.is_none());
+        assert!(item.proxy_image.is_none());
+        assert!(item.prophoto_estimate_proxy.is_none());
+        assert!(item.runtime_pipeline_state.is_none());
+        assert!(item.runtime_pipeline_key.is_none());
+        drop(item);
+        drop(entry);
+        let views = existing_strip_frame_views(&state, "parent");
+        assert_eq!(views.len(), 1);
+        assert_eq!(
+            views[0].existing_frame_id.as_deref(),
+            Some(child_id.as_str())
+        );
+        assert_eq!(views[0].rotate_90_count, 3);
+        let persisted: String = connection
+            .query_row(
+                "SELECT geom FROM image_states WHERE frame_id = ?1",
+                [&child_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let persisted_geom: GeometryState = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(persisted_geom.rotate_90_count, 3);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -48006,6 +50614,361 @@ mod strip_subframe_regression_tests {
             .join(format!("strip-relocation-{label}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    fn normalized_luminance_grid(image: &ImageBuffer<Rgb<u16>, Vec<u16>>) -> Vec<f32> {
+        const POSITIONS: [f32; 5] = [0.06, 0.28, 0.5, 0.72, 0.94];
+        let (width, height) = image.dimensions();
+        let mut samples = Vec::with_capacity(POSITIONS.len() * POSITIONS.len());
+        for v in POSITIONS {
+            for u in POSITIONS {
+                let x = (u * (width - 1) as f32).round() as u32;
+                let y = (v * (height - 1) as f32).round() as u32;
+                let pixel = image.get_pixel(x.min(width - 1), y.min(height - 1));
+                samples.push(
+                    (0.2126 * f32::from(pixel[0])
+                        + 0.7152 * f32::from(pixel[1])
+                        + 0.0722 * f32::from(pixel[2]))
+                        / 65535.0,
+                );
+            }
+        }
+        samples
+    }
+
+    fn pearson_correlation(left: &[f32], right: &[f32]) -> f32 {
+        assert_eq!(left.len(), right.len());
+        let count = left.len() as f32;
+        let mean_left = left.iter().sum::<f32>() / count;
+        let mean_right = right.iter().sum::<f32>() / count;
+        let mut covariance = 0.0f32;
+        let mut variance_left = 0.0f32;
+        let mut variance_right = 0.0f32;
+        for (left, right) in left.iter().zip(right.iter()) {
+            let dl = left - mean_left;
+            let dr = right - mean_right;
+            covariance += dl * dr;
+            variance_left += dl * dl;
+            variance_right += dr * dr;
+        }
+        covariance / (variance_left.sqrt() * variance_right.sqrt())
+    }
+
+    fn write_test_rgb16_tiff(
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+        orientation: u16,
+        pixels: &[[u16; 3]],
+    ) {
+        assert_eq!(pixels.len(), width as usize * height as usize);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"II");
+        bytes.extend_from_slice(&42u16.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        let entry_count = 11u16;
+        bytes.extend_from_slice(&entry_count.to_le_bytes());
+        let mut push_entry = |tag: u16, type_code: u16, count: u32, value: u32| {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&type_code.to_le_bytes());
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        };
+        let bits_offset = 8 + 2 + u32::from(entry_count) * 12 + 4;
+        let data_offset = bits_offset + 6;
+        let byte_count = width * height * 6;
+        push_entry(256, 4, 1, width);
+        push_entry(257, 4, 1, height);
+        push_entry(258, 3, 3, bits_offset);
+        push_entry(259, 3, 1, 1);
+        push_entry(262, 3, 1, 2);
+        push_entry(273, 4, 1, data_offset);
+        push_entry(274, 3, 1, u32::from(orientation));
+        push_entry(277, 3, 1, 3);
+        push_entry(278, 4, 1, height);
+        push_entry(279, 4, 1, byte_count);
+        push_entry(284, 3, 1, 1);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..3 {
+            bytes.extend_from_slice(&16u16.to_le_bytes());
+        }
+        for pixel in pixels {
+            for value in pixel {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn density_anchors_sample_ids_isolate_sibling_subframes() {
+        let mut anchors = DensityAnchors {
+            sampled_frame_ids: vec!["child-1".to_string()],
+            sampled_frame_paths: vec!["strip.tif".to_string()],
+            ..Default::default()
+        };
+        assert!(anchors.is_sampled_frame_id("child-1", "strip.tif"));
+        assert!(
+            !anchors.is_sampled_frame_id("child-2", "strip.tif"),
+            "a sampled child must not mark its sibling from the same path"
+        );
+        // Legacy records without frame ids keep path-based compatibility.
+        anchors.sampled_frame_ids.clear();
+        assert!(anchors.is_sampled_frame_id("child-1", "STRIP.TIF"));
+        assert!(anchors.is_sampled_frame_id("child-2", "STRIP.TIF"));
+    }
+
+    #[test]
+    fn resampling_an_anchor_drops_the_previous_sampled_frame_id() {
+        let roll = test_roll(
+            "resample-roll",
+            &["frame-a.tif", "frame-b.tif"],
+            &["frame-a", "frame-b"],
+        );
+        // Frame A was sampled first, then the same anchor is re-measured on
+        // frame B: the current anchors now only reference frame-b.tif.
+        let matching_indices = [1usize];
+        let previous_ids = vec!["frame-a".to_string()];
+        let resolved =
+            resolve_roll_sampled_frame_ids(&roll, &matching_indices, None, &previous_ids);
+        assert_eq!(resolved, vec!["frame-b".to_string()]);
+        assert!(!resolved.iter().any(|id| id == "frame-a"));
+
+        // A previous ID that still points at a sampled path is retained.
+        let mixed_previous = vec!["frame-a".to_string(), "frame-b".to_string()];
+        let retained =
+            resolve_roll_sampled_frame_ids(&roll, &matching_indices, None, &mixed_previous);
+        assert_eq!(retained, vec!["frame-b".to_string()]);
+    }
+
+    #[test]
+    fn measure_roll_highlight_uses_frame_ids_order_and_excludes_hidden_parent() {
+        let state = EngineState::new();
+        let anchors = DensityAnchors {
+            d_min_base: Some(DensityAnchor {
+                density: [0.2, 0.2, 0.2],
+                source: DensityAnchorSource::SampledFilmBase,
+                scope: DensityAnchorScope::Roll,
+                confidence: DensityAnchorConfidence::UserSampled,
+                reference_id: None,
+                provenance: Default::default(),
+            }),
+            d_max_full_exposure: Some(DensityAnchor {
+                density: [2.0, 2.0, 2.0],
+                source: DensityAnchorSource::SampledFullExposure,
+                scope: DensityAnchorScope::Roll,
+                confidence: DensityAnchorConfidence::UserSampled,
+                reference_id: None,
+                provenance: Default::default(),
+            }),
+            sampled_frame_ids: Vec::new(),
+            ..Default::default()
+        };
+        let roll = Roll {
+            density_anchors: anchors.clone(),
+            frame_ids: vec![
+                "child-2".to_string(),
+                "parent".to_string(),
+                "child-1".to_string(),
+            ],
+            ..test_roll(
+                "measure-roll",
+                &["strip.tif", "strip.tif", "strip.tif"],
+                &[],
+            )
+        };
+        *write_lock(&state.rolls) = vec![roll];
+        let mut parent = test_item("parent", "measure-roll", "strip.tif");
+        parent.runtime_frame_highlight = Some(0.99);
+        insert_item(&state, parent);
+        for (id, index, highlight) in [("child-1", 1u32, 0.80f32), ("child-2", 2u32, 0.60)] {
+            let mut child = test_item(id, "measure-roll", "strip.tif");
+            child.params.source_region = Some(subframe_region(0.0, 0.0, 0.5, 0.5, "parent", index));
+            child.runtime_frame_highlight = Some(highlight);
+            insert_item(&state, child);
+        }
+        let arcs = roll_negative_frame_arcs(&state, "measure-roll");
+        assert_eq!(
+            arcs.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec!["child-2", "child-1"],
+            "frame_ids order is authoritative and the hidden parent is excluded"
+        );
+        let cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let brightest = tauri::async_runtime::block_on(measure_roll_highlight_fraction(
+            "measure-roll",
+            false,
+            &cancellation,
+            &state,
+            None,
+        ))
+        .unwrap()
+        .expect("roll white point");
+        assert!(
+            (brightest - 0.80).abs() < 1.0e-6,
+            "hidden parent must not contribute its 0.99 highlight: {brightest}"
+        );
+
+        let mut roll = read_lock(&state.rolls)[0].clone();
+        roll.density_anchors.sampled_frame_ids = vec!["child-1".to_string()];
+        roll.density_anchors.sampled_frame_paths = vec!["strip.tif".to_string()];
+        *write_lock(&state.rolls) = vec![roll];
+        let brightest_without_sampled = tauri::async_runtime::block_on(
+            measure_roll_highlight_fraction("measure-roll", false, &cancellation, &state, None),
+        )
+        .unwrap()
+        .expect("roll white point");
+        assert!(
+            (brightest_without_sampled - 0.60).abs() < 1.0e-6,
+            "sampled child-1 must be skipped without skipping child-2: {brightest_without_sampled}"
+        );
+    }
+
+    #[test]
+    fn film_border_cache_clears_only_the_updated_subframe() {
+        let state = EngineState::new();
+        let path = "strip.tif";
+        let key_for = |frame_id: &str| {
+            format!(
+                "{}{}::polarity:negative::exif:1",
+                film_border_cache_key("strip-roll", path, None),
+                format!("::frame:{frame_id}")
+            )
+        };
+        let child_a = key_for("child-a");
+        let child_b = key_for("child-b");
+        let unscoped = format!(
+            "{}::polarity:negative::exif:1",
+            film_border_cache_key("strip-roll", path, None)
+        );
+        for key in [&child_a, &child_b, &unscoped] {
+            state.film_border_cache.insert(
+                key.clone(),
+                crate::film_border::FilmBorderDetection::fallback(),
+            );
+        }
+        clear_film_border_cache_for_frame(&state, "strip-roll", path, "child-a");
+        assert!(!state.film_border_cache.contains_key(&child_a));
+        assert!(state.film_border_cache.contains_key(&child_b));
+        assert!(!state.film_border_cache.contains_key(&unscoped));
+    }
+
+    #[test]
+    fn export_strip_subframes_as_tiff_writes_oriented_16bit_tiffs_without_collisions() {
+        let folder = temporary_target_dir("tiff-export");
+        let source_path = folder.join("oriented-strip.tif");
+        let raw_pixels = [
+            [65535, 0, 0],
+            [0, 65535, 0],
+            [0, 0, 65535],
+            [65535, 65535, 65535],
+            [0, 0, 0],
+            [65535, 65535, 0],
+        ];
+        write_test_rgb16_tiff(&source_path, 2, 3, 6, &raw_pixels);
+        let source_string = source_path.to_string_lossy().to_string();
+        let raw_image = ImageBuffer::<Rgb<u16>, Vec<u16>>::from_fn(2, 3, |x, y| {
+            Rgb(raw_pixels[(y * 2 + x) as usize])
+        });
+        let upright = rotate_rgb16_by_exif_orientation(&raw_image, 6);
+        let whole = SourceRegion {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            ..Default::default()
+        };
+        let frames = vec![ExportStripSubframeInput {
+            region: whole.clone(),
+            rotate_90_count: None,
+        }];
+        let written = export_strip_subframes_to_tiff(&source_string, &frames, &folder).unwrap();
+        assert_eq!(written.len(), 1);
+        let decoded = image::open(&written[0]).unwrap();
+        assert_eq!(
+            decoded.color(),
+            image::ColorType::Rgb16,
+            "strip subframe export must be a 16-bit TIFF"
+        );
+        let actual = decoded.to_rgb16();
+        assert_eq!(actual.dimensions(), upright.dimensions());
+        for (left, right) in actual.pixels().zip(upright.pixels()) {
+            assert_eq!(
+                left.0, right.0,
+                "orientation-6 pixel content must match upright source"
+            );
+        }
+
+        let rotated_frames = vec![ExportStripSubframeInput {
+            region: whole,
+            rotate_90_count: Some(1),
+        }];
+        let second =
+            export_strip_subframes_to_tiff(&source_string, &rotated_frames, &folder).unwrap();
+        assert_ne!(
+            second[0], written[0],
+            "repeated export must not overwrite by name"
+        );
+        let rotated = image::open(&second[0]).unwrap().to_rgb16();
+        let expected_rotated = rotate_rgb16_quarter_turns(upright, 1);
+        assert_eq!(rotated.dimensions(), expected_rotated.dimensions());
+        for (left, right) in rotated.pixels().zip(expected_rotated.pixels()) {
+            assert_eq!(
+                left.0, right.0,
+                "rotate_90_count must rotate the exported subframe"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn export_strip_subframes_applies_plain_tiff_ifd0_orientation_6_corners() {
+        let folder = temporary_target_dir("tiff-export-orientation-6");
+        let source_path = folder.join("orientation-6-corners.tif");
+        let (raw_width, raw_height) = (8u32, 6u32);
+        let mut raw_pixels = vec![[0u16, 0, 0]; (raw_width * raw_height) as usize];
+        let red = [65535u16, 0, 0];
+        let green = [0u16, 65535, 0];
+        let blue = [0u16, 0, 65535];
+        let yellow = [65535u16, 65535, 0];
+        raw_pixels[0] = red;
+        raw_pixels[(raw_width - 1) as usize] = green;
+        raw_pixels[((raw_height - 1) * raw_width) as usize] = blue;
+        raw_pixels[((raw_height - 1) * raw_width + raw_width - 1) as usize] = yellow;
+        write_test_rgb16_tiff(&source_path, raw_width, raw_height, 6, &raw_pixels);
+        let source_string = source_path.to_string_lossy().to_string();
+        let frames = vec![ExportStripSubframeInput {
+            region: SourceRegion {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                ..Default::default()
+            },
+            rotate_90_count: None,
+        }];
+        let written = export_strip_subframes_to_tiff(&source_string, &frames, &folder).unwrap();
+        assert_eq!(written.len(), 1);
+        let exported = image::open(&written[0]).unwrap().to_rgb16();
+        assert_eq!(exported.dimensions(), (raw_height, raw_width));
+        assert_eq!(exported.get_pixel(0, 0).0, blue);
+        assert_eq!(exported.get_pixel(raw_height - 1, 0).0, red);
+        assert_eq!(exported.get_pixel(0, raw_width - 1).0, yellow);
+        assert_eq!(exported.get_pixel(raw_height - 1, raw_width - 1).0, green);
+        assert_eq!(exported.get_pixel(1, 1).0, [0, 0, 0]);
+
+        // The non-streaming fallback returns the stored (unoriented) pixels
+        // and the export wrapper rotates them exactly once.
+        let fallback_raw = decode_export_source(&source_string).unwrap();
+        assert_eq!(fallback_raw.dimensions(), (raw_width, raw_height));
+        let fallback_upright = rotate_rgb16_by_exif_orientation(&fallback_raw, 6);
+        assert_eq!(fallback_upright.dimensions(), exported.dimensions());
+        for (from_fallback, from_stream) in fallback_upright.pixels().zip(exported.pixels()) {
+            assert_eq!(
+                from_fallback.0, from_stream.0,
+                "fallback and streaming TIFF orientation must agree"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -48257,5 +51220,558 @@ mod strip_subframe_regression_tests {
             })
             .collect();
         assert_eq!(active_order, vec!["child-3", "child-1", "child-2"]);
+    }
+
+    #[test]
+    fn real_scan_003_fff_split_roi_proxy_and_clear_thumbnails() {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("test_picture")
+            .join("扫描件")
+            .join("003.fff");
+        if !sample.is_file() {
+            return;
+        }
+        let path = sample.to_string_lossy().to_string();
+        let analysis_image = decode_strip_analysis_image(&path).unwrap();
+        let detection = crate::strip_split::detect_strip_frames_with_format(
+            &analysis_image,
+            Some("135"),
+            0.015,
+            0.165,
+            Some(1.5),
+        )
+        .unwrap();
+        assert_eq!(detection.frames.len(), 12, "{detection:?}");
+        let regions = detection
+            .frames
+            .into_iter()
+            .map(|frame| SourceRegion {
+                x: frame.x,
+                y: frame.y,
+                width: frame.width,
+                height: frame.height,
+                angle_degrees: frame.angle_degrees,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        let state = EngineState::new();
+        let mut parent = test_item("parent", "strip-roll", &path);
+        parent.pipeline_state = PipelineState::smart_auto();
+        insert_item(&state, parent);
+        *write_lock(&state.rolls) = vec![test_roll("strip-roll", &[&path], &["parent"])];
+        let children = split_strip_frame_with_connection(
+            &state,
+            "parent",
+            split_inputs(regions.clone()),
+            &mut connection,
+        )
+        .unwrap();
+        assert_eq!(children.len(), 12);
+        let mut first_thumbnail_dims = (0u32, 0u32);
+        for child in &children {
+            let entry = state.items.get(&child.id).unwrap();
+            let item = read_lock(entry.value());
+            let thumbnail = decode_base64_image(&item.embedded_thumbnail_base64)
+                .expect("subframe embedded thumbnail must be a valid image");
+            if first_thumbnail_dims.0 == 0 {
+                first_thumbnail_dims = (thumbnail.width(), thumbnail.height());
+            }
+            assert!(
+                thumbnail.width().max(thumbnail.height()) >= 700,
+                "subframe thumbnail must be clear, got {}x{}",
+                thumbnail.width(),
+                thumbnail.height()
+            );
+            assert!(item.geom.calibration_confirmed);
+            assert_eq!(
+                item.geom.calibration_points,
+                Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+            );
+        }
+
+        let child_id = children[0].id.clone();
+        let thumbnail_luminance = {
+            let entry = state.items.get(&child_id).unwrap();
+            let item = read_lock(entry.value());
+            let thumbnail = decode_base64_image(&item.embedded_thumbnail_base64)
+                .expect("subframe embedded thumbnail must decode");
+            normalized_luminance_grid(&thumbnail.to_rgb16())
+        };
+        let base = prepare_proxy_for_test(&state, &child_id, 2560).unwrap();
+        assert!(
+            (2500..=2600).contains(&base.long_edge),
+            "003.fff subframe proxy at 2560 should reach the requested edge, got {}",
+            base.long_edge
+        );
+        let base_dims = {
+            let base_item = state.items.get(&child_id).unwrap();
+            let dims = read_lock(base_item.value())
+                .proxy_image
+                .as_ref()
+                .expect("base proxy image should be retained")
+                .dimensions();
+            dims
+        };
+        assert_eq!(base_dims.0.max(base_dims.1), base.long_edge);
+        let base_luminance = {
+            let base_item = state.items.get(&child_id).unwrap();
+            let item = read_lock(base_item.value());
+            normalized_luminance_grid(
+                item.proxy_image
+                    .as_ref()
+                    .expect("base proxy image should be retained"),
+            )
+        };
+
+        let hd = prepare_proxy_for_test(&state, &child_id, 8192).unwrap();
+        assert!(
+            hd.long_edge >= 4000,
+            "003.fff subframe proxy at 8192 should reach native clarity, got {}",
+            hd.long_edge
+        );
+        let hd_dims = {
+            let hd_item = state.items.get(&child_id).unwrap();
+            let dims = read_lock(hd_item.value())
+                .proxy_image
+                .as_ref()
+                .expect("HD proxy image should be retained")
+                .dimensions();
+            dims
+        };
+        assert_eq!(hd_dims.0.max(hd_dims.1), hd.long_edge);
+        let hd_luminance = {
+            let hd_item = state.items.get(&child_id).unwrap();
+            let item = read_lock(hd_item.value());
+            normalized_luminance_grid(
+                item.proxy_image
+                    .as_ref()
+                    .expect("HD proxy image should be retained"),
+            )
+        };
+        let thumbnail_base_correlation = pearson_correlation(&thumbnail_luminance, &base_luminance);
+        let thumbnail_hd_correlation = pearson_correlation(&thumbnail_luminance, &hd_luminance);
+        let base_hd_correlation = pearson_correlation(&base_luminance, &hd_luminance);
+        eprintln!(
+            "003.fff composition correlation: 1024-thumb vs 2560-base={:.4}, 1024-thumb vs 8192-HD={:.4}, 2560-base vs 8192-HD={:.4}",
+            thumbnail_base_correlation, thumbnail_hd_correlation, base_hd_correlation
+        );
+        assert!(
+            thumbnail_base_correlation > 0.90,
+            "1024px thumbnail and 2560px base proxy must keep the same composition, correlation={thumbnail_base_correlation:.4}"
+        );
+        assert!(
+            thumbnail_hd_correlation > 0.90,
+            "1024px thumbnail and 8192px HD proxy must keep the same composition, correlation={thumbnail_hd_correlation:.4}"
+        );
+        assert!(
+            base_hd_correlation > 0.95,
+            "2560px base proxy and 8192px HD proxy must keep the same composition, correlation={base_hd_correlation:.4}"
+        );
+
+        // Re-splitting after shifting one frame must keep the child id, carry
+        // its dust spot to the new physical location and keep the orientation.
+        {
+            let entry = state.items.get(&child_id).unwrap();
+            write_lock(entry.value()).params.dust_spots = vec![DustSpot {
+                id: "real-003-dust".to_string(),
+                kind: crate::dust_removal::DustSpotKind::Spot,
+                mode: crate::dust_removal::DustSpotMode::Heal,
+                source: crate::dust_removal::DustSpotSource::Manual,
+                points: vec![[0.5, 0.5]],
+                radius: 0.01,
+                feather: 0.5,
+                opacity: 1.0,
+                source_offset: [0.0, 0.0],
+                enabled: true,
+            }];
+        }
+        let mut resplit_regions = regions.clone();
+        resplit_regions[0].x += 0.005;
+        resplit_regions[0].width -= 0.005;
+        let mut resplit_inputs = split_inputs(resplit_regions.clone());
+        resplit_inputs[0].existing_frame_id = Some(child_id.clone());
+        resplit_inputs[0].rotate_90_count = Some(1);
+        let resplit =
+            split_strip_frame_with_connection(&state, "parent", resplit_inputs, &mut connection)
+                .unwrap();
+        assert_eq!(resplit.len(), 12);
+        assert_eq!(
+            resplit[0].id, child_id,
+            "unchanged frame id must survive re-split"
+        );
+        {
+            let entry = state.items.get(&child_id).unwrap();
+            let item = read_lock(entry.value());
+            assert_eq!(item.geom.rotate_90_count, 1);
+            assert!(item.geom.calibration_confirmed);
+            assert_eq!(
+                item.geom.calibration_points,
+                Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+            );
+            assert_eq!(
+                item.params.dust_spots.len(),
+                1,
+                "dust spot must be remapped, not dropped"
+            );
+            assert!(
+                (item.params.dust_spots[0].points[0][0] - 0.5).abs() > 1.0e-4,
+                "dust point must move with the changed subframe crop"
+            );
+        }
+
+        let export_dir = temporary_target_dir("real-003-export");
+        let export_frames = vec![
+            ExportStripSubframeInput {
+                region: resplit_regions[0].clone(),
+                rotate_90_count: Some(1),
+            },
+            ExportStripSubframeInput {
+                region: resplit_regions[1].clone(),
+                rotate_90_count: None,
+            },
+        ];
+        let written = export_strip_subframes_to_tiff(&path, &export_frames, &export_dir).unwrap();
+        assert_eq!(written.len(), 2);
+        assert_ne!(
+            written[0], written[1],
+            "two subframes must not collide by filename"
+        );
+        let source_orientation = workbench_exif_orientation(read_raw_tiff_orientation(&path));
+        let export_directory = read_classic_tiff_directory(&path, 0).unwrap();
+        let (upright_width, upright_height) = if matches!(source_orientation, 6 | 8) {
+            (export_directory.height, export_directory.width)
+        } else {
+            (export_directory.width, export_directory.height)
+        };
+        for (index, output) in written.iter().enumerate() {
+            let (mut expected_width, mut expected_height) = crate::source_region::region_pixel_size(
+                upright_width,
+                upright_height,
+                &export_frames[index].region,
+            );
+            if export_frames[index]
+                .rotate_90_count
+                .unwrap_or(0)
+                .rem_euclid(2)
+                == 1
+            {
+                std::mem::swap(&mut expected_width, &mut expected_height);
+            }
+            let image = image::open(output).unwrap();
+            assert_eq!(image.color(), image::ColorType::Rgb16);
+            assert_eq!(
+                (image.width(), image.height()),
+                (expected_width, expected_height),
+                "exported subframe {index} must keep the native crop dimensions"
+            );
+            assert!(
+                std::fs::metadata(output).unwrap().len() > 1024 * 1024,
+                "003.fff subframe TIFF must contain real image data"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&export_dir);
+
+        let directory = read_classic_tiff_directory(&path, 0).unwrap();
+        // The legacy full-strip path had to request a region-adjusted parent
+        // target (clamped to 8192) so a cropped child could still reach 2560.
+        let legacy_full_strip_target =
+            crate::source_region::region_adjusted_decode_target(2560, Some(&regions[0]));
+        let started = std::time::Instant::now();
+        let _full_strip = decode_uncompressed_tiff_directory_reduced(
+            &path,
+            directory.clone(),
+            legacy_full_strip_target,
+        )
+        .unwrap();
+        let full_strip_elapsed = started.elapsed();
+        let started = std::time::Instant::now();
+        let roi = decode_uncompressed_tiff_directory_region_reduced(
+            &path,
+            directory.clone(),
+            &regions[0],
+            2560,
+        )
+        .unwrap();
+        let roi_elapsed = started.elapsed();
+        eprintln!(
+            "003.fff benchmark: thumbnail={}x{}, child proxy 2560={}px ({}x{}), 8192={}px ({}x{}), ROI decode {}x{} in {:?}, legacy full strip {} decode in {:?}",
+            first_thumbnail_dims.0,
+            first_thumbnail_dims.1,
+            base.long_edge,
+            base_dims.0,
+            base_dims.1,
+            hd.long_edge,
+            hd_dims.0,
+            hd_dims.1,
+            roi.width(),
+            roi.height(),
+            roi_elapsed,
+            legacy_full_strip_target,
+            full_strip_elapsed
+        );
+        assert!(
+            roi_elapsed < full_strip_elapsed,
+            "single-frame ROI decode must be significantly faster than the legacy full-strip decode (ROI {roi_elapsed:?} vs full {full_strip_elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn real_scan_1464043_rw2_split_reuses_parent_cache_and_keeps_hd_resolution() {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("test_picture")
+            .join("正片翻拍")
+            .join("_1464043.RW2");
+        if !sample.is_file() {
+            return;
+        }
+        let path = sample.to_string_lossy().to_string();
+        let analysis_image = decode_strip_analysis_image(&path).unwrap();
+        let detection = crate::strip_split::detect_strip_frames_with_format(
+            &analysis_image,
+            Some("135"),
+            0.015,
+            0.165,
+            Some(1.5),
+        )
+        .unwrap();
+        assert_eq!(detection.frames.len(), 3, "{detection:?}");
+        let regions = detection
+            .frames
+            .into_iter()
+            .map(|frame| SourceRegion {
+                x: frame.x,
+                y: frame.y,
+                width: frame.width,
+                height: frame.height,
+                angle_degrees: frame.angle_degrees,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        let state = EngineState::new();
+        let mut parent = test_item("parent", "rw2-roll", &path);
+        parent.pipeline_state = PipelineState::smart_auto();
+        parent.params.film_polarity = FilmPolarity::Positive;
+        insert_item(&state, parent);
+        *write_lock(&state.rolls) = vec![test_roll("rw2-roll", &[&path], &["parent"])];
+        let children = split_strip_frame_with_connection(
+            &state,
+            "parent",
+            split_inputs(regions.clone()),
+            &mut connection,
+        )
+        .unwrap();
+        assert_eq!(children.len(), 3);
+        let child_ids = children
+            .iter()
+            .map(|child| child.id.clone())
+            .collect::<Vec<_>>();
+        let native_edges = regions
+            .iter()
+            .map(|region| native_subframe_long_edge(&path, region).unwrap())
+            .collect::<Vec<_>>();
+
+        let first = prepare_proxy_for_test(&state, &child_ids[0], 2560).unwrap();
+        assert_eq!(first.long_edge, 2560.min(native_edges[0]));
+        let cached_parent = read_lock(&state.strip_parent_decode_cache)
+            .clone()
+            .expect("first RW2 subframe decode should populate the parent cache");
+        assert!(cached_parent
+            .key
+            .normalized_file_path
+            .ends_with("_1464043.rw2"));
+
+        let second = prepare_proxy_for_test(&state, &child_ids[1], 2560).unwrap();
+        assert_eq!(second.long_edge, 2560.min(native_edges[1]));
+        let cached_after_second = read_lock(&state.strip_parent_decode_cache)
+            .clone()
+            .expect("second RW2 subframe should reuse the cached parent");
+        assert!(
+            std::sync::Arc::ptr_eq(&cached_parent, &cached_after_second),
+            "second subframe must hit the one-slot parent cache"
+        );
+
+        let third = prepare_proxy_for_test(&state, &child_ids[2], 2560).unwrap();
+        assert_eq!(third.long_edge, 2560.min(native_edges[2]));
+        let cached_after_third = read_lock(&state.strip_parent_decode_cache)
+            .clone()
+            .expect("third RW2 subframe should reuse the cached parent");
+        assert!(
+            std::sync::Arc::ptr_eq(&cached_parent, &cached_after_third),
+            "third subframe must hit the one-slot parent cache"
+        );
+
+        let hd = prepare_proxy_for_test(&state, &child_ids[1], 8192).unwrap();
+        assert_eq!(hd.long_edge, 8192.min(native_edges[1]));
+        assert!(read_lock(&state.strip_parent_decode_cache).is_some());
+
+        {
+            let entry = state.items.get(&child_ids[0]).unwrap();
+            write_lock(entry.value()).params.dust_spots = vec![DustSpot {
+                id: "real-rw2-dust".to_string(),
+                kind: crate::dust_removal::DustSpotKind::Spot,
+                mode: crate::dust_removal::DustSpotMode::Heal,
+                source: crate::dust_removal::DustSpotSource::Manual,
+                points: vec![[0.5, 0.5]],
+                radius: 0.01,
+                feather: 0.5,
+                opacity: 1.0,
+                source_offset: [0.0, 0.0],
+                enabled: true,
+            }];
+        }
+        let mut resplit_regions = regions.clone();
+        resplit_regions[0].x += 0.005;
+        resplit_regions[0].width -= 0.005;
+        let mut resplit_inputs = split_inputs(resplit_regions.clone());
+        resplit_inputs[0].existing_frame_id = Some(child_ids[0].clone());
+        resplit_inputs[0].rotate_90_count = Some(1);
+        let resplit =
+            split_strip_frame_with_connection(&state, "parent", resplit_inputs, &mut connection)
+                .unwrap();
+        assert_eq!(resplit.len(), 3);
+        assert_eq!(resplit[0].id, child_ids[0]);
+        {
+            let entry = state.items.get(&child_ids[0]).unwrap();
+            let item = read_lock(entry.value());
+            assert_eq!(item.params.dust_spots.len(), 1);
+            assert!(item.geom.calibration_confirmed);
+            assert_eq!(item.geom.rotate_90_count, 1);
+        }
+
+        let export_dir = temporary_target_dir("real-rw2-export");
+        let export_frames = vec![
+            ExportStripSubframeInput {
+                region: resplit_regions[0].clone(),
+                rotate_90_count: Some(1),
+            },
+            ExportStripSubframeInput {
+                region: resplit_regions[1].clone(),
+                rotate_90_count: None,
+            },
+        ];
+        let written = export_strip_subframes_to_tiff(&path, &export_frames, &export_dir).unwrap();
+        assert_eq!(written.len(), 2);
+        assert_ne!(
+            written[0], written[1],
+            "RW2 subframes must not collide by filename"
+        );
+        let (source_width, source_height) = source_image_dimensions(&path).unwrap();
+        let (upright_width, upright_height) = if matches!(read_raw_tiff_orientation(&path), 5..=8) {
+            (source_height, source_width)
+        } else {
+            (source_width, source_height)
+        };
+        for (index, output) in written.iter().enumerate() {
+            let (mut expected_width, mut expected_height) = crate::source_region::region_pixel_size(
+                upright_width,
+                upright_height,
+                &export_frames[index].region,
+            );
+            if export_frames[index]
+                .rotate_90_count
+                .unwrap_or(0)
+                .rem_euclid(2)
+                == 1
+            {
+                std::mem::swap(&mut expected_width, &mut expected_height);
+            }
+            let image = image::open(output).unwrap();
+            assert_eq!(image.color(), image::ColorType::Rgb16);
+            assert_eq!(
+                (image.width(), image.height()),
+                (expected_width, expected_height),
+                "RW2 exported subframe {index} must keep the native crop dimensions"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn real_scan_003_fff_detects_twelve_dual_lane_frames() {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("test_picture")
+            .join("扫描件")
+            .join("003.fff");
+        if !sample.is_file() {
+            return;
+        }
+        let image = decode_strip_analysis_image(&sample.to_string_lossy()).unwrap();
+        let detection = crate::strip_split::detect_strip_frames_with_format(
+            &image,
+            Some("135"),
+            0.015,
+            0.165,
+            Some(1.5),
+        )
+        .unwrap();
+        assert_eq!(detection.axis, "vertical");
+        assert_eq!(detection.frames.len(), 12, "{detection:?}");
+        let left_lane = detection
+            .frames
+            .iter()
+            .filter(|frame| frame.x + frame.width < 0.45)
+            .count();
+        let right_lane = detection
+            .frames
+            .iter()
+            .filter(|frame| frame.x > 0.54)
+            .count();
+        assert_eq!(left_lane, 6, "{detection:?}");
+        assert_eq!(right_lane, 6, "{detection:?}");
+    }
+
+    #[test]
+    fn real_scan_1464043_rw2_detects_three_slide_frames() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("test_picture")
+            .join("正片翻拍");
+        for name in [
+            "_1464043.RW2",
+            "_1464069.RW2",
+            "_1464071.RW2",
+            "_1464073.RW2",
+        ] {
+            let sample = dir.join(name);
+            if !sample.is_file() {
+                continue;
+            }
+            let image = decode_strip_analysis_image(&sample.to_string_lossy()).unwrap();
+            let detection = crate::strip_split::detect_strip_frames_with_format(
+                &image,
+                Some("135"),
+                0.015,
+                0.165,
+                Some(1.5),
+            )
+            .unwrap();
+            assert_eq!(detection.axis, "horizontal", "{name}: {detection:?}");
+            assert_eq!(detection.frames.len(), 3, "{name}: {detection:?}");
+            for frame in &detection.frames {
+                assert!(
+                    frame.y >= 0.20 && frame.y + frame.height <= 0.78,
+                    "{name}: frame escapes picture band: {frame:?}"
+                );
+                assert!(
+                    frame.height >= 0.35 && frame.height <= 0.53,
+                    "{name}: unexpected frame height: {frame:?}"
+                );
+            }
+            assert!(detection.frames[0].x < 0.08, "{name}: {detection:?}");
+            assert!(
+                detection.frames[1].x >= 0.29
+                    && detection.frames[1].x + detection.frames[1].width <= 0.69,
+                "{name}: {detection:?}"
+            );
+            assert!(
+                detection.frames[2].x + detection.frames[2].width > 0.90,
+                "{name}: {detection:?}"
+            );
+        }
     }
 }

@@ -80,6 +80,32 @@
         return `translate3d(${panX}px, ${panY}px, 0) scale(${zoom})`;
     }
 
+    function getThumbnailPlaceholderLayout(options = {}) {
+        const wrapperWidth = Math.max(0, finite(options.wrapperWidth));
+        const wrapperHeight = Math.max(0, finite(options.wrapperHeight));
+        const rawTurns = Math.trunc(finite(
+            options.rotate_90_count !== undefined
+                ? options.rotate_90_count
+                : options.rotate90Count
+        ));
+        const turns = ((rawTurns % 4) + 4) % 4;
+        const swapped = turns % 2 === 1;
+        const flipH = options.flip_h !== undefined ? options.flip_h : options.flipH;
+        const flipV = options.flip_v !== undefined ? options.flip_v : options.flipV;
+        const width = swapped ? wrapperHeight : wrapperWidth;
+        const height = swapped ? wrapperWidth : wrapperHeight;
+        return {
+            position: 'absolute',
+            left: '50%',
+            top: '50%',
+            width,
+            height,
+            transform: `translate(-50%, -50%) scaleX(${flipH ? -1 : 1}) scaleY(${flipV ? -1 : 1}) rotate(${turns * 90}deg)`,
+            quarterTurns: turns,
+            swapped,
+        };
+    }
+
     function formatZoomPercent(zoom) {
         const safeZoom = Math.max(0.0001, finite(zoom) || 1);
         const percent = safeZoom * 100;
@@ -171,7 +197,12 @@
         const seen = new Set();
         return items.filter(item => {
             if (!item || item.id === activeId || !item.file_path) return false;
-            const identity = `${item.roll_id || 'LOOSE_DEFAULT'}::${String(item.file_path).replaceAll('\\', '/').toLowerCase()}`;
+            // Virtual subframes share one source file. Identity has to be the
+            // frame id so every sibling in the Roll can be a batch target;
+            // only legacy path-only items fall back to the path key.
+            const identity = item.id
+                ? `id:${item.id}`
+                : `${item.roll_id || 'LOOSE_DEFAULT'}::${String(item.file_path).replaceAll('\\', '/').toLowerCase()}`;
             if (seen.has(identity)) return false;
             const eligible = options?.mode === 'selected'
                 ? selectedIds.has(item.id)
@@ -422,6 +453,7 @@
         nextDustBrushSize,
         getZoomViewUpdate,
         getCanvasCompositeTransform,
+        getThumbnailPlaceholderLayout,
         formatZoomPercent,
         getPreviewProxyTarget,
         getPreviewRenderTargetSize,

@@ -4335,6 +4335,36 @@ body[data-theme="light"] #webgl-recovery-message { color: #52525b; }
     margin-top: 20px;
 }
 
+.strip-workbench-orientation {
+    display: flex;
+    gap: 8px;
+}
+
+.strip-workbench-orientation button,
+.strip-workbench-wide-button {
+    padding: 7px 10px;
+    color: var(--text);
+    font-size: 11px;
+    background: var(--control);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+.strip-workbench-orientation button {
+    flex: 1;
+}
+
+.strip-workbench-orientation button:hover,
+.strip-workbench-wide-button:hover {
+    border-color: var(--line-strong);
+}
+
+.strip-workbench-wide-button {
+    width: 100%;
+    margin-bottom: 12px;
+}
+
 .strip-workbench-status {
     min-height: 32px;
     margin-top: 12px;

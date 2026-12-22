@@ -128,6 +128,55 @@ const changedRegion = item(reg({ x: 0.25, width: 0.3 }));
         assertModifiedCacheCleared(context, previous.id);
     }
 
+    {
+        const rotated = item(reg(), { rotate_90_count: 1 });
+        const context = createHarness({ prior: previous, next: rotated });
+        context.allLibraryItems = [rotated];
+        const change = context.reconcileStripWorkbenchRefresh(
+            [previous],
+            previous.id,
+            new Set([previous.id])
+        );
+        assert.equal(change.modifiedCount, 1);
+        assert.equal(change.activeGeometryChanged, true);
+        assert.equal(context.imageStates.has(previous.id), false);
+        assert.equal(context.liveThumbnailById.has(previous.id), false);
+        assert.equal(
+            context.proxyCache.has(previous.id),
+            true,
+            'rotation-only refresh may keep the decoded proxy'
+        );
+    }
+
+    {
+        const rotated = item(reg(), { rotate_90_count: 3 });
+        const context = createHarness({
+            prior: previous,
+            next: rotated,
+            currentView: 'develop',
+        });
+        await context.handleStripWorkbenchChanged();
+        assert.deepEqual(context.renderCalls, [false]);
+        assert.equal(context.selectCalls.length, 1);
+        assert.equal(context.selectCalls[0].id, previous.id);
+        assert.equal(context.selectCalls[0].options.force, true);
+        assert.equal(context.imageStates.has(previous.id), false);
+    }
+
+    {
+        const equivalentRotation = item(reg(), { rotate_90_count: 4 });
+        const initial = item(reg(), { rotate_90_count: 0 });
+        const context = createHarness({ prior: initial, next: equivalentRotation });
+        context.allLibraryItems = [equivalentRotation];
+        const change = context.reconcileStripWorkbenchRefresh(
+            [initial],
+            initial.id,
+            new Set([initial.id])
+        );
+        assert.equal(change.modifiedCount, 0);
+        assert.equal(context.imageStates.has(initial.id), true);
+    }
+
     console.log('Strip refresh cache invalidation tests passed.');
 })().catch(error => {
     console.error(error);

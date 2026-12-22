@@ -21,6 +21,95 @@
     const dataUrl = (encoded) => encoded?.startsWith?.('data:')
         ? encoded
         : `data:image/jpeg;base64,${encoded || ''}`;
+    const normalizeQuarterTurns = (value) => {
+        const turns = Math.trunc(Number(value) || 0);
+        return ((turns % 4) + 4) % 4;
+    };
+    const ORIENTATION_TOP_EDGES = ['top', 'left', 'bottom', 'right'];
+    function getFrameOrientation(frame) {
+        const turns = normalizeQuarterTurns(frame?.rotate_90_count);
+        return {
+            turns,
+            topEdge: ORIENTATION_TOP_EDGES[turns],
+        };
+    }
+
+    function constrainTiltedResize({
+        start,
+        edge,
+        candidateWidth,
+        candidateHeight,
+        imageWidth,
+        imageHeight,
+    }) {
+        const width0 = Number(start.width) || 0;
+        const height0 = Number(start.height) || 0;
+        const strideW = Math.max(1e-6, Number(imageWidth) || 1);
+        const strideH = Math.max(1e-6, Number(imageHeight) || 1);
+        const center0X = (Number(start.x) || 0) + width0 / 2;
+        const center0Y = (Number(start.y) || 0) + height0 / 2;
+        const radians = (Number(start.angle_degrees) || 0) * Math.PI / 180;
+        const cosine = Math.cos(radians);
+        const sine = Math.sin(radians);
+        const signX = String(edge || '').endsWith('left')
+            ? -1
+            : String(edge || '').endsWith('right')
+                ? 1
+                : 0;
+        const signY = String(edge || '').startsWith('top')
+            ? -1
+            : String(edge || '').startsWith('bottom')
+                ? 1
+                : 0;
+        const geometryAt = (width, height) => {
+            const localCenterX = signX * (width - width0) / 2;
+            const localCenterY = signY * (height - height0) / 2;
+            const centerX = center0X
+                + localCenterX * cosine
+                - localCenterY * (strideH / strideW) * sine;
+            const centerY = center0Y
+                + localCenterY * cosine
+                + localCenterX * (strideW / strideH) * sine;
+            return {
+                x: centerX - width / 2,
+                y: centerY - height / 2,
+                centerX,
+                centerY,
+            };
+        };
+        const base = geometryAt(width0, height0);
+        const candidate = geometryAt(candidateWidth, candidateHeight);
+        let scale = 1;
+        const requireRange = (baseValue, candidateValue) => {
+            if (baseValue < 0 || baseValue > 1) {
+                scale = 0;
+                return;
+            }
+            const delta = candidateValue - baseValue;
+            if (baseValue + delta < 0 && delta < -1e-12) {
+                scale = Math.min(scale, -baseValue / delta);
+            }
+            if (baseValue + delta > 1 && delta > 1e-12) {
+                scale = Math.min(scale, (1 - baseValue) / delta);
+            }
+        };
+        requireRange(base.x, candidate.x);
+        requireRange(base.x + width0, candidate.x + candidateWidth);
+        requireRange(base.y, candidate.y);
+        requireRange(base.y + height0, candidate.y + candidateHeight);
+        scale = clamp(scale, 0, 1);
+        const width = width0 + (candidateWidth - width0) * scale;
+        const height = height0 + (candidateHeight - height0) * scale;
+        const geometry = geometryAt(width, height);
+        return {
+            width,
+            height,
+            x: clamp(geometry.x, 0, Math.max(0, 1 - width)),
+            y: clamp(geometry.y, 0, Math.max(0, 1 - height)),
+            centerX: geometry.centerX,
+            centerY: geometry.centerY,
+        };
+    }
 
     function computeZoomPan({ currentZoom, currentPanX, currentPanY, nextZoom, layout, offsetX, offsetY }) {
         const ratio = nextZoom / currentZoom;
@@ -115,6 +204,7 @@
                 frames: (detection.frames || []).map((frame, index) => ({
                     ...frame,
                     frame_index: frame.frame_index || index + 1,
+                    rotate_90_count: normalizeQuarterTurns(frame.rotate_90_count),
                 })),
             });
         }
@@ -193,7 +283,11 @@
         const angle = document.getElementById('strip-frame-angle');
         if (angle) angle.value = String(frame?.angle_degrees || 0);
         const angleValue = document.getElementById('strip-frame-angle-value');
-        if (angleValue) angleValue.textContent = `${Number(angle?.value || 0).toFixed(1)}°`;
+        if (angleValue) angleValue.textContent = `${Number(frame?.angle_degrees || 0).toFixed(1)}°`;
+        for (const id of ['btn-strip-rotate-ccw', 'btn-strip-rotate-cw', 'btn-strip-apply-orientation']) {
+            const button = document.getElementById(id);
+            if (button) button.disabled = !frame;
+        }
         const safeInset = document.getElementById('strip-safe-inset');
         const safeInsetValue = document.getElementById('strip-safe-inset-value');
         if (safeInset && safeInsetValue) {
@@ -269,6 +363,55 @@
             ctx.fillStyle = index === selectedFrame ? '#f4d35e' : '#6fd3ff';
             ctx.font = '700 12px system-ui, sans-serif';
             ctx.fillText(`#${frame.frame_index || index + 1}`, -rect.width / 2 + 7, -rect.height / 2 + 16);
+            const orientation = getFrameOrientation(frame);
+            const halfWidth = rect.width / 2;
+            const halfHeight = rect.height / 2;
+            if (typeof ctx.beginPath === 'function'
+                && typeof ctx.moveTo === 'function'
+                && typeof ctx.lineTo === 'function'
+                && typeof ctx.stroke === 'function'
+                && typeof ctx.closePath === 'function'
+                && typeof ctx.fill === 'function') {
+                ctx.strokeStyle = '#ff9f43';
+                ctx.fillStyle = '#ff9f43';
+                ctx.lineWidth = 3.5;
+                ctx.beginPath();
+                if (orientation.topEdge === 'top') {
+                    ctx.moveTo(-halfWidth + 2, -halfHeight);
+                    ctx.lineTo(halfWidth - 2, -halfHeight);
+                    ctx.stroke();
+                    ctx.beginPath();
+                    ctx.moveTo(0, -halfHeight - 8);
+                    ctx.lineTo(-6, -halfHeight + 2);
+                    ctx.lineTo(6, -halfHeight + 2);
+                } else if (orientation.topEdge === 'bottom') {
+                    ctx.moveTo(-halfWidth + 2, halfHeight);
+                    ctx.lineTo(halfWidth - 2, halfHeight);
+                    ctx.stroke();
+                    ctx.beginPath();
+                    ctx.moveTo(0, halfHeight + 8);
+                    ctx.lineTo(-6, halfHeight - 2);
+                    ctx.lineTo(6, halfHeight - 2);
+                } else if (orientation.topEdge === 'left') {
+                    ctx.moveTo(-halfWidth, -halfHeight + 2);
+                    ctx.lineTo(-halfWidth, halfHeight - 2);
+                    ctx.stroke();
+                    ctx.beginPath();
+                    ctx.moveTo(-halfWidth - 8, 0);
+                    ctx.lineTo(-halfWidth + 2, -6);
+                    ctx.lineTo(-halfWidth + 2, 6);
+                } else {
+                    ctx.moveTo(halfWidth, -halfHeight + 2);
+                    ctx.lineTo(halfWidth, halfHeight - 2);
+                    ctx.stroke();
+                    ctx.beginPath();
+                    ctx.moveTo(halfWidth + 8, 0);
+                    ctx.lineTo(halfWidth - 2, -6);
+                    ctx.lineTo(halfWidth - 2, 6);
+                }
+                ctx.closePath();
+                ctx.fill();
+            }
             ctx.restore();
         });
     }
@@ -361,8 +504,6 @@
         const radians = -(start.angle_degrees || 0) * Math.PI / 180;
         const localDx = dx * Math.cos(radians) - dy * Math.sin(radians);
         const localDy = dx * Math.sin(radians) + dy * Math.cos(radians);
-        const centerX = start.x + start.width / 2;
-        const centerY = start.y + start.height / 2;
         if (!drag.edge) {
             frame.x = clamp(start.x + dx / imageWidth, 0, 1 - frame.width);
             frame.y = clamp(start.y + dy / imageHeight, 0, 1 - frame.height);
@@ -371,8 +512,6 @@
         }
         let width = start.width;
         let height = start.height;
-        let localCenterDx = 0;
-        let localCenterDy = 0;
         const edge = drag.edge;
         const isCorner = edge.includes('-');
         if (isCorner) {
@@ -380,26 +519,25 @@
             const signY = edge.startsWith('top') ? -1 : 1;
             width = clamp(start.width + signX * localDx / imageWidth, 0.02, 1);
             height = clamp(start.height + signY * localDy / imageHeight, 0.02, 1);
-            localCenterDx = signX * (width - start.width) * imageWidth / 2;
-            localCenterDy = signY * (height - start.height) * imageHeight / 2;
         } else if (edge === 'left' || edge === 'right') {
             const sign = edge === 'left' ? -1 : 1;
             width = clamp(start.width + sign * localDx / imageWidth, 0.02, 1);
-            localCenterDx = sign * (width - start.width) * imageWidth / 2;
         } else {
             const sign = edge === 'top' ? -1 : 1;
             height = clamp(start.height + sign * localDy / imageHeight, 0.02, 1);
-            localCenterDy = sign * (height - start.height) * imageHeight / 2;
         }
-        const rotate = (start.angle_degrees || 0) * Math.PI / 180;
-        const sourceCenterDx = localCenterDx * Math.cos(rotate) - localCenterDy * Math.sin(rotate);
-        const sourceCenterDy = localCenterDx * Math.sin(rotate) + localCenterDy * Math.cos(rotate);
-        const nextCenterX = centerX + sourceCenterDx / imageWidth;
-        const nextCenterY = centerY + sourceCenterDy / imageHeight;
-        frame.width = width;
-        frame.height = height;
-        frame.x = clamp(nextCenterX - width / 2, 0, 1 - width);
-        frame.y = clamp(nextCenterY - height / 2, 0, 1 - height);
+        const constrained = constrainTiltedResize({
+            start,
+            edge,
+            candidateWidth: width,
+            candidateHeight: height,
+            imageWidth,
+            imageHeight,
+        });
+        frame.width = constrained.width;
+        frame.height = constrained.height;
+        frame.x = constrained.x;
+        frame.y = constrained.y;
         draw();
     }
 
@@ -427,6 +565,7 @@
         strip.frames.push({
             ...box,
             frame_index: strip.frames.length + 1,
+            rotate_90_count: 0,
         });
         selectedFrame = strip.frames.length - 1;
         draw();
@@ -467,6 +606,7 @@
             strip.frames = detection.frames.map((frame, index) => ({
                 ...frame,
                 frame_index: index + 1,
+                rotate_90_count: normalizeQuarterTurns(frame.rotate_90_count),
             }));
             selectedFrame = strip.frames.length ? 0 : -1;
             syncControls();
@@ -492,6 +632,8 @@
             angle_degrees: frame.angle_degrees || 0,
             parent_frame_id: strip.parent_frame_id,
             frame_index: index + 1,
+            existing_frame_id: frame.existing_frame_id || undefined,
+            rotate_90_count: normalizeQuarterTurns(frame.rotate_90_count),
         }));
     }
 
@@ -514,8 +656,9 @@
             return { cancelled: false };
         } catch (error) {
             if (String(error) === 'Cancelled') return { cancelled: true };
-            console.warn('Subframe TIFF export skipped', error);
-            return { cancelled: false };
+            // A failed TIFF export must not masquerade as a completed split.
+            // Let confirmSplit collect the reason and surface it in the toast.
+            throw error;
         }
     }
 
@@ -585,6 +728,8 @@
                         angle_degrees: frame.angle_degrees || 0,
                         parent_frame_id: frameId,
                         frame_index: index + 1,
+                        existing_frame_id: frame.existing_frame_id || undefined,
+                        rotate_90_count: normalizeQuarterTurns(frame.rotate_90_count),
                     }));
                     await invoke('split_strip_frame', {
                         frameId,
@@ -602,8 +747,14 @@
             await options?.onChanged?.();
             close();
             if (failures.length > 0) {
+                const first = failures[0];
+                const reason = first instanceof Error
+                    ? first.message
+                    : String(first || '');
                 options?.showToast?.(
-                    t('strip.splitPartial', { count: failures.length }),
+                    reason
+                        ? `${t('strip.splitPartial', { count: failures.length })} ${reason}`
+                        : t('strip.splitPartial', { count: failures.length }),
                     'error'
                 );
             } else {
@@ -679,14 +830,38 @@
         document.getElementById('btn-strip-restore')?.addEventListener('click', restoreOriginal);
         document.getElementById('strip-frame-angle')?.addEventListener('input', (event) => {
             const value = Number(event.target.value || 0);
-            const strip = activeStrip();
-            if (strip) {
-                strip.frames.forEach((frame) => {
-                    frame.angle_degrees = value;
-                });
-            }
+            const frame = selectedRegion();
+            if (frame) frame.angle_degrees = value;
             const label = document.getElementById('strip-frame-angle-value');
             if (label) label.textContent = `${value.toFixed(1)}°`;
+            draw();
+        });
+        const rotateSelectedFrame = (delta) => {
+            const frame = selectedRegion();
+            if (!frame) return;
+            frame.rotate_90_count = normalizeQuarterTurns(
+                normalizeQuarterTurns(frame.rotate_90_count) + delta
+            );
+            syncControls();
+            draw();
+        };
+        document.getElementById('btn-strip-rotate-ccw')?.addEventListener('click', () => {
+            rotateSelectedFrame(-1);
+        });
+        document.getElementById('btn-strip-rotate-cw')?.addEventListener('click', () => {
+            rotateSelectedFrame(1);
+        });
+        document.getElementById('btn-strip-apply-orientation')?.addEventListener('click', () => {
+            const strip = activeStrip();
+            const frame = selectedRegion();
+            if (!strip || !frame) return;
+            const rotation = normalizeQuarterTurns(frame.rotate_90_count);
+            const angle = Number(frame.angle_degrees) || 0;
+            strip.frames.forEach((candidate) => {
+                candidate.rotate_90_count = rotation;
+                candidate.angle_degrees = angle;
+            });
+            syncControls();
             draw();
         });
         document.getElementById('strip-safe-inset')?.addEventListener('input', (event) => {
@@ -752,6 +927,10 @@
             t,
             computeZoomPan,
             computeAddedFrameBox,
+            constrainTiltedResize,
+            getFrameOrientation,
+            normalizeQuarterTurns,
+            getActiveFrames: () => activeStrip()?.frames || [],
             setOptions: (value) => {
                 options = value;
             },

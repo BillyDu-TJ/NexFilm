@@ -573,6 +573,7 @@ mod tests {
             retained_records: Vec::new(),
             highlight_fraction: Some(0.85),
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         let result = resolve_pipeline(&input);
         assert_eq!(
@@ -596,6 +597,7 @@ mod tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         let result = resolve_pipeline(&input);
         assert_eq!(
@@ -621,6 +623,7 @@ mod tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
         let result = resolve_pipeline(&input);
         assert_eq!(
@@ -671,6 +674,7 @@ mod tests {
             retained_records: Vec::new(),
             highlight_fraction: None,
             sampled_frame_paths: Vec::new(),
+            sampled_frame_ids: Vec::new(),
         };
 
         let result = resolve_pipeline(&input);

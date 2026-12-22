@@ -693,28 +693,12 @@
                         </div>
                     </div>
 
-                    <!-- Physical film polarity -->
-                    <div id="inspector-polarity" class="control-group border-t border-[#28282c] pt-6">
-                        <div class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-3" data-i18n="develop.filmPolarity">Film Polarity</div>
-                        <div class="inspector-segmented inspector-film-segment" role="group" aria-label="Film Polarity" data-i18n-aria-label="develop.filmPolarity">
+                    <!-- Film Mode -->
+                    <div id="inspector-mode" class="control-group border-t border-[#28282c] pt-6">
+                        <div class="inspector-segmented inspector-film-segment" role="group">
                             <button id="btn-mode-negative" type="button" data-i18n="develop.negativeFilm" class="is-active" aria-pressed="true">Negative</button>
                             <button id="btn-mode-positive" type="button" data-i18n="develop.positiveFilm" aria-pressed="false">Positive</button>
-                        </div>
-                    </div>
-
-                    <!-- Color / B&W look and negative preview state -->
-                    <div id="inspector-mode" class="control-group border-t border-[#28282c] pt-6">
-                        <div class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-3" data-i18n="develop.filmLook">Film Look</div>
-                        <div class="inspector-segmented inspector-film-segment" role="group" aria-label="Film Look" data-i18n-aria-label="develop.filmLook">
-                            <button id="btn-mode-color" type="button" data-i18n="develop.colorMode" class="is-active" aria-pressed="true">Color</button>
                             <button id="btn-mode-bw" type="button" data-i18n="develop.bwMode" aria-pressed="false">B&amp;W</button>
-                        </div>
-                        <div id="inspector-inversion" class="control-group border-t border-[#28282c] pt-4 mt-4">
-                            <div class="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] mb-3" data-i18n="develop.negativeDisplay">Negative Source Preview</div>
-                            <div class="inspector-segmented inspector-film-segment" role="group" aria-label="Negative Source Preview" data-i18n-aria-label="develop.negativeDisplay">
-                                <button id="btn-inversion-original" type="button" data-i18n="develop.originalNegative" class="is-active" aria-pressed="true">Original</button>
-                                <button id="btn-inversion-developed" type="button" data-i18n="develop.invertedNegative" aria-pressed="false">Inverted</button>
-                            </div>
                         </div>
                     </div>
 
@@ -2037,6 +2021,14 @@
                             <span id="strip-frame-angle-value" class="strip-workbench-value">0.0°</span>
                         </span>
                     </label>
+                    <div class="strip-workbench-field">
+                        <span data-i18n="strip.orientation">90° Orientation</span>
+                        <div class="strip-workbench-orientation">
+                            <button id="btn-strip-rotate-ccw" type="button" data-i18n="strip.rotateCcw">Rotate 90° CCW (↺)</button>
+                            <button id="btn-strip-rotate-cw" type="button" data-i18n="strip.rotateCw">Rotate 90° CW (↻)</button>
+                        </div>
+                        <button id="btn-strip-apply-orientation" type="button" class="strip-workbench-wide-button" data-i18n="strip.applyOrientation">Apply orientation &amp; tilt to all frames in this strip</button>
+                    </div>
                     <label class="strip-workbench-check">
                         <input id="strip-save-tiff" type="checkbox">
                         <span data-i18n="strip.saveTiff">Also save each subframe as a 16-bit TIFF</span>

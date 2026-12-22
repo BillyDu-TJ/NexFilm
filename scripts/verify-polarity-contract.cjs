@@ -19,13 +19,24 @@ for (const id of [
     'roll-film-polarity',
     'btn-mode-negative',
     'btn-mode-positive',
-    'btn-mode-color',
     'btn-mode-bw',
-    'btn-inversion-original',
-    'btn-inversion-developed',
     'library-context-menu',
 ]) {
     assert.match(html, new RegExp(`id=["']${id}["']`), `${id} is missing`);
+}
+
+for (const removedId of [
+    'inspector-polarity',
+    'inspector-inversion',
+    'btn-mode-color',
+    'btn-inversion-original',
+    'btn-inversion-developed',
+]) {
+    assert.doesNotMatch(
+        html,
+        new RegExp(`id=["']${removedId}["']`),
+        `${removedId} must not split the Develop three-way capsule bar`
+    );
 }
 
 assert.match(main, /function filmStockImpliesPositive\(/);
@@ -33,27 +44,12 @@ assert.match(main, /function selectFilmMode\(/);
 assert.match(main, /function updateFilmModeButtons\(/);
 assert.match(main, /currentFilmMode/);
 assert.match(main, /currentFilmMode === 'BW'/);
-assert.match(main, /const activePolarityId = physicalPositive \? 'btn-mode-positive' : 'btn-mode-negative';/);
-assert.match(main, /const activeLookId = currentFilmMode === 'BW' \? 'btn-mode-bw' : 'btn-mode-color';/);
-assert.doesNotMatch(
-    main,
-    /physicalPositive \|\| currentInversionEnabled[\s\S]{0,40}?'btn-mode-positive'/,
-    'physical Positive must no longer alias the negative preview inversion state'
-);
-assert.match(main, /if \(target === 'negative' \|\| target === 'positive'\)/);
-assert.match(main, /await setActiveFramePolarity\(target\);/);
-assert.match(main, /async function selectNegativeInversion\(inverted\)/);
-assert.match(main, /setActiveFrameInversion\(nextInversion\)/);
-const inversionUiStart = main.indexOf('async function selectNegativeInversion(');
-const inversionUiEnd = main.indexOf('async function setActiveFrameInversion(', inversionUiStart);
-assert.doesNotMatch(
-    main.slice(inversionUiStart, inversionUiEnd),
-    /setMode\(/,
-    'changing a negative preview between Original and Inverted must preserve Color/B&W'
-);
+assert.match(main, /physicalPositive \|\| currentInversionEnabled[\s\S]{0,40}?'btn-mode-positive'/);
+assert.match(main, /btnModeNegative\.disabled = !activeId \|\| physicalPositive;/);
+assert.match(main, /if \(currentFilmPolarity === 'positive'\) \{/);
+assert.match(main, /setActiveFrameInversion\(nextInversion/);
 assert.match(main, /function setActiveFrameInversion\(/);
 assert.match(main, /invoke\('set_frame_inversion'/);
-assert.match(main, /function setActiveFramePolarity\(/);
 assert.match(main, /resetLocalDensityDefaults\(polarity\);/);
 assert.match(main, /function densityDefaultsForPolarity\(polarity\)/);
 assert.match(main, /\? \{ dMin: \[0\.0, 0\.0, 0\.0\], dMax: \[3\.0, 3\.0, 3\.0\] \}/);

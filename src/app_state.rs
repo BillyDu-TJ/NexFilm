@@ -16,6 +16,32 @@ pub use crate::dust_removal::{
 /// active working set, so the cache is deliberately smaller than v1.0.
 /// Exceeding this triggers physical drop of the oldest proxy data.
 pub const MAX_PROXY_CACHE: usize = 2;
+pub(crate) const MAX_PARENT_DECODE_CACHE_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedParentDecodeKey {
+    pub(crate) normalized_file_path: String,
+    pub(crate) contract_tag: String,
+    pub(crate) scanner_profile_id: Option<String>,
+    pub(crate) decode_mode: String,
+    pub(crate) use_compat_proxy: bool,
+}
+
+#[derive(Clone)]
+pub(crate) enum CachedParentDecodePayload {
+    Parent(crate::commands::PreparedProxy),
+    Subframes {
+        target_long_edge: u32,
+        frames: std::collections::HashMap<String, crate::commands::PreparedProxy>,
+    },
+}
+
+#[derive(Clone)]
+pub struct CachedParentDecode {
+    pub(crate) key: CachedParentDecodeKey,
+    pub(crate) estimated_bytes: usize,
+    pub(crate) payload: CachedParentDecodePayload,
+}
 pub const CALIBRATION_PROFILE_SCHEMA_VERSION: u32 = 2;
 pub const CALIBRATION_PROFILE_PAYLOAD_VERSION: u32 = 2;
 pub const CAPTURE_CORRECTION_ALGORITHM_VERSION: &str = "cfa_dark_open_v2";
@@ -997,6 +1023,12 @@ pub struct DensityAnchors {
     /// invent a photograph that the user never took.
     #[serde(default)]
     pub sampled_frame_paths: Vec<String>,
+    /// Stable ids of the calibrated frames. Virtual subframes share one source
+    /// path, so the id is the identity that isolates one sampled sibling from
+    /// every other frame in the same file. Older databases leave this empty
+    /// and fall back to `sampled_frame_paths`.
+    #[serde(default)]
+    pub sampled_frame_ids: Vec<String>,
 }
 
 impl DensityAnchors {
@@ -1026,6 +1058,18 @@ impl DensityAnchors {
         self.sampled_frame_paths
             .iter()
             .any(|sampled| normalize_frame_path(sampled) == target)
+    }
+
+    /// True when this exact frame was sampled. When frame ids are recorded they
+    /// are authoritative; only legacy anchor records fall back to paths.
+    pub fn is_sampled_frame_id(&self, frame_id: &str, path: &str) -> bool {
+        if !self.sampled_frame_ids.is_empty() {
+            return self
+                .sampled_frame_ids
+                .iter()
+                .any(|sampled| sampled == frame_id);
+        }
+        self.is_sampled_frame(path)
     }
 
     pub fn prophoto_contract(&self) -> ProcessingContract {
@@ -1960,6 +2004,7 @@ pub struct FilmstripItem {
     pub roll_id: String,
     pub file_path: String,
     pub source_region: Option<SourceRegion>,
+    pub rotate_90_count: i32,
     pub film_polarity: FilmPolarity,
     pub inversion_enabled: bool,
     /// Preferred thumbnail retained for compatibility with the current UI.
@@ -2025,6 +2070,10 @@ pub struct EngineState {
     /// restore the original pixels.
     pub dust_work_proxies:
         dashmap::DashMap<String, std::sync::Arc<RwLock<Option<DustWorkingProxy>>>>,
+    /// One-slot bounded parent decode cache shared by sibling virtual subframes
+    /// of the same source file. Only populated when `source_region` is present
+    /// and the source cannot use the uncompressed-TIFF ROI streaming fast path.
+    pub strip_parent_decode_cache: RwLock<Option<std::sync::Arc<CachedParentDecode>>>,
 }
 
 impl EngineState {
@@ -2040,6 +2089,7 @@ impl EngineState {
             roll_mutation: tokio::sync::Mutex::new(()),
             proxy_loaded_order: RwLock::new(VecDeque::new()),
             dust_work_proxies: dashmap::DashMap::new(),
+            strip_parent_decode_cache: RwLock::new(None),
         }
     }
 }

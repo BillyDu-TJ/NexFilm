@@ -26,7 +26,15 @@ function loadWorkbench() {
 
 const workbench = loadWorkbench();
 assert.ok(workbench?._test, 'test hooks should be exposed');
-const { t, computeZoomPan, computeAddedFrameBox, setOptions } = workbench._test;
+const {
+    t,
+    computeZoomPan,
+    computeAddedFrameBox,
+    constrainTiltedResize,
+    getFrameOrientation,
+    normalizeQuarterTurns,
+    setOptions,
+} = workbench._test;
 
 // t(key, params) must forward placeholders instead of dropping params.
 setOptions({
@@ -115,6 +123,82 @@ for (let index = 0; index < 3; index++) {
     verticalPrevious = next;
 }
 
+assert.deepEqual(
+    [0, 1, 2, 3, -1, -4, 5].map(normalizeQuarterTurns),
+    [0, 1, 2, 3, 3, 0, 1],
+    'quarter turns must normalize modulo 4'
+);
+assert.deepEqual(
+    [0, 1, 2, 3].map(value => getFrameOrientation({ rotate_90_count: value }).topEdge),
+    ['top', 'left', 'bottom', 'right'],
+    'the indicator edge must name the source edge that becomes the top after rotating'
+);
+
+function frameEdgeMidpoint(frame, edge, imageWidth, imageHeight) {
+    const radians = (frame.angle_degrees || 0) * Math.PI / 180;
+    const centerX = frame.x + frame.width / 2;
+    const centerY = frame.y + frame.height / 2;
+    let localX = 0;
+    let localY = 0;
+    if (edge === 'left') localX = -frame.width / 2;
+    if (edge === 'right') localX = frame.width / 2;
+    if (edge === 'top') localY = -frame.height / 2;
+    if (edge === 'bottom') localY = frame.height / 2;
+    const pixelX = localX * imageWidth;
+    const pixelY = localY * imageHeight;
+    return {
+        x: centerX + (pixelX * Math.cos(radians) - pixelY * Math.sin(radians)) / imageWidth,
+        y: centerY + (pixelX * Math.sin(radians) + pixelY * Math.cos(radians)) / imageHeight,
+    };
+}
+
+const tiltedRightStart = {
+    x: 0.6,
+    y: 0.2,
+    width: 0.35,
+    height: 0.4,
+    angle_degrees: 8,
+};
+const tiltedRight = constrainTiltedResize({
+    start: tiltedRightStart,
+    edge: 'right',
+    candidateWidth: 0.7,
+    candidateHeight: tiltedRightStart.height,
+    imageWidth: 1000,
+    imageHeight: 800,
+});
+assert.ok(tiltedRight.width < 0.7, 'expansion past the canvas edge must be capped');
+assert.ok(tiltedRight.width > tiltedRightStart.width);
+assert.ok(tiltedRight.x >= 0 && tiltedRight.x + tiltedRight.width <= 1 + 1e-9);
+assert.ok(tiltedRight.y >= 0 && tiltedRight.y + tiltedRight.height <= 1 + 1e-9);
+const fixedLeftBefore = frameEdgeMidpoint(tiltedRightStart, 'left', 1000, 800);
+const fixedLeftAfter = frameEdgeMidpoint({ ...tiltedRightStart, ...tiltedRight }, 'left', 1000, 800);
+assert.ok(Math.abs(fixedLeftBefore.x - fixedLeftAfter.x) < 1e-9, 'fixed left edge must not slide in x');
+assert.ok(Math.abs(fixedLeftBefore.y - fixedLeftAfter.y) < 1e-9, 'fixed left edge must not slide in y');
+
+const tiltedTopStart = {
+    x: 0.2,
+    y: 0.01,
+    width: 0.4,
+    height: 0.3,
+    angle_degrees: -6,
+};
+const tiltedTop = constrainTiltedResize({
+    start: tiltedTopStart,
+    edge: 'top',
+    candidateWidth: tiltedTopStart.width,
+    candidateHeight: 0.5,
+    imageWidth: 1200,
+    imageHeight: 900,
+});
+assert.ok(tiltedTop.height < 0.5 && tiltedTop.height > tiltedTopStart.height);
+assert.ok(tiltedTop.x >= 0 && tiltedTop.x + tiltedTop.width <= 1 + 1e-9);
+assert.ok(tiltedTop.y >= 0 && tiltedTop.y + tiltedTop.height <= 1 + 1e-9);
+const fixedBottomBefore = frameEdgeMidpoint(tiltedTopStart, 'bottom', 1200, 900);
+const fixedBottomAfter = frameEdgeMidpoint({ ...tiltedTopStart, ...tiltedTop }, 'bottom', 1200, 900);
+assert.ok(Math.abs(fixedBottomBefore.x - fixedBottomAfter.x) < 1e-9, 'fixed bottom edge must not slide in x');
+assert.ok(Math.abs(fixedBottomBefore.y - fixedBottomAfter.y) < 1e-9, 'fixed bottom edge must not slide in y');
+
 function createInteractiveWorkbench(cancelMode) {
     const source = fs.readFileSync(path.join(__dirname, 'strip-workbench.js'), 'utf8');
     const elements = new Map();
@@ -129,6 +213,12 @@ function createInteractiveWorkbench(cancelMode) {
         fillRect() {},
         strokeRect() {},
         fillText() {},
+        beginPath() {},
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        fill() {},
     };
     const createElement = () => ({
         style: {},
@@ -173,6 +263,7 @@ function createInteractiveWorkbench(cancelMode) {
     };
     const splitCalls = [];
     const exportCalls = [];
+    const toasts = [];
     let onChangedCalls = 0;
     const invoke = async (command, args) => {
         if (command === 'detect_strip_frames') {
@@ -203,6 +294,7 @@ function createInteractiveWorkbench(cancelMode) {
         if (command === 'export_strip_subframes_as_tiff') {
             exportCalls.push(args.frameId);
             if (cancelMode === 'throw') throw 'Cancelled';
+            if (cancelMode === 'fail') throw new Error('disk full while writing TIFF');
             return { cancelled: true };
         }
         if (command === 'get_strip_candidate_ids') return [];
@@ -229,7 +321,9 @@ function createInteractiveWorkbench(cancelMode) {
     const workbench = window.NexFilmStripWorkbench;
     workbench.init({
         i18nText: key => key,
-        showToast() {},
+        showToast(message, kind) {
+            toasts.push({ message, kind });
+        },
         onChanged: async () => {
             onChangedCalls++;
         },
@@ -243,20 +337,214 @@ function createInteractiveWorkbench(cancelMode) {
             ]);
             const confirm = getElementById('btn-strip-confirm');
             await confirm.listeners.click[0]();
-            return { splitCalls, exportCalls, onChangedCalls };
+            return { splitCalls, exportCalls, onChangedCalls, toasts };
         },
     };
+}
+
+async function createOrientationWorkbench() {
+    const source = fs.readFileSync(path.join(__dirname, 'strip-workbench.js'), 'utf8');
+    const elements = new Map();
+    const ctx = {
+        setTransform() {},
+        clearRect() {},
+        drawImage() {},
+        save() {},
+        restore() {},
+        translate() {},
+        rotate() {},
+        fillRect() {},
+        strokeRect() {},
+        fillText() {},
+        beginPath() {},
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        fill() {},
+    };
+    const createElement = () => ({
+        style: {},
+        dataset: {},
+        hidden: false,
+        checked: false,
+        value: '',
+        textContent: '',
+        innerHTML: '',
+        disabled: false,
+        classList: { add() {}, remove() {}, toggle() {} },
+        setAttribute() {},
+        addEventListener() {},
+        replaceChildren() {},
+        append() {},
+        appendChild() {},
+        getBoundingClientRect() {
+            return { left: 0, top: 0, width: 800, height: 600 };
+        },
+        setPointerCapture() {},
+        releasePointerCapture() {},
+    });
+    const getElementById = id => {
+        if (!elements.has(id)) {
+            const element = createElement();
+            element.listeners = {};
+            element.addEventListener = (type, handler) => {
+                (element.listeners[type] ||= []).push(handler);
+            };
+            if (id === 'strip-workbench-canvas') {
+                element.clientWidth = 800;
+                element.clientHeight = 600;
+                element.width = 0;
+                element.height = 0;
+                element.getContext = () => ctx;
+            }
+            if (id === 'strip-safe-inset') element.value = '0.015';
+            if (id === 'strip-frame-aspect') element.value = '1.5';
+            elements.set(id, element);
+        }
+        return elements.get(id);
+    };
+    const splitFrames = [];
+    const invoke = async (command, args) => {
+        if (command === 'detect_strip_frames') {
+            return {
+                parent_frame_id: args.frameId,
+                roll_id: 'roll-1',
+                file_path: 'strip.tif',
+                axis: 'horizontal',
+                angle_degrees: 0,
+                source_width: 1200,
+                source_height: 600,
+                gate_aspect: 1.5,
+                frames: [
+                    {
+                        x: 0.04,
+                        y: 0.08,
+                        width: 0.42,
+                        height: 0.84,
+                        angle_degrees: 1.0,
+                        frame_index: 1,
+                        existing_frame_id: 'old-a',
+                        rotate_90_count: 0,
+                    },
+                    {
+                        x: 0.52,
+                        y: 0.08,
+                        width: 0.42,
+                        height: 0.84,
+                        angle_degrees: -2.0,
+                        frame_index: 2,
+                        existing_frame_id: 'old-b',
+                        rotate_90_count: 2,
+                    },
+                ],
+            };
+        }
+        if (command === 'get_embedded_preview') return '';
+        if (command === 'split_strip_frame') {
+            splitFrames.push(...(args.frames || []));
+            return [];
+        }
+        return {};
+    };
+    const window = {
+        __TAURI__: { core: { invoke } },
+        devicePixelRatio: 1,
+        addEventListener() {},
+    };
+    vm.runInNewContext(source, {
+        window,
+        document: { getElementById, createElement },
+        console,
+        Math,
+        Number,
+        String,
+        Array,
+        Set,
+        Map,
+        Image: class {},
+        HTMLElement: class {},
+    });
+    const workbench = window.NexFilmStripWorkbench;
+    workbench.init({
+        i18nText: key => key,
+        showToast() {},
+        onChanged: async () => {},
+        getRollCandidateIds: async () => [],
+    });
+    await workbench.open([{ id: 'parent', file_path: 'strip.tif' }]);
+    const angle = getElementById('strip-frame-angle');
+    const ccw = getElementById('btn-strip-rotate-ccw');
+    const cw = getElementById('btn-strip-rotate-cw');
+    const applyAll = getElementById('btn-strip-apply-orientation');
+    const frames = workbench._test.getActiveFrames();
+    assert.equal(frames.length, 2);
+    assert.equal(frames[0].angle_degrees, 1.0);
+    assert.equal(frames[1].angle_degrees, -2.0);
+    assert.equal(frames[0].rotate_90_count, 0);
+    assert.equal(frames[1].rotate_90_count, 2);
+
+    angle.listeners.input[0]({ target: { value: '3.5' } });
+    assert.equal(frames[0].angle_degrees, 3.5, 'tilt edit applies to the selected frame');
+    assert.equal(frames[1].angle_degrees, -2.0, 'tilt edit must not touch other frames');
+
+    cw.listeners.click[0]();
+    assert.equal(frames[0].rotate_90_count, 1);
+    assert.equal(frames[1].rotate_90_count, 2, 'single-frame rotate must not touch other frames');
+    ccw.listeners.click[0]();
+    assert.equal(frames[0].rotate_90_count, 0, 'counter-clockwise rotation normalizes modulo 4');
+    cw.listeners.click[0]();
+    assert.equal(frames[0].rotate_90_count, 1);
+
+    applyAll.listeners.click[0]();
+    assert.deepEqual(
+        frames.map(frame => ({ angle: frame.angle_degrees, turns: frame.rotate_90_count })),
+        [
+            { angle: 3.5, turns: 1 },
+            { angle: 3.5, turns: 1 },
+        ],
+        'apply to strip must copy orientation and tilt to every frame'
+    );
+    assert.equal(frames[0].existing_frame_id, 'old-a');
+    assert.equal(frames[1].existing_frame_id, 'old-b');
+    assert.ok(frames[0].rotate_90_count >= 0 && frames[0].rotate_90_count < 4);
+
+    const confirm = getElementById('btn-strip-confirm');
+    await confirm.listeners.click[0]();
+    assert.equal(splitFrames.length, 2);
+    assert.equal(splitFrames[0].existing_frame_id, 'old-a');
+    assert.equal(splitFrames[1].existing_frame_id, 'old-b');
+    assert.deepEqual(
+        splitFrames.map(frame => ({ angle: frame.angle_degrees, turns: frame.rotate_90_count })),
+        [
+            { angle: 3.5, turns: 1 },
+            { angle: 3.5, turns: 1 },
+        ]
+    );
 }
 
 Promise.all([
     createInteractiveWorkbench('object').run(),
     createInteractiveWorkbench('throw').run(),
-]).then(results => {
-    for (const result of results) {
+    createInteractiveWorkbench('fail').run(),
+]).then(async results => {
+    for (const result of results.slice(0, 2)) {
         assert.deepEqual(result.splitCalls, ['strip-a']);
         assert.deepEqual(result.exportCalls, ['strip-a']);
         assert.equal(result.onChangedCalls, 1);
     }
+    const failed = results[2];
+    assert.deepEqual(failed.splitCalls, ['strip-a', 'strip-b']);
+    assert.deepEqual(failed.exportCalls, ['strip-a', 'strip-b']);
+    assert.equal(failed.onChangedCalls, 1);
+    const errorToast = failed.toasts.find(toast => toast.kind === 'error');
+    assert.ok(errorToast, 'a failed TIFF export must surface an error toast');
+    assert.match(errorToast.message, /disk full while writing TIFF/);
+    assert.ok(
+        !failed.toasts.some(toast => toast.kind === 'success'),
+        'a failed TIFF export must never report success'
+    );
+    await createOrientationWorkbench();
     console.log('strip-workbench helpers verified.');
 }).catch(error => {
     console.error(error);

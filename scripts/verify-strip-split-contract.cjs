@@ -115,7 +115,7 @@ assert.match(commands, /pub async fn split_strip_frame/);
 assert.match(commands, /pub async fn restore_strip_parent/);
 assert.match(commands, /pub async fn export_strip_subframes_as_tiff/);
 assert.match(commands, /pub fn get_strip_candidate_ids/);
-assert.match(commands, /crate::source_region::crop_u16\(&prepared\.transport/);
+assert.match(commands, /crate::source_region::crop_u16_from_roi/);
 assert.match(commands, /crate::source_region::crop_f32\(&input/);
 assert.match(commands, /replace_roll_strip_group/);
 assert.match(commands, /subframe_export_stem/);

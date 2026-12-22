@@ -10,7 +10,8 @@ use imageproc::geometric_transformations::{rotate_about_center, Interpolation};
 use serde::Serialize;
 
 const MAX_ANALYSIS_EDGE: u32 = 1800;
-const MAX_FRAMES: usize = 12;
+const MAX_FRAMES_PER_LANE: usize = 12;
+const MAX_TOTAL_FRAMES: usize = 36;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct StripFrameRegion {
@@ -285,79 +286,6 @@ fn otsu_threshold(values: &[f32]) -> f32 {
     (best_index as f32 + 0.5) / bins as f32 * maximum
 }
 
-fn normalized_profile(values: &[f32]) -> Vec<f32> {
-    let peak = percentile(values, 0.95).max(1.0e-6);
-    values
-        .iter()
-        .map(|value| (value / peak).clamp(0.0, 4.0))
-        .collect()
-}
-
-fn content_profile(gray: &GrayImage, horizontal: bool) -> (Vec<f32>, Vec<f32>, usize, usize) {
-    let (width, height) = gray.dimensions();
-    let (axis_len, perp_len) = if horizontal {
-        (width as usize, height as usize)
-    } else {
-        (height as usize, width as usize)
-    };
-    let perp_start = (perp_len as f32 * 0.08).floor() as usize;
-    let perp_end = (perp_len as f32 * 0.92).ceil() as usize;
-    let mut texture = vec![0.0f32; axis_len];
-    let mut gradient = vec![0.0f32; axis_len];
-    let mut profile = vec![0.0f32; axis_len];
-    for axis in 0..axis_len {
-        let mut sum = 0.0f32;
-        let mut sum_sq = 0.0f32;
-        let mut count = 0usize;
-        for perp in perp_start..perp_end.min(perp_len) {
-            let (x, y) = if horizontal {
-                (axis as u32, perp as u32)
-            } else {
-                (perp as u32, axis as u32)
-            };
-            let value = gray.get_pixel(x, y).0[0] as f32 / 255.0;
-            sum += value;
-            sum_sq += value * value;
-            count += 1;
-        }
-        if count > 0 {
-            let mean = sum / count as f32;
-            profile[axis] = mean;
-            texture[axis] = (sum_sq / count as f32 - mean * mean).max(0.0).sqrt();
-        }
-    }
-    for axis in 0..axis_len {
-        let left = profile[axis.saturating_sub(1)];
-        let right = profile[(axis + 1).min(axis_len.saturating_sub(1))];
-        gradient[axis] = (right - left).abs();
-    }
-    let texture = normalized_profile(&smooth(&texture, 2));
-    let gradient = normalized_profile(&smooth(&gradient, 1));
-    let score = texture
-        .iter()
-        .zip(gradient.iter())
-        .map(|(texture, gradient)| texture * 0.65 + gradient * 0.35)
-        .collect::<Vec<_>>();
-    (smooth(&score, 2), profile, axis_len, perp_len)
-}
-
-fn fill_short_gaps(mask: &mut [bool], maximum_gap: usize) {
-    let mut index = 0usize;
-    while index < mask.len() {
-        if mask[index] {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < mask.len() && !mask[index] {
-            index += 1;
-        }
-        if start > 0 && index < mask.len() && index - start <= maximum_gap {
-            mask[start..index].fill(true);
-        }
-    }
-}
-
 fn runs(mask: &[bool], minimum_len: usize) -> Vec<(usize, usize)> {
     let mut output = Vec::new();
     let mut index = 0usize;
@@ -379,8 +307,8 @@ fn runs(mask: &[bool], minimum_len: usize) -> Vec<(usize, usize)> {
 
 fn fallback_runs(axis_len: usize, perp_len: usize, pitch_ratio: f32) -> Vec<(usize, usize)> {
     let expected = (perp_len as f32 * pitch_ratio.max(0.25)).max(1.0) as usize;
-    let count =
-        ((axis_len as f32 / (expected as f32 * 1.06)).round() as usize).clamp(1, MAX_FRAMES);
+    let count = ((axis_len as f32 / (expected as f32 * 1.06)).round() as usize)
+        .clamp(1, MAX_FRAMES_PER_LANE);
     let gap = (expected as f32 * 0.04).round().max(1.0) as usize;
     let usable = axis_len.saturating_sub(gap.saturating_mul(count.saturating_sub(1)));
     let frame_len = (usable / count).max(1);
@@ -396,14 +324,8 @@ fn fallback_runs(axis_len: usize, perp_len: usize, pitch_ratio: f32) -> Vec<(usi
         .collect()
 }
 
-/// Segment the strip along its long axis using a signed net-gain DP.
-///
-/// A previous implementation forced `count` seamless segments from 0 to
-/// `axis_len`; the prefix sums telescoped to one constant, so the optimiser
-/// ignored the image and split the strip into equal parts. This DP allows a
-/// real gap between frames and leading/trailing blank film, rewards boundaries
-/// that land in low-energy valleys, and penalises frame widths that drift from
-/// the roll's physical pitch prior.
+/// Segment one lane along its long axis using a signed net-gain DP when
+/// explicit inter-frame gaps are weak or irregular.
 fn refine_with_dynamic_programming(
     score: &[f32],
     expected_len: usize,
@@ -424,7 +346,7 @@ fn refine_with_dynamic_programming(
     let maximum = ((expected as f32 * 1.6).round() as usize)
         .max(minimum + 1)
         .min(axis_len);
-    let max_count = ((axis_len / minimum).max(1)).min(MAX_FRAMES);
+    let max_count = ((axis_len / minimum).max(1)).min(MAX_FRAMES_PER_LANE);
     let valley_bonus_weight = 0.05 * expected as f32;
     let valley_bonus = |position: usize| -> f32 {
         if position == 0 || position >= axis_len {
@@ -498,169 +420,428 @@ fn refine_with_dynamic_programming(
         .collect()
 }
 
-/// Detect the real picture extent along the short axis from the perpendicular
-/// gradient envelope. Returns normalized `(low, high)` bounds already shrunk
-/// by `safe_inset`, or `None` when the envelope lacks confidence and the
-/// caller should use the format rebate fallback.
-fn detect_perpendicular_band(
-    gray: &GrayImage,
-    horizontal: bool,
-    score: &[f32],
-    threshold: f32,
-    safe_inset: f32,
-) -> Option<(f32, f32)> {
+/// Stage 1: detect one or more strip picture lanes along the perpendicular axis
+/// before running frame segmentation, excluding black scanner dividers,
+/// bright light-table bands, and thin dark text rebates.
+fn detect_perpendicular_lanes(gray: &GrayImage, horizontal: bool) -> (Vec<(usize, usize)>, bool) {
     let (width, height) = gray.dimensions();
     let (axis_len, perp_len) = if horizontal {
         (width as usize, height as usize)
     } else {
         (height as usize, width as usize)
     };
-    if axis_len < 8 || perp_len < 8 {
-        return None;
+    if axis_len < 4 || perp_len < 4 {
+        return (Vec::new(), false);
     }
-    let mut active_axis: Vec<usize> = (0..axis_len)
-        .filter(|index| score.get(*index).copied().unwrap_or(0.0) > threshold)
-        .collect();
-    if active_axis.is_empty() {
-        active_axis = (0..axis_len).collect();
-    }
-    // Keep the envelope cheap on large scans while still covering the strip.
-    let stride = (active_axis.len() / 720).max(1);
-    let active_axis: Vec<usize> = active_axis.into_iter().step_by(stride).collect();
-    let mut activity = vec![0.0f32; perp_len];
-    let mut luminance = vec![0.0f32; perp_len];
+    let stride = (axis_len / 720).max(1);
+    let mut row_mean = vec![0.0f32; perp_len];
+    let mut row_std = vec![0.0f32; perp_len];
+    let sample_count = (0..axis_len).step_by(stride).count().max(1) as f32;
     for perp in 0..perp_len {
-        let previous = perp.saturating_sub(1);
-        let next = (perp + 1).min(perp_len - 1);
-        let mut total = 0.0f32;
-        let mut luma_total = 0.0f32;
-        for &axis in &active_axis {
-            let value_at = |position: usize| -> f32 {
-                let (x, y) = if horizontal {
-                    (axis as u32, position as u32)
-                } else {
-                    (position as u32, axis as u32)
-                };
-                gray.get_pixel(x, y).0[0] as f32 / 255.0
+        let mut sum = 0.0f32;
+        let mut sum_sq = 0.0f32;
+        for axis in (0..axis_len).step_by(stride) {
+            let (x, y) = if horizontal {
+                (axis as u32, perp as u32)
+            } else {
+                (perp as u32, axis as u32)
             };
-            let center = value_at(perp);
-            luma_total += center;
-            total += (value_at(next) - center).abs() + (center - value_at(previous)).abs();
+            let value = gray.get_pixel(x, y).0[0] as f32 / 255.0;
+            sum += value;
+            sum_sq += value * value;
         }
-        let count = active_axis.len().max(1) as f32;
-        activity[perp] = total / count;
-        luminance[perp] = luma_total / count;
+        let mean = sum / sample_count;
+        row_mean[perp] = mean;
+        row_std[perp] = (sum_sq / sample_count - mean * mean).max(0.0).sqrt();
     }
-    let radius = (perp_len / 120).max(1);
-    let smoothed = smooth(&activity, radius);
-    let peak = smoothed.iter().copied().fold(0.0f32, f32::max);
-    if peak < 1.0e-4 {
-        return None;
+    let radius = (perp_len / 150).max(1);
+    let s_mean = smooth(&row_mean, radius);
+    let s_std = smooth(&row_std, radius);
+    let peak_std = percentile(&s_std, 0.95);
+    if peak_std < 0.01 {
+        return (Vec::new(), false);
     }
-    let safe_inset = safe_inset.clamp(0.0, 0.20);
-    let outer_count = (perp_len / 20).max(1);
-    let outer_mean = (smoothed[..outer_count].iter().sum::<f32>()
-        + smoothed[perp_len - outer_count..].iter().sum::<f32>())
-        / (outer_count * 2) as f32;
-    let inner_start = perp_len / 4;
-    let inner_end = (perp_len * 3 / 4).max(inner_start + 1);
-    let inner_mean =
-        smoothed[inner_start..inner_end].iter().sum::<f32>() / (inner_end - inner_start) as f32;
-    let outer_luma = (luminance[..outer_count].iter().sum::<f32>()
-        + luminance[perp_len - outer_count..].iter().sum::<f32>())
-        / (outer_count * 2) as f32;
-    let inner_luma =
-        luminance[inner_start..inner_end].iter().sum::<f32>() / (inner_end - inner_start) as f32;
-    let dark_border = outer_luma < (inner_luma * 0.5).max(0.04) && outer_mean < inner_mean * 0.7;
-    let p20 = percentile(&smoothed, 0.20);
-    let content_like_edges = outer_luma >= inner_luma * 0.45 || outer_mean >= inner_mean * 0.25;
-    if !dark_border && content_like_edges && p20 >= peak * 0.06 {
-        // Content fills the whole short axis (for example a borderless 135
-        // scan): the real edge is the scan edge, so only safe_inset applies.
-        return Some((safe_inset, 1.0 - safe_inset));
-    }
-    let otsu = otsu_threshold(&smoothed);
-    let mask_threshold = otsu.max(peak * 0.10).min(peak * 0.9);
-    let mut mask = smoothed
+    let backlight_std_cap = (peak_std * 0.45).max(0.08);
+    let black_std_cap = (peak_std * 0.25).max(0.035);
+    let is_backlight = s_mean
         .iter()
-        .map(|value| *value > mask_threshold)
+        .zip(s_std.iter())
+        .map(|(mean, std)| *mean > 0.80 && *std < backlight_std_cap)
         .collect::<Vec<_>>();
-    fill_short_gaps(
-        &mut mask,
-        (perp_len as f32 * 0.03).round().max(1.0) as usize,
-    );
-    let candidate_runs = runs(&mask, (perp_len as f32 * 0.08).round().max(2.0) as usize);
-    let (low, high) = candidate_runs.into_iter().max_by(|left, right| {
-        let left_sum: f32 = smoothed[left.0..left.1].iter().sum();
-        let right_sum: f32 = smoothed[right.0..right.1].iter().sum();
-        left_sum.total_cmp(&right_sum)
-    })?;
-    let run_len = high - low;
-    let inside_mean = smoothed[low..high].iter().sum::<f32>() / run_len.max(1) as f32;
-    let border = (perp_len / 25).max(1);
-    let mut outside_mean = 0.0f32;
-    let mut max_luma_step = 0.0f32;
-    if low > 0 {
-        let start = low.saturating_sub(border);
-        outside_mean = outside_mean
-            .max(smoothed[start..low].iter().sum::<f32>() / (low - start).max(1) as f32);
-        let outside_luma = luminance[start..low].iter().sum::<f32>() / (low - start).max(1) as f32;
-        let inside_end = (low + border).min(high);
-        let inside_luma =
-            luminance[low..inside_end].iter().sum::<f32>() / (inside_end - low).max(1) as f32;
-        max_luma_step = max_luma_step.max((outside_luma - inside_luma).abs());
+    let is_black = s_mean
+        .iter()
+        .zip(s_std.iter())
+        .map(|(mean, std)| *mean < 0.045 && *std < black_std_cap)
+        .collect::<Vec<_>>();
+    let has_backlight = is_backlight.iter().any(|&flag| flag);
+
+    let rebate_std_cap = (peak_std * 0.40).max(0.06);
+    let mut mask = vec![false; perp_len];
+    for index in 0..perp_len {
+        if is_backlight[index] || is_black[index] {
+            continue;
+        }
+        if has_backlight {
+            let is_rebate = s_mean[index] < 0.21 && s_std[index] < rebate_std_cap;
+            if !is_rebate
+                && (s_std[index] >= peak_std * 0.18
+                    || (s_mean[index] >= 0.21 && s_mean[index] <= 0.80))
+            {
+                mask[index] = true;
+            }
+        } else if s_std[index] >= peak_std * 0.25
+            || (s_mean[index] >= 0.12 && s_mean[index] <= 0.85)
+        {
+            mask[index] = true;
+        }
     }
-    if high < perp_len {
-        let end = (high + border).min(perp_len);
-        outside_mean =
-            outside_mean.max(smoothed[high..end].iter().sum::<f32>() / (end - high).max(1) as f32);
-        let outside_luma = luminance[high..end].iter().sum::<f32>() / (end - high).max(1) as f32;
-        let inside_start = high.saturating_sub(border).max(low);
-        let inside_luma =
-            luminance[inside_start..high].iter().sum::<f32>() / (high - inside_start).max(1) as f32;
-        max_luma_step = max_luma_step.max((outside_luma - inside_luma).abs());
+
+    // Bridge small uniform dips inside one picture lane, but never cross black
+    // scanner dividers or light-table strips.
+    let max_fill = (perp_len as f32 * 0.03).round().max(1.0) as usize;
+    let mut index = 0usize;
+    while index < perp_len {
+        if mask[index] {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < perp_len && !mask[index] {
+            index += 1;
+        }
+        if start > 0
+            && index < perp_len
+            && index - start <= max_fill
+            && !(start..index).any(|pos| is_black[pos] || is_backlight[pos])
+        {
+            mask[start..index].fill(true);
+        }
     }
-    // A border that does not step in luminance is actually smooth picture
-    // content near the edge of a borderless scan. Keep the full frame there
-    // instead of slicing away valid pixels.
-    if (low > 0 || high < perp_len)
-        && max_luma_step <= inner_luma.max(0.05) * 0.18 + 0.015
-        && run_len as f32 >= perp_len as f32 * 0.30
-    {
-        return Some((safe_inset, 1.0 - safe_inset));
+
+    let min_lane = (perp_len as f32 * 0.18).round().max(4.0) as usize;
+    let mut lanes = runs(&mask, min_lane);
+    if lanes.is_empty() {
+        return (Vec::new(), has_backlight);
     }
-    let nearly_full = run_len >= (perp_len as f32 * 0.96) as usize;
-    let confident = if nearly_full {
-        inside_mean >= peak * 0.25
-    } else {
-        run_len as f32 >= perp_len as f32 * 0.25 && inside_mean > outside_mean * 2.0 + peak * 0.03
-    };
-    if !confident {
-        return None;
+
+    // When bright light-table bands flank the strip, tighten past thin dark
+    // text rebates directly adjacent to the backlight.
+    if has_backlight {
+        let search_out = (perp_len as f32 * 0.10).round().max(1.0) as usize;
+        let max_trim = (perp_len as f32 * 0.06).round().max(1.0) as usize;
+        for lane in &mut lanes {
+            let low_backlight =
+                (lane.0.saturating_sub(search_out)..lane.0).any(|pos| is_backlight[pos]);
+            if low_backlight {
+                let mut trimmed = 0usize;
+                while lane.0 + 4 < lane.1
+                    && trimmed < max_trim
+                    && (row_mean[lane.0] < 0.24 || row_std[lane.0] < peak_std * 0.45)
+                {
+                    lane.0 += 1;
+                    trimmed += 1;
+                }
+            }
+            let high_backlight =
+                (lane.1..(lane.1 + search_out).min(perp_len)).any(|pos| is_backlight[pos]);
+            if high_backlight {
+                let mut trimmed = 0usize;
+                while lane.1 > lane.0 + 4
+                    && trimmed < max_trim
+                    && (row_mean[lane.1 - 1] < 0.24 || row_std[lane.1 - 1] < peak_std * 0.45)
+                {
+                    lane.1 -= 1;
+                    trimmed += 1;
+                }
+            }
+        }
+        lanes.retain(|(lo, hi)| hi > lo && hi - lo >= min_lane);
     }
-    let low = low as f32 / perp_len as f32 + safe_inset;
-    let high = high as f32 / perp_len as f32 - safe_inset;
-    (high - low >= 0.15).then_some((low, high))
+
+    // Borderless smooth-content guard: preserve the full short axis when a
+    // single full-bleed scan has no dark border or light-table framing.
+    if lanes.len() == 1 && !has_backlight {
+        let outer = (perp_len / 20).max(1);
+        let outer_has_black = (0..outer).any(|pos| is_black[pos])
+            || (perp_len - outer..perp_len).any(|pos| is_black[pos]);
+        let outer_luma = (s_mean[..outer].iter().sum::<f32>()
+            + s_mean[perp_len - outer..].iter().sum::<f32>())
+            / (outer * 2) as f32;
+        let inner_start = perp_len / 4;
+        let inner_end = (perp_len * 3 / 4).max(inner_start + 1);
+        let inner_luma =
+            s_mean[inner_start..inner_end].iter().sum::<f32>() / (inner_end - inner_start) as f32;
+        if !outer_has_black
+            && outer_luma >= inner_luma * 0.45
+            && percentile(&s_std, 0.20) >= peak_std * 0.06
+        {
+            return (vec![(0, perp_len)], false);
+        }
+    }
+
+    (lanes, has_backlight)
 }
 
-fn upright_runs(
-    gray: &GrayImage,
-    horizontal: bool,
+fn lane_prior_ratio(
     pitch_ratio: f32,
     roll_format: Option<&str>,
     aspect_override: Option<f32>,
-) -> (Vec<(usize, usize)>, Vec<f32>, usize, usize) {
-    let (score, _profile, axis_len, perp_len) = content_profile(gray, horizontal);
-    let pitch_ratio = roll_format
+    trimmed_gate: bool,
+) -> f32 {
+    let base_ratio = roll_format
         .map(|format| strip_pitch_ratio_for_aspect(format, aspect_override))
         .unwrap_or(pitch_ratio);
-    let expected = (perp_len as f32 * pitch_ratio.max(0.25)).max(4.0).round() as usize;
-    let mut detected = refine_with_dynamic_programming(&score, expected, axis_len);
-    detected.retain(|(start, end)| end > start && *end <= axis_len);
-    if detected.is_empty() || detected.len() > MAX_FRAMES {
-        detected = fallback_runs(axis_len, perp_len, pitch_ratio);
+    if !trimmed_gate {
+        return base_ratio;
     }
-    (detected, score, axis_len, perp_len)
+    let Some(format) = roll_format else {
+        return base_ratio;
+    };
+    let normalized = format.trim().to_ascii_lowercase();
+    if normalized == "135" || normalized == "35mm" || normalized == "35 mm" {
+        let default_gate = format_gate_aspect(format).max(0.1);
+        let override_ratio = aspect_override
+            .filter(|value| value.is_finite() && *value > 0.05)
+            .map(|value| value.clamp(0.1, 8.0))
+            .unwrap_or(default_gate);
+        if (override_ratio - default_gate).abs() <= 0.02 {
+            return default_gate;
+        }
+        return (default_gate * (override_ratio / default_gate)).clamp(0.25, 8.0);
+    }
+    base_ratio
+}
+
+/// Stage 2: segment one detected picture lane along the strip axis using a
+/// periodic gap comb search (matching clear film-base or dark divider gaps)
+/// with signed net-gain DP as fallback when inter-frame gaps lack clear contrast.
+fn detect_frames_in_lane(
+    gray: &GrayImage,
+    horizontal: bool,
+    lane_low: usize,
+    lane_high: usize,
+    prior_ratio: f32,
+) -> Vec<(usize, usize)> {
+    let (width, height) = gray.dimensions();
+    let (axis_len, perp_len) = if horizontal {
+        (width as usize, height as usize)
+    } else {
+        (height as usize, width as usize)
+    };
+    let lo = lane_low.min(perp_len.saturating_sub(1));
+    let hi = lane_high.min(perp_len).max(lo + 1);
+    let lane_h = hi - lo;
+    if axis_len < 8 || lane_h < 2 {
+        return Vec::new();
+    }
+    let margin = ((lane_h as f32 * 0.10).round() as usize).min(lane_h.saturating_sub(1) / 2);
+    let sample_lo = lo + margin;
+    let sample_hi = (hi - margin).max(sample_lo + 1);
+    let sample_count = (sample_hi - sample_lo) as f32;
+
+    let mut col_mean = vec![0.0f32; axis_len];
+    let mut col_std = vec![0.0f32; axis_len];
+    let mut col_grad = vec![0.0f32; axis_len];
+    for axis in 0..axis_len {
+        let mut sum = 0.0f32;
+        let mut sum_sq = 0.0f32;
+        let mut grad_sum = 0.0f32;
+        let mut previous_value = 0.0f32;
+        for (offset, perp) in (sample_lo..sample_hi).enumerate() {
+            let (x, y) = if horizontal {
+                (axis as u32, perp as u32)
+            } else {
+                (perp as u32, axis as u32)
+            };
+            let value = gray.get_pixel(x, y).0[0] as f32 / 255.0;
+            sum += value;
+            sum_sq += value * value;
+            if offset > 0 {
+                grad_sum += (value - previous_value).abs();
+            }
+            previous_value = value;
+        }
+        let mean = sum / sample_count;
+        col_mean[axis] = mean;
+        col_std[axis] = (sum_sq / sample_count - mean * mean).max(0.0).sqrt();
+        col_grad[axis] = if sample_hi - sample_lo > 1 {
+            grad_sum / (sample_hi - sample_lo - 1) as f32
+        } else {
+            0.0
+        };
+    }
+
+    let raw_act = col_std
+        .iter()
+        .zip(col_grad.iter())
+        .map(|(std, grad)| 0.6 * *std + 0.4 * *grad)
+        .collect::<Vec<_>>();
+    let act = smooth(&raw_act, 1);
+    let med_act = percentile(&act, 0.60).max(1.0e-4);
+    let med_std = percentile(&col_std, 0.50).max(1.0e-4);
+    let p96 = percentile(&col_mean, 0.96);
+    let p04 = percentile(&col_mean, 0.04);
+    let p50 = percentile(&col_mean, 0.50);
+    let bright_base = (p50 + 0.02).max(p96 - 0.10);
+    let dark_base = (p50 - 0.02).min(p04 + 0.032);
+
+    let mut raw_gap = vec![0.0f32; axis_len];
+    for axis in 0..axis_len {
+        let uniform = (1.0 - act[axis] / (med_act * 0.65)).clamp(0.0, 1.0);
+        let std_low = (1.0 - col_std[axis] / (med_std * 0.70)).clamp(0.0, 1.0);
+        let quiet = std_low.max(uniform);
+        let bright_extreme = ((col_mean[axis] - bright_base) / 0.08).clamp(0.0, 1.0);
+        let dark_extreme = ((dark_base - col_mean[axis]) / 0.032).clamp(0.0, 1.0);
+        raw_gap[axis] = (bright_extreme * quiet).max(dark_extreme * quiet);
+    }
+    let gap = smooth(&raw_gap, 1);
+
+    let active_cols = gap
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| (*value < 0.60).then_some(index))
+        .collect::<Vec<_>>();
+    let (strip_start, strip_end) = if active_cols.len() >= 8 {
+        (active_cols[0], active_cols[active_cols.len() - 1] + 1)
+    } else {
+        (0, axis_len)
+    };
+    let strip_span = strip_end.saturating_sub(strip_start);
+    if strip_span < 4 {
+        return fallback_runs(axis_len, lane_h, prior_ratio);
+    }
+
+    let min_ratio = 0.45f32.min(prior_ratio * 0.55);
+    let max_ratio = 2.2f32.max(prior_ratio * 1.45);
+    let mut best_score = f32::NEG_INFINITY;
+    let mut best_frames: Option<Vec<(usize, usize)>> = None;
+    let mut found_multi_frame_gap = false;
+
+    for count in 1..=MAX_FRAMES_PER_LANE {
+        let pitch = strip_span as f32 / count as f32;
+        let ratio = pitch / lane_h as f32;
+        if ratio < min_ratio || ratio > max_ratio {
+            continue;
+        }
+        if count == 1 {
+            let inset = (strip_span as f32 * 0.15).round() as usize;
+            let interior_start = (strip_start + inset).min(strip_end);
+            let interior_end = strip_end.saturating_sub(inset).max(interior_start);
+            let max_interior_gap = gap[interior_start..interior_end]
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max);
+            let score = 0.30 - max_interior_gap * 0.90;
+            if score > best_score {
+                best_score = score;
+                best_frames = Some(vec![(strip_start, strip_end)]);
+            }
+            continue;
+        }
+
+        let search_r = (pitch * 0.14).round().max(2.0) as usize;
+        let mut dividers = Vec::with_capacity(count - 1);
+        let mut div_scores = Vec::with_capacity(count - 1);
+        let mut valid = true;
+        for step in 1..count {
+            let approx = (strip_start as f32 + step as f32 * pitch).round() as usize;
+            let w0 = approx.saturating_sub(search_r).max(strip_start + 2);
+            let w1 = (approx + search_r + 1).min(strip_end.saturating_sub(2));
+            if w1 <= w0 {
+                valid = false;
+                break;
+            }
+            let mut best_idx = w0;
+            let mut best_val = f32::NEG_INFINITY;
+            for (offset, &val) in gap[w0..w1].iter().enumerate() {
+                if val > best_val {
+                    best_val = val;
+                    best_idx = w0 + offset;
+                }
+            }
+            dividers.push(best_idx);
+            div_scores.push(best_val);
+        }
+        if !valid || div_scores.is_empty() {
+            continue;
+        }
+        let mean_div = div_scores.iter().sum::<f32>() / div_scores.len() as f32;
+        let min_div = div_scores.iter().copied().fold(f32::INFINITY, f32::min);
+        // Reject phantom dividers when there is no real clear/dark gap signal.
+        if min_div < 0.25 || mean_div < 0.40 {
+            continue;
+        }
+        let mut pts = Vec::with_capacity(count + 1);
+        pts.push(strip_start);
+        pts.extend(dividers);
+        pts.push(strip_end);
+        let widths = pts
+            .windows(2)
+            .map(|pair| pair[1].saturating_sub(pair[0]) as f32)
+            .collect::<Vec<_>>();
+        let mean_width = (widths.iter().sum::<f32>() / widths.len().max(1) as f32).max(1.0e-4);
+        let variance = widths
+            .iter()
+            .map(|width| (width - mean_width).powi(2))
+            .sum::<f32>()
+            / widths.len().max(1) as f32;
+        let width_cv = variance.sqrt() / mean_width;
+        let prior_dist = (ratio - prior_ratio).abs() / prior_ratio.max(0.5);
+        let score = mean_div * 0.65 + min_div * 0.45 - width_cv * 0.50 - prior_dist * 0.08;
+        if score <= best_score {
+            continue;
+        }
+        let max_step = (pitch * 0.08).round().max(1.0) as usize;
+        let mut refined = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut f0 = pts[index];
+            let mut f1 = pts[index + 1];
+            if index > 0 {
+                let mut steps = 0usize;
+                while f0 + 2 < f1 && steps < max_step && gap[f0] > 0.50 {
+                    f0 += 1;
+                    steps += 1;
+                }
+            }
+            if index + 1 < count {
+                let mut steps = 0usize;
+                while f1 > f0 + 2 && steps < max_step && gap[f1 - 1] > 0.50 {
+                    f1 -= 1;
+                    steps += 1;
+                }
+            }
+            if f1 > f0 {
+                refined.push((f0, f1));
+            }
+        }
+        if refined.len() == count {
+            found_multi_frame_gap = true;
+            best_score = score;
+            best_frames = Some(refined);
+        }
+    }
+
+    if found_multi_frame_gap {
+        if let Some(frames) = best_frames {
+            return frames;
+        }
+    }
+
+    let peak_act = percentile(&act, 0.95).max(1.0e-6);
+    let dp_score = act
+        .iter()
+        .map(|value| (*value / peak_act).clamp(0.0, 4.0))
+        .collect::<Vec<_>>();
+    let expected = (lane_h as f32 * prior_ratio.max(0.25)).max(4.0).round() as usize;
+    let mut detected = refine_with_dynamic_programming(&dp_score, expected, axis_len);
+    detected.retain(|(start, end)| end > start && *end <= axis_len);
+    if !detected.is_empty() && detected.len() <= MAX_FRAMES_PER_LANE {
+        return detected;
+    }
+    if let Some(single) = best_frames {
+        return single;
+    }
+    fallback_runs(axis_len, lane_h, prior_ratio)
 }
 
 #[cfg(test)]
@@ -705,18 +886,24 @@ fn map_upright_region_to_source_with_bounds(
     let end_f = end as f32 / axis_len.max(1) as f32;
     let low = start_f + (end_f - start_f) * inset;
     let high = end_f - (end_f - start_f) * inset;
-    let perp_low = perp_low.clamp(0.0, 0.34);
-    let perp_high = perp_high.clamp(0.66, 1.0).max(perp_low + 0.02).min(1.0);
-    let perp_low = perp_low.min(perp_high - 0.02).max(0.0);
+    let perp_low = perp_low.clamp(0.0, 0.98);
+    let perp_high = perp_high.clamp((perp_low + 0.02).min(1.0), 1.0);
     let center_axis = (low + high) * 0.5;
+    let center_perp = (perp_low + perp_high) * 0.5;
     let radians = tilt.to_radians();
     let (sin, cos) = radians.sin_cos();
     // Rotation must happen in source-pixel space. Using normalized coordinates
     // here stretches the perpendicular displacement by the scan aspect ratio.
     let (upright_dx, upright_dy) = if horizontal {
-        ((center_axis - 0.5) * axis_len as f32, 0.0)
+        (
+            (center_axis - 0.5) * axis_len as f32,
+            (center_perp - 0.5) * perp_len as f32,
+        )
     } else {
-        (0.0, (center_axis - 0.5) * axis_len as f32)
+        (
+            (center_perp - 0.5) * perp_len as f32,
+            (center_axis - 0.5) * axis_len as f32,
+        )
     };
     let source_dx = upright_dx * cos - upright_dy * sin;
     let source_dy = upright_dx * sin + upright_dy * cos;
@@ -821,29 +1008,50 @@ fn detect_strip_frames_with_context(
             Luma([0u8]),
         )
     };
-    let (detected, score, axis_len, perp_len) = upright_runs(
-        &upright,
-        horizontal,
-        pitch_ratio,
-        roll_format,
-        aspect_override,
-    );
-    if detected.is_empty() {
+    let (upright_w, upright_h) = upright.dimensions();
+    let (axis_len, perp_len) = if horizontal {
+        (upright_w as usize, upright_h as usize)
+    } else {
+        (upright_h as usize, upright_w as usize)
+    };
+    let safe_inset = safe_inset.clamp(0.0, 0.20);
+    let fallback_perp = perpendicular_inset.clamp(0.0, 0.35);
+    let (detected_lanes, has_backlight) = detect_perpendicular_lanes(&upright, horizontal);
+    let lanes = if detected_lanes.is_empty() {
+        let lo = (perp_len as f32 * fallback_perp).round() as usize;
+        let hi = (perp_len as f32 * (1.0 - fallback_perp))
+            .round()
+            .max((lo + 2) as f32) as usize;
+        vec![(lo.min(perp_len.saturating_sub(2)), hi.min(perp_len))]
+    } else {
+        detected_lanes
+    };
+
+    let lane_count = lanes.len();
+    let mut frames = Vec::new();
+    for (lane_lo, lane_hi) in lanes {
+        let lane_h = lane_hi.saturating_sub(lane_lo).max(1);
+        let trimmed_gate =
+            lane_count > 1 || has_backlight || (lane_h as f32) < (perp_len as f32 * 0.85);
+        let prior = lane_prior_ratio(pitch_ratio, roll_format, aspect_override, trimmed_gate);
+        let lane_frames = detect_frames_in_lane(&upright, horizontal, lane_lo, lane_hi, prior);
+        let lane_low_norm = lane_lo as f32 / perp_len.max(1) as f32;
+        let lane_high_norm = lane_hi as f32 / perp_len.max(1) as f32;
+        let lane_span = (lane_high_norm - lane_low_norm).max(0.02);
+        let perp_low = lane_low_norm + lane_span * safe_inset;
+        let perp_high = (lane_high_norm - lane_span * safe_inset).max(perp_low + 0.02);
+        for (start, end) in lane_frames {
+            if frames.len() >= MAX_TOTAL_FRAMES {
+                break;
+            }
+            frames.push(map_upright_region_to_source_with_bounds(
+                start, end, axis_len, perp_len, horizontal, tilt, safe_inset, perp_low, perp_high,
+            ));
+        }
+    }
+    if frames.is_empty() {
         return Err("No film frames were found in this strip.".to_string());
     }
-    let score_threshold = otsu_threshold(&score).max(0.02);
-    let fallback_perp = perpendicular_inset.clamp(0.0, 0.35);
-    let (perp_low, perp_high) =
-        detect_perpendicular_band(&upright, horizontal, &score, score_threshold, safe_inset)
-            .unwrap_or((fallback_perp, 1.0 - fallback_perp));
-    let frames = detected
-        .into_iter()
-        .map(|(start, end)| {
-            map_upright_region_to_source_with_bounds(
-                start, end, axis_len, perp_len, horizontal, tilt, safe_inset, perp_low, perp_high,
-            )
-        })
-        .collect::<Vec<_>>();
     Ok(StripDetection {
         axis: if horizontal {
             "horizontal".to_string()
@@ -1187,6 +1395,113 @@ mod tests {
                 frame.height > 0.97 && frame.y < 0.02,
                 "smooth content edge must not be cut as a rebate: {frame:?}"
             );
+        }
+    }
+
+    #[test]
+    fn multi_lane_vertical_negative_strip_detects_both_lanes_and_twelve_frames() {
+        // Mirror a Flextight dual-lane vertical 135 negative scan: two 6-frame
+        // strips separated by a black central divider, with bright clear-base
+        // inter-frame gaps.
+        let (width, height) = (200u32, 720u32);
+        let mut image = RgbImage::from_pixel(width, height, Rgb([0, 0, 0]));
+        let gap_y = 6u32;
+        let frame_h = (height - 7 * gap_y) / 6;
+        for &(x0, x1) in &[(4u32, 84u32), (114u32, 194u32)] {
+            for y in 0..height {
+                for x in x0..x1 {
+                    image.put_pixel(x, y, Rgb([185, 185, 185]));
+                }
+            }
+            for frame in 0..6u32 {
+                let y0 = gap_y + frame * (frame_h + gap_y);
+                for y in y0..(y0 + frame_h).min(height) {
+                    for x in x0..x1 {
+                        let value = if ((x / 5) + (y / 5)) % 2 == 0 {
+                            135
+                        } else {
+                            55
+                        };
+                        image.put_pixel(x, y, Rgb([value, value, value]));
+                    }
+                }
+            }
+        }
+        let detection = detect_strip_frames_with_format(
+            &DynamicImage::ImageRgb8(image),
+            Some("135"),
+            0.015,
+            0.165,
+            Some(1.5),
+        )
+        .unwrap();
+        assert_eq!(detection.axis, "vertical");
+        assert_eq!(detection.frames.len(), 12, "{detection:?}");
+        let left_count = detection
+            .frames
+            .iter()
+            .filter(|frame| frame.x + frame.width < 0.46)
+            .count();
+        let right_count = detection
+            .frames
+            .iter()
+            .filter(|frame| frame.x > 0.54)
+            .count();
+        assert_eq!(left_count, 6, "{detection:?}");
+        assert_eq!(right_count, 6, "{detection:?}");
+    }
+
+    #[test]
+    fn backlit_positive_slide_strip_excludes_light_table_and_detects_three_frames() {
+        // Mirror a camera-scanned positive strip: black letterboxing, flat
+        // saturated light-table bands, thin dark rebates, and 3 picture frames
+        // separated by dark borders.
+        let (width, height) = (600u32, 400u32);
+        let mut image = RgbImage::from_pixel(width, height, Rgb([2, 2, 2]));
+        for y in 74..94 {
+            for x in 0..width {
+                image.put_pixel(x, y, Rgb([248, 248, 248]));
+            }
+        }
+        for y in 288..304 {
+            for x in 0..width {
+                image.put_pixel(x, y, Rgb([248, 248, 248]));
+            }
+        }
+        for y in 94..288 {
+            for x in 0..width {
+                image.put_pixel(x, y, Rgb([28, 28, 28]));
+            }
+        }
+        let frames_x = [(10u32, 190u32), (208u32, 388u32), (406u32, 586u32)];
+        for &(x0, x1) in &frames_x {
+            for y in 104..278 {
+                for x in x0..x1 {
+                    let value = if ((x / 8) + (y / 8)) % 2 == 0 {
+                        180
+                    } else {
+                        75
+                    };
+                    image.put_pixel(x, y, Rgb([value, value, value]));
+                }
+            }
+        }
+        let detection = detect_strip_frames_with_format(
+            &DynamicImage::ImageRgb8(image),
+            Some("135"),
+            0.015,
+            0.165,
+            Some(1.5),
+        )
+        .unwrap();
+        assert_eq!(detection.axis, "horizontal");
+        assert_eq!(detection.frames.len(), 3, "{detection:?}");
+        for frame in &detection.frames {
+            assert!(
+                frame.y >= 0.23 && frame.y + frame.height <= 0.72,
+                "light-table / rebate should be excluded: {frame:?}"
+            );
+            assert!(frame.height >= 0.36 && frame.height <= 0.48, "{frame:?}");
         }
     }
 }

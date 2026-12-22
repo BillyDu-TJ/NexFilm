@@ -279,11 +279,7 @@ const contactSheetExportStatus = document.getElementById('contact-sheet-export-s
 
 const btnModeNegative = document.getElementById('btn-mode-negative');
 const btnModePositive = document.getElementById('btn-mode-positive');
-const btnModeColor = document.getElementById('btn-mode-color');
 const btnModeBw = document.getElementById('btn-mode-bw');
-const btnInversionOriginal = document.getElementById('btn-inversion-original');
-const btnInversionDeveloped = document.getElementById('btn-inversion-developed');
-const inspectorInversion = document.getElementById('inspector-inversion');
 
 // DOM: Crop & Transform
 const btnCropMode = document.getElementById('btn-crop-mode');
@@ -833,7 +829,17 @@ function forgetImageItems(targets) {
     }
     selectedLibraryIds = new Set([...selectedLibraryIds].filter(id => !removedIds.has(id)));
 
-    const deletedPaths = new Set((targets || []).map(target => normalizePath(target.file_path)));
+    // A virtual subframe shares its file path with every sibling. Removing the
+    // path from an import view would make the other eleven frames disappear,
+    // so only paths with no surviving item left in the library are dropped.
+    const survivingPaths = new Set(
+        allLibraryItems.map(item => normalizePath(item.file_path)).filter(Boolean)
+    );
+    const deletedPaths = new Set(
+        (targets || [])
+            .map(target => normalizePath(target.file_path))
+            .filter(path => path && !survivingPaths.has(path))
+    );
     if (currentImportSessionPaths) {
         currentImportSessionPaths = currentImportSessionPaths.filter(path => !deletedPaths.has(normalizePath(path)));
     }
@@ -983,10 +989,21 @@ function appendPolarityBadge(container, item) {
 function appendCalibrationFrameBadge(container, item) {
     if (!item) return;
     const roll = allRolls.find(candidate => candidate.roll_id === item.roll_id);
-    const sampled = roll?.density_anchors?.sampled_frame_paths;
-    if (!Array.isArray(sampled) || sampled.length === 0) return;
-    const path = normalizePath(item.file_path);
-    if (!sampled.some(candidate => normalizePath(candidate) === path)) return;
+    const anchors = roll?.density_anchors;
+    const sampledIds = Array.isArray(anchors?.sampled_frame_ids)
+        ? anchors.sampled_frame_ids.filter(Boolean)
+        : [];
+    const sampled = Array.isArray(anchors?.sampled_frame_paths)
+        ? anchors.sampled_frame_paths
+        : [];
+    let matches = false;
+    if (sampledIds.length > 0) {
+        matches = sampledIds.includes(item.id);
+    } else if (sampled.length > 0) {
+        const path = normalizePath(item.file_path);
+        matches = sampled.some(candidate => normalizePath(candidate) === path);
+    }
+    if (!matches) return;
     const badge = document.createElement('div');
     badge.className = 'absolute left-1 bottom-1 bg-black/75 border border-white/25 px-1.5 py-0.5 text-[8px] font-bold tracking-wider text-zinc-200';
     badge.textContent = i18nText('develop.calibrationFrameBadge');
@@ -1396,6 +1413,10 @@ densityCalibrationImage.addEventListener('click', async event => {
         });
         const samples = densityCalibrationDraft.samples[kind] || [];
         const nextSamples = samples.filter(sample => sample.reference_id !== anchor.reference_id);
+        // Keep the frame id beside the observation so saving the aggregated
+        // endpoint can isolate one virtual subframe from its siblings that
+        // share the same source file path.
+        anchor.sampledFrameId = densityCalibrationDraft.itemId;
         nextSamples.push(anchor);
         const merged = await invoke('aggregate_roll_density_references', {
             rollId: densityCalibrationDraft.rollId,
@@ -1418,11 +1439,19 @@ btnConfirmDensityCalibration.addEventListener('click', async () => {
     const calibratedRollId = densityCalibrationDraft.rollId;
     btnConfirmDensityCalibration.disabled = true;
     try {
-        const anchors = await invoke('update_roll_density_anchors', {
+        const sampledFrameIds = Array.from(new Set([
+            ...(densityCalibrationDraft.samples?.base || []),
+            ...(densityCalibrationDraft.samples?.full || []),
+        ].map(sample => sample.sampledFrameId).filter(Boolean)));
+        const updateArgs = {
             rollId: calibratedRollId,
             base: densityCalibrationDraft.base,
             fullExposure: densityCalibrationDraft.full,
-        });
+        };
+        if (sampledFrameIds.length > 0) {
+            updateArgs.sampledFrameIds = sampledFrameIds;
+        }
+        const anchors = await invoke('update_roll_density_anchors', updateArgs);
         const roll = allRolls.find(candidate => candidate.roll_id === calibratedRollId);
         if (roll) roll.density_anchors = anchors;
         for (const [id, cached] of imageStates.entries()) {
@@ -4154,11 +4183,22 @@ function rollHasCompleteAnchors(rollId) {
 // objects rather than photographs. The leader frame carries the film's maximum
 // density, so letting it develop would invent a picture the user never took,
 // and letting it into the Roll's white point would put that white point back
-// onto the leader and darken every other frame of the Roll.
-function rollCalibrationFramePaths(rollId) {
-    if (!rollId) return new Set();
+// onto the leader and darken every other frame of the Roll. Sampled frame ids
+// isolate sibling virtual subframes that share one source path.
+function isRollCalibrationFrame(rollId, item) {
+    if (!rollId || !item) return false;
     const roll = allRolls.find(candidate => candidate.roll_id === rollId);
-    return new Set((roll?.density_anchors?.sampled_frame_paths || []).map(normalizePath));
+    const anchors = roll?.density_anchors;
+    const sampledIds = Array.isArray(anchors?.sampled_frame_ids)
+        ? anchors.sampled_frame_ids.filter(Boolean)
+        : [];
+    if (sampledIds.length > 0) {
+        return sampledIds.includes(item.id);
+    }
+    const sampledPaths = new Set(
+        (anchors?.sampled_frame_paths || []).map(normalizePath)
+    );
+    return sampledPaths.has(normalizePath(item.file_path));
 }
 
 function updateInvertActionLayout() {
@@ -4186,43 +4226,26 @@ function updateAutoInvertAvailability() {
 
 function updateFilmModeButtons() {
     const physicalPositive = currentFilmPolarity === 'positive';
-    const activePolarityId = physicalPositive ? 'btn-mode-positive' : 'btn-mode-negative';
-    const activeLookId = currentFilmMode === 'BW' ? 'btn-mode-bw' : 'btn-mode-color';
-    for (const button of [btnModeNegative, btnModePositive, btnModeColor, btnModeBw]) {
+    const activeButtonId = currentFilmMode === 'BW'
+        ? 'btn-mode-bw'
+        : physicalPositive || currentInversionEnabled
+            ? 'btn-mode-positive'
+            : 'btn-mode-negative';
+    for (const button of [btnModeNegative, btnModePositive, btnModeBw]) {
         if (!button) continue;
-        const active = button.id === activePolarityId || button.id === activeLookId;
+        const active = button.id === activeButtonId;
         button.classList.toggle('is-active', active);
         button.setAttribute('aria-pressed', String(active));
     }
     if (btnModeNegative) {
-        btnModeNegative.disabled = !activeId;
+        btnModeNegative.disabled = !activeId || physicalPositive;
     }
     if (btnModePositive) {
-        btnModePositive.disabled = !activeId;
-    }
-    if (btnModeColor) {
-        btnModeColor.disabled = !activeId;
+        btnModePositive.disabled = !activeId
+            || (!physicalPositive && !currentInversionEnabled && !proxyHasAnalyzedBase);
     }
     if (btnModeBw) {
         btnModeBw.disabled = !activeId;
-    }
-    if (inspectorInversion) {
-        inspectorInversion.hidden = physicalPositive;
-        inspectorInversion.setAttribute('aria-hidden', String(physicalPositive));
-    }
-    for (const [button, active] of [
-        [btnInversionOriginal, !physicalPositive && !currentInversionEnabled],
-        [btnInversionDeveloped, !physicalPositive && currentInversionEnabled],
-    ]) {
-        if (!button) continue;
-        button.disabled = physicalPositive || !activeId;
-        button.classList.toggle('is-active', active);
-        button.setAttribute('aria-pressed', String(active));
-    }
-    if (btnInversionDeveloped) {
-        btnInversionDeveloped.disabled = !activeId
-            || physicalPositive
-            || (!currentInversionEnabled && !proxyHasAnalyzedBase);
     }
 }
 
@@ -10602,6 +10625,7 @@ function reconcileStripWorkbenchRefresh(previousItems, previousActiveId, previou
     const previousById = new Map(previousList.map(item => [item.id, item]));
     const removed = previousList.filter(item => !currentIds.has(item.id));
     const modifiedIds = new Set();
+    const proxyCachePreservedIds = new Set();
     for (const item of allLibraryItems) {
         const previous = previousById.get(item.id);
         if (!previous) continue;
@@ -10615,6 +10639,14 @@ function reconcileStripWorkbenchRefresh(previousItems, previousActiveId, previou
             Boolean(previous.rendered_thumbnail_base64) && !item.rendered_thumbnail_base64;
         if (regionChanged || embeddedChanged || renderedCleared) {
             modifiedIds.add(item.id);
+        }
+        const rotationChanged = ((previous.rotate_90_count || 0) % 4 + 4) % 4
+            !== ((item.rotate_90_count || 0) % 4 + 4) % 4;
+        if (rotationChanged) {
+            modifiedIds.add(item.id);
+            if (!regionChanged && !embeddedChanged && !renderedCleared) {
+                proxyCachePreservedIds.add(item.id);
+            }
         }
     }
     const groupFor = item => item?.source_region?.parent_frame_id || item?.id || '';
@@ -10643,7 +10675,7 @@ function reconcileStripWorkbenchRefresh(previousItems, previousActiveId, previou
     }
     for (const id of modifiedIds) {
         liveThumbnailById.delete(id);
-        proxyCache.delete(id);
+        if (!proxyCachePreservedIds.has(id)) proxyCache.delete(id);
         imageStates.delete(id);
         readyProxyIds.delete(id);
         proxyAnalyzedBaseIds.delete(id);
@@ -10681,6 +10713,7 @@ function reconcileStripWorkbenchRefresh(previousItems, previousActiveId, previou
         selectionChanged,
         activeReplacement,
         activeRegionChanged: Boolean(previousActiveId && modifiedIds.has(previousActiveId)),
+        activeGeometryChanged: Boolean(previousActiveId && modifiedIds.has(previousActiveId)),
         modifiedCount: modifiedIds.size,
     };
 }
@@ -10698,7 +10731,8 @@ async function handleStripWorkbenchChanged() {
         previousActiveId,
         previousSelection
     );
-    if (currentView === 'develop' && (change.activeReplacement || change.activeRegionChanged)) {
+    if (currentView === 'develop'
+        && (change.activeReplacement || change.activeRegionChanged || change.activeGeometryChanged)) {
         resetDevelopViewport();
         if (change.activeReplacement) {
             await selectImage(change.activeReplacement.id, { force: true });
@@ -11135,8 +11169,63 @@ let pendingSelectId = null;
 //  Shows instantly (<16ms) while the 16-bit proxy loads in background.
 // ═══════════════════════════════════════════════════════════════════
 
+function applyThumbnailPlaceholderGeometry(placeholder, wrapperWidth, wrapperHeight) {
+    if (!placeholder || placeholder.dataset.rendered === 'true') return;
+    if (placeholder.style.display === 'none') return;
+    const explicitDimension = (value) => {
+        if (typeof value !== 'string' || !value.trim().endsWith('px')) return 0;
+        const parsed = parseFloat(value);
+        return Number.isFinite(parsed) ? parsed : 0;
+    };
+    const width = Number(wrapperWidth) > 0
+        ? Number(wrapperWidth)
+        : explicitDimension(canvasWrapper.style.width);
+    const height = Number(wrapperHeight) > 0
+        ? Number(wrapperHeight)
+        : explicitDimension(canvasWrapper.style.height);
+    if (!(width > 0) || !(height > 0)) return;
+    const layout = NexFilmInteractions.getThumbnailPlaceholderLayout({
+        wrapperWidth: width,
+        wrapperHeight: height,
+        rotate_90_count: current_geom?.rotate_90_count || 0,
+        flip_h: Boolean(current_geom?.flip_h),
+        flip_v: Boolean(current_geom?.flip_v),
+    });
+    placeholder.style.position = layout.position;
+    placeholder.style.left = layout.left;
+    placeholder.style.top = layout.top;
+    placeholder.style.right = 'auto';
+    placeholder.style.bottom = 'auto';
+    placeholder.style.width = `${layout.width}px`;
+    placeholder.style.height = `${layout.height}px`;
+    placeholder.style.objectFit = 'contain';
+    placeholder.style.transform = layout.transform;
+}
+
+function resetThumbnailPlaceholderGeometry(placeholder) {
+    if (!placeholder) return;
+    placeholder.style.position = '';
+    placeholder.style.left = '';
+    placeholder.style.top = '';
+    placeholder.style.right = '';
+    placeholder.style.bottom = '';
+    placeholder.style.width = '';
+    placeholder.style.height = '';
+    placeholder.style.transform = '';
+}
+
+function syncVisibleThumbnailPlaceholderGeometry(wrapperWidth, wrapperHeight) {
+    const placeholder = document.getElementById('thumbnail-placeholder');
+    if (!placeholder || placeholder.style.display === 'none') return;
+    applyThumbnailPlaceholderGeometry(placeholder, wrapperWidth, wrapperHeight);
+}
+
 function updateThumbnailPlaceholderLayout(placeholder) {
-    if (!placeholder || !placeholder.naturalWidth || !placeholder.naturalHeight || activeProxyIsFull) return;
+    if (!placeholder) return;
+    if (activeProxyIsFull || !placeholder.naturalWidth || !placeholder.naturalHeight) {
+        applyThumbnailPlaceholderGeometry(placeholder);
+        return;
+    }
     const isRendered = placeholder.dataset.rendered === 'true';
     const crop = current_geom?.crop_rect || { width: 1, height: 1 };
     if (imageSizeIsProvisional) {
@@ -11156,6 +11245,7 @@ function updateThumbnailPlaceholderLayout(placeholder) {
         // would keep the previous crop's aspect ratio.
         updateCanvasTransform();
     }
+    applyThumbnailPlaceholderGeometry(placeholder);
     if (isCalibrationMode) requestAnimationFrame(updateCalibrationPolygon);
 }
 
@@ -11164,21 +11254,41 @@ function updateThumbnailPlaceholderLayout(placeholder) {
 // picture jumps by 90 degrees when the proxy replaces its placeholder.
 const UPRIGHT_ORIENTATION_TIMEOUT_MS = 800;
 const sourceOrientationCache = new Map();
+const uprightThumbnailSrcCache = new Map();
+function uprightThumbnailCacheKey(item) {
+    return item?.id || item?.file_path || '';
+}
+function peekUprightThumbnailSrc(src, item) {
+    if (!src || !item) return null;
+    const cached = uprightThumbnailSrcCache.get(uprightThumbnailCacheKey(item));
+    return cached && cached.src === src ? cached.value : null;
+}
 async function uprightThumbnailSrc(src, item) {
     if (!src || !item?.file_path) return src;
+    const cacheKey = uprightThumbnailCacheKey(item);
+    const cached = uprightThumbnailSrcCache.get(cacheKey);
+    if (cached && cached.src === src) return cached.value;
     try {
         let orientation = sourceOrientationCache.get(item.file_path);
         if (orientation === undefined) {
             const request = invoke('get_source_orientation', { file_path: item.file_path }).then(value => {
                 sourceOrientationCache.set(item.file_path, value);
-                return value;
+                return { value, resolved: true };
             });
-            orientation = await Promise.race([
+            const result = await Promise.race([
                 request,
-                new Promise(resolve => setTimeout(() => resolve(1), UPRIGHT_ORIENTATION_TIMEOUT_MS)),
+                new Promise(resolve => setTimeout(
+                    () => resolve({ value: 1, resolved: false }),
+                    UPRIGHT_ORIENTATION_TIMEOUT_MS
+                )),
             ]);
+            if (!result.resolved) return src;
+            orientation = result.value;
         }
-        if (![3, 6, 8].includes(orientation)) return src;
+        if (![3, 6, 8].includes(orientation)) {
+            uprightThumbnailSrcCache.set(cacheKey, { src, value: src });
+            return src;
+        }
         const image = new Image();
         image.src = src;
         await image.decode();
@@ -11198,11 +11308,52 @@ async function uprightThumbnailSrc(src, item) {
             context.rotate(-Math.PI / 2);
         }
         context.drawImage(image, 0, 0);
-        return canvas.toDataURL('image/jpeg', 0.9);
+        const upright = canvas.toDataURL('image/jpeg', 0.9);
+        uprightThumbnailSrcCache.set(cacheKey, { src, value: upright });
+        return upright;
     } catch (error) {
         console.warn('Could not turn the placeholder upright', error);
         return src;
     }
+}
+
+function embeddedThumbnailDataUrl(item) {
+    const embedded = item?.embedded_thumbnail_base64 || '';
+    if (!embedded || embedded === 'FILE_MISSING') return '';
+    return embedded.startsWith('data:') ? embedded : `data:image/jpeg;base64,${embedded}`;
+}
+
+function keepPlaceholderResponsiveToGeometry() {
+    if (!activeId) return;
+    if (activeProxyIsFull && !activeWebGLFrameUsesPlaceholder()) return;
+    const placeholder = document.getElementById('thumbnail-placeholder');
+    if (!placeholder) return;
+    if (placeholder.dataset.rendered === 'true') {
+        const item = findKnownItem(activeId);
+        const raw = embeddedThumbnailDataUrl(item);
+        if (!raw) return;
+        const cached = peekUprightThumbnailSrc(raw, item);
+        placeholder.dataset.rendered = 'false';
+        if (!cached) {
+            placeholder.src = raw;
+            const targetId = activeId;
+            const requestToken = currentImageRequestToken;
+            void uprightThumbnailSrc(raw, item).then(upright => {
+                if (requestToken !== currentImageRequestToken || targetId !== activeId) return;
+                const current = document.getElementById('thumbnail-placeholder');
+                if (!current || current.dataset.rendered === 'true') return;
+                if (current.src !== upright) {
+                    current.src = upright;
+                    current.onload = () => updateThumbnailPlaceholderLayout(current);
+                }
+                applyThumbnailPlaceholderGeometry(current);
+            }).catch(error => console.warn('Could not normalize placeholder source', error));
+        } else if (placeholder.src !== cached) {
+            placeholder.src = cached;
+        }
+        placeholder.onload = () => updateThumbnailPlaceholderLayout(placeholder);
+    }
+    applyThumbnailPlaceholderGeometry(placeholder);
 }
 
 function showThumbnailPlaceholder(thumbBase64, options = {}) {
@@ -11227,12 +11378,14 @@ function showThumbnailPlaceholder(thumbBase64, options = {}) {
         }
     }
     placeholder.dataset.rendered = options.rendered ? 'true' : 'false';
+    if (options.rendered) resetThumbnailPlaceholderGeometry(placeholder);
     placeholder.src = thumbBase64;
     placeholder.onload = () => {
         updateThumbnailPlaceholderLayout(placeholder);
     };
     placeholder.style.opacity = '1';
     placeholder.style.display = 'block';
+    if (!options.rendered) applyThumbnailPlaceholderGeometry(placeholder);
 }
 
 function hideThumbnailPlaceholder() {
@@ -11400,6 +11553,14 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
     previewResolutionAttempts.delete(id);
     const selectedItem = findKnownItem(id);
     const hasRenderedPreview = !!selectedItem?.rendered_thumbnail_base64;
+    if (hasRenderedPreview && selectedItem) {
+        const embeddedRaw = embeddedThumbnailDataUrl(selectedItem);
+        if (embeddedRaw) {
+            void uprightThumbnailSrc(embeddedRaw, selectedItem).catch(error => {
+                console.debug('Could not pre-normalize placeholder source', error);
+            });
+        }
+    }
 
     // Phase 1: show the best cached preview immediately.
     const thumbSrc = getThumbnailSrc(id);
@@ -11639,27 +11800,40 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
 }
 
 async function selectFilmMode(target) {
-    if (!activeId || !['negative', 'positive', 'color', 'bw'].includes(target)) return;
-    if (target === 'negative' || target === 'positive') {
-        if (currentFilmPolarity === target) return;
-        await setActiveFramePolarity(target);
+    if (!activeId || !['negative', 'positive', 'bw'].includes(target)) return;
+    if (target === 'bw') {
+        if (currentFilmMode === 'BW') return;
+        pushUndoState();
+        setMode('BW');
+        await updateBackendParams();
+        if (hasProcessedActiveImage) requestRender();
+        requestThumbnailSync();
         return;
     }
-    const nextMode = target === 'bw' ? 'BW' : 'Color';
-    if (currentFilmMode === nextMode) return;
-    pushUndoState();
-    setMode(nextMode);
-    await updateBackendParams();
-    if (hasProcessedActiveImage) requestRender();
-    requestThumbnailSync();
-}
 
-async function selectNegativeInversion(inverted) {
-    if (!activeId || currentFilmPolarity === 'positive') return;
-    const nextInversion = Boolean(inverted);
-    if (currentInversionEnabled === nextInversion) return;
-    const applied = await setActiveFrameInversion(nextInversion);
-    if (!applied) return;
+    // Physical film polarity lives on the Roll and Library context menu.
+    // For a positive transparency, Positive returns from B&W to Color.
+    if (currentFilmPolarity === 'positive') {
+        if (target === 'negative' || currentFilmMode === 'Color') return;
+        pushUndoState();
+        setMode('Color');
+        await updateBackendParams();
+        if (hasProcessedActiveImage) requestRender();
+        requestThumbnailSync();
+        return;
+    }
+
+    const nextInversion = target === 'positive';
+    if (currentFilmMode === 'Color' && currentInversionEnabled === nextInversion) return;
+    pushUndoState();
+    const previousMode = currentFilmMode;
+    setMode('Color');
+    const applied = await setActiveFrameInversion(nextInversion, { recordHistory: false });
+    if (!applied) {
+        setMode(previousMode);
+        await updateBackendParams();
+        return;
+    }
     await updateBackendParams();
     if (hasProcessedActiveImage) requestRender();
     requestThumbnailSync();
@@ -11708,71 +11882,14 @@ async function setActiveFrameInversion(nextInversion, { recordHistory = true } =
     }
 }
 
-async function setActiveFramePolarity(polarity, { recordHistory = true } = {}) {
-    if (!activeId || (polarity !== 'negative' && polarity !== 'positive')) return false;
-    if (polarity === currentFilmPolarity) return true;
-    const targetId = activeId;
-    if (recordHistory) pushUndoState();
-    try {
-        const updated = await invoke('set_frames_film_polarity', {
-            frameIds: [targetId],
-            polarity,
-        });
-        if (targetId !== activeId) return false;
-        const item = updated?.find(candidate => candidate.id === targetId);
-        if (item) {
-            upsertLibraryItem(item);
-            rememberItem(item);
-        }
-        currentFilmPolarity = polarity;
-        currentInversionEnabled = Boolean(item?.inversion_enabled ?? false);
-        resetLocalDensityDefaults(polarity);
-        autoInvertAppliedActiveImage = polarity === 'positive' || currentInversionEnabled;
-        activeFrameKeepsRollAnchorNegative = false;
-        proxyHasAnalyzedBase = proxyAnalyzedBaseIds.has(targetId)
-            && (polarity === 'positive' || currentInversionEnabled);
-        updatePolarityUI();
-        updateDustModeAvailability();
-        if (!activeProxyIsFull) {
-            void ensureProxyDisplayed(targetId, {
-                persistThumbnail: polarity === 'positive' || currentInversionEnabled,
-            }).catch(() => {});
-        } else {
-            requestRender();
-        }
-        if (autoInvertAppliedActiveImage || currentInversionEnabled) {
-            requestThumbnailSync();
-        } else {
-            const known = findKnownItem(targetId);
-            if (known) publishThumbnailUpdate(targetId, known.embedded_thumbnail_base64, { rendered: false });
-        }
-        showToast(i18nText(polarity === 'positive'
-            ? 'develop.positiveFilm'
-            : 'develop.negativeFilm'), 'success');
-        return true;
-    } catch (error) {
-        showToast(`Could not change film polarity: ${error}`, 'error');
-        return false;
-    }
-}
-
 btnModeNegative?.addEventListener('click', () => {
     void selectFilmMode('negative');
 });
 btnModePositive?.addEventListener('click', () => {
     void selectFilmMode('positive');
 });
-btnModeColor?.addEventListener('click', () => {
-    void selectFilmMode('color');
-});
 btnModeBw?.addEventListener('click', () => {
     void selectFilmMode('bw');
-});
-btnInversionOriginal?.addEventListener('click', () => {
-    void selectNegativeInversion(false);
-});
-btnInversionDeveloped?.addEventListener('click', () => {
-    void selectNegativeInversion(true);
 });
 
 const doImportSingle = async () => {
@@ -12752,6 +12869,7 @@ function updateCanvasTransform(w, h) {
     canvasWrapper.style.transformOrigin = '50% 50%';
     dummyPusher.style.display = 'none';
     canvasWrapper.style.transform = getCanvasCompositeTransform({ zoom: zoomLevel, panX, panY });
+    syncVisibleThumbnailPlaceholderGeometry(targetW, targetH);
 
     previewCanvas.style.width = '100%';
     previewCanvas.style.height = '100%';
@@ -13318,6 +13436,7 @@ function applyQuarterTurn(action) {
     updateSpatialSamples(transformed, draftTransformed);
     refitCropToActiveAspect();
     updatePerspectiveUI();
+    keepPlaceholderResponsiveToGeometry();
     sendGeometrySync();
 }
 
@@ -13337,6 +13456,7 @@ btnFlipH.addEventListener('click', () => {
     current_geom.crop_rect = transformed.cropRect;
     updateSpatialSamples(transformed, draftTransformed);
     updatePerspectiveUI();
+    keepPlaceholderResponsiveToGeometry();
     sendGeometrySync();
 });
 
@@ -13353,6 +13473,7 @@ btnFlipV.addEventListener('click', () => {
     current_geom.crop_rect = transformed.cropRect;
     updateSpatialSamples(transformed, draftTransformed);
     updatePerspectiveUI();
+    keepPlaceholderResponsiveToGeometry();
     sendGeometrySync();
 });
 
@@ -13595,16 +13716,36 @@ function queueProxyPrewarm(id) {
 }
 
 function getProxyPrewarmOrder() {
+    const visibleFilmstripIds = Array.from(
+        document.querySelectorAll?.('#filmstrip-container .film-item[data-id]') || []
+    )
+        .map(element => element.dataset?.id)
+        .filter(Boolean);
     const importPaths = activeImportViewPaths || currentImportSessionPaths;
     if (importPaths?.length) {
-        return importPaths
-            .map(path => allLibraryItems.find(item => normalizePath(item.file_path) === path)?.id)
+        // Import views can hold many virtual subframes that share one path.
+        // Walk the visible ordered frame list by id instead of resolving each
+        // path to "the first matching item".
+        if (visibleFilmstripIds.length > 0) return visibleFilmstripIds;
+        const pathSet = new Set(importPaths.map(normalizePath));
+        return allLibraryItems
+            .filter(item => pathSet.has(normalizePath(item.file_path)))
+            .map(item => item.id)
             .filter(Boolean);
     }
 
     if (currentRollViewId && isRollEditing) {
         const roll = allRolls.find(candidate => candidate.roll_id === currentRollViewId);
+        if (Array.isArray(roll?.frame_ids) && roll.frame_ids.length > 0) {
+            return roll.frame_ids
+                .map(frameId => allLibraryItems.find(item =>
+                    item.id === frameId && item.roll_id === currentRollViewId
+                )?.id)
+                .filter(Boolean);
+        }
         if (roll?.image_paths?.length) {
+            const rollItems = rollFrameItems(roll, allLibraryItems);
+            if (rollItems.length > 0) return rollItems.map(item => item.id);
             return roll.image_paths
                 .map(path => allLibraryItems.find(item =>
                     item.roll_id === currentRollViewId
@@ -13617,9 +13758,7 @@ function getProxyPrewarmOrder() {
     // The rendered filmstrip is already scoped by the existing state machine.
     // Using it as the final fallback covers loose edits without pulling frames
     // from History Films' preview-only mode into the RAW decode queue.
-    return Array.from(document.querySelectorAll('#filmstrip-container .film-item'))
-        .map(element => element.dataset.id)
-        .filter(Boolean);
+    return visibleFilmstripIds;
 }
 
 function queueAdjacentProxyPrewarm(id) {
@@ -13909,9 +14048,8 @@ async function runAutoInvertRoll(rollId) {
     const priorityId = activeId;
     // Calibration frames stay out of Develop: they are the film base and the
     // leader, not photographs, and the backend skips them as well.
-    const calibrationPaths = rollCalibrationFramePaths(rollId);
     const developmentFrames = fetchedFrameItems.filter(
-        frame => !calibrationPaths.has(normalizePath(frame.file_path))
+        frame => !isRollCalibrationFrame(rollId, frame)
     );
     const skippedFrames = fetchedFrameItems.length - developmentFrames.length;
     if (developmentFrames.length === 0) {

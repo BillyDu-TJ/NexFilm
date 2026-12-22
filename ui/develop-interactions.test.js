@@ -141,6 +141,21 @@ assert.deepEqual(
     ['done', 'other']
 );
 
+const siblingSubframes = Array.from({ length: 12 }, (_, index) => ({
+    id: `subframe-${index + 1}`,
+    roll_id: 'strip-roll',
+    file_path: 'scans/003.fff',
+}));
+assert.deepEqual(
+    interactions.selectFilmAreaBatchTargets({
+        items: siblingSubframes,
+        activeId: 'subframe-1',
+        mode: 'roll-unprocessed',
+    }).map(item => item.id),
+    siblingSubframes.slice(1).map(item => item.id),
+    'batch apply must include every sibling subframe that shares one source file'
+);
+
 const normalized23 = interactions.getNormalizedCropAspect('2:3', 6000, 4000);
 assert.ok(Math.abs(normalized23 - 4 / 9) < 1e-12);
 assert.equal(interactions.getNormalizedCropAspect('original', 6000, 4000), 1);
@@ -341,5 +356,76 @@ assert.deepEqual(
     { rawValue: 45, value: 45 },
     'precision drag clamps cleanly at the rotation bounds'
 );
+
+// Placeholder layout must match the exact source -> oriented mapping used by
+// the geometry module, including odd quarter turns swapping the CSS box.
+const placeholderSourceWidth = 1200;
+const placeholderSourceHeight = 800;
+for (const rotateInput of [0, 1, 2, 3, -1]) {
+    for (const flipH of [false, true]) {
+        for (const flipV of [false, true]) {
+            const placeholderGeom = {
+                angle: 0,
+                rotate_90_count: rotateInput,
+                flip_h: flipH,
+                flip_v: flipV,
+            };
+            const oriented = geometry.getOrientedDimensions(
+                placeholderSourceWidth,
+                placeholderSourceHeight,
+                placeholderGeom
+            );
+            const wrapperWidth = oriented.width / 10;
+            const wrapperHeight = oriented.height / 10;
+            const layout = interactions.getThumbnailPlaceholderLayout({
+                wrapperWidth,
+                wrapperHeight,
+                rotate_90_count: rotateInput,
+                flip_h: flipH,
+                flip_v: flipV,
+            });
+            const turns = ((Math.trunc(rotateInput) % 4) + 4) % 4;
+            const swapped = turns % 2 === 1;
+            assert.equal(layout.position, 'absolute');
+            assert.equal(layout.left, '50%');
+            assert.equal(layout.top, '50%');
+            assert.equal(layout.width, swapped ? wrapperHeight : wrapperWidth);
+            assert.equal(layout.height, swapped ? wrapperWidth : wrapperHeight);
+            assert.equal(
+                layout.transform,
+                `translate(-50%, -50%) scaleX(${flipH ? -1 : 1}) scaleY(${flipV ? -1 : 1}) rotate(${turns * 90}deg)`
+            );
+            const match = /^translate\(-50%, -50%\) scaleX\((-?1)\) scaleY\((-?1)\) rotate\((\d+)deg\)$/.exec(layout.transform);
+            assert.ok(match, 'transform must use the canonical right-to-left order');
+            const scaleX = Number(match[1]);
+            const scaleY = Number(match[2]);
+            const radians = Number(match[3]) * Math.PI / 180;
+            const cosine = Math.cos(radians);
+            const sine = Math.sin(radians);
+            for (const [u, v] of [[0, 0], [1, 0], [1, 1], [0, 1], [0.25, 0.7]]) {
+                const localX = (u - 0.5) * layout.width;
+                const localY = (v - 0.5) * layout.height;
+                const rotatedX = localX * cosine - localY * sine;
+                const rotatedY = localX * sine + localY * cosine;
+                const cssX = wrapperWidth / 2 + scaleX * rotatedX;
+                const cssY = wrapperHeight / 2 + scaleY * rotatedY;
+                const expected = geometry.mapSourcePointToOriented(
+                    [u, v],
+                    placeholderSourceWidth,
+                    placeholderSourceHeight,
+                    placeholderGeom
+                );
+                assert.ok(
+                    Math.abs(cssX / wrapperWidth - expected[0]) < 1e-9,
+                    `x mismatch for turns=${rotateInput} flipH=${flipH} flipV=${flipV}`
+                );
+                assert.ok(
+                    Math.abs(cssY / wrapperHeight - expected[1]) < 1e-9,
+                    `y mismatch for turns=${rotateInput} flipH=${flipH} flipV=${flipV}`
+                );
+            }
+        }
+    }
+}
 
 console.log('Develop mouse interaction tests passed.');
