@@ -12214,7 +12214,7 @@ const doImportSingle = async () => {
             allLibraryItems = tempItems;
             await renderLibraryAndFilmstrip(true);
             
-            await invoke('import_roll', { roll, paths });
+            await invoke('import_roll', { roll, paths, autoDetectPolarity: true });
             importStarted = true;
         }
     } catch (e) {
@@ -12258,6 +12258,8 @@ const doImportRoll = async () => {
         const filmPolarity = document.getElementById('roll-film-polarity').value === 'positive'
             ? 'positive'
             : 'negative';
+        const rollPolarityExplicit = rollPolarityTouchedByUser || filmStockPolarity(film) !== null;
+        const autoDetectPolarity = !rollPolarityExplicit;
         const notes = document.getElementById('roll-notes').value.trim();
         const openStripAfterImport = Boolean(document.getElementById('roll-strip-scan')?.checked);
         
@@ -12305,7 +12307,7 @@ const doImportRoll = async () => {
             allLibraryItems = tempItems;
             await renderLibraryAndFilmstrip(true);
             
-            await invoke('import_roll', { roll, paths });
+            await invoke('import_roll', { roll, paths, autoDetectPolarity });
             importStarted = true;
             if (openStripAfterImport) pendingStripWorkbenchRollId = roll_id;
             
@@ -12441,6 +12443,8 @@ function loadPersistedMetadata() {
 }
 loadPersistedMetadata();
 
+let rollPolarityTouchedByUser = false;
+
 const handleInputEnter = (inputId, selectId) => {
     document.getElementById(inputId).addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
@@ -12453,6 +12457,12 @@ const handleInputEnter = (inputId, selectId) => {
                 option.textContent = val;
                 select.insertBefore(option, select.querySelector('option[value="__new__"]'));
                 select.value = val;
+                if (selectId === 'roll-film-select' && !rollPolarityTouchedByUser) {
+                    const polarity = document.getElementById('roll-film-polarity');
+                    if (polarity) {
+                        polarity.value = filmStockImpliesPositive(val) ? 'positive' : 'negative';
+                    }
+                }
                 e.target.classList.add('hidden');
                 e.target.value = '';
             }
@@ -12469,11 +12479,53 @@ document.getElementById('roll-camera-select').addEventListener('change', (e) => 
 });
 handleInputEnter('roll-camera-input', 'roll-camera-select');
 
-function filmStockImpliesPositive(select) {
-    const option = select?.selectedOptions?.[0];
-    if (!option || option.value === '__new__' || option.value === '') return false;
-    return option.parentElement?.tagName === 'OPTGROUP'
-        && /slide|reversal/i.test(option.parentElement.label || '');
+const POSITIVE_FILM_KEYWORDS = [
+    'e100', 'e100vs', 'e100g', 'e100gx', 'ektachrome', 'velvia', 'provia',
+    'astia', 'sensia', 'fortia', 'agfachrome', 'ct precisa', 'fomapan r',
+    'scala', '5294', 'e-6', 'slide', 'reversal', 'chrome', 'positive',
+    '\u6b63\u7247', '\u53cd\u8f6c\u7247',
+];
+const NEGATIVE_FILM_KEYWORDS = [
+    'portra', 'gold', 'ultramax', 'ektar', 'colorplus', 'proimage', 'cinestill',
+    '5219', '5207', '5203', '5213', '5206', 'hp5', 'fp4', 'tri-x', 'tmax',
+    'delta', 'acros', 'fomapan 100', 'fomapan 200', 'fomapan 400', 'kentmere',
+    'c200', 'c400', 'phoenix', 'negative', '\u8d1f\u7247',
+];
+
+function filmStockKeywordPolarity(value) {
+    const text = String(value || '').trim().toLowerCase();
+    if (!text) return null;
+    if (NEGATIVE_FILM_KEYWORDS.some(keyword => text.includes(keyword))) return 'negative';
+    if (text.split(/[^a-z0-9]+/).includes('e6')) return 'positive';
+    if (POSITIVE_FILM_KEYWORDS.some(keyword => text.includes(keyword))) return 'positive';
+    return null;
+}
+
+function filmStockPolarity(selectOrName) {
+    if (selectOrName && typeof selectOrName === 'object') {
+        const option = selectOrName.selectedOptions?.[0];
+        if (!option || option.value === '__new__' || option.value === '') return null;
+        const group = option.parentElement;
+        if (group?.tagName === 'OPTGROUP') {
+            const label = group.label || '';
+            if (/slide|reversal/i.test(label)) return 'positive';
+            if (/negative|cinema/i.test(label)) return 'negative';
+        }
+        return filmStockKeywordPolarity(option.value || option.textContent);
+    }
+    return filmStockKeywordPolarity(selectOrName);
+}
+
+function filmStockImpliesPositive(selectOrName) {
+    return filmStockPolarity(selectOrName) === 'positive';
+}
+
+function syncRollPolarityFromFilmInput() {
+    if (rollPolarityTouchedByUser) return;
+    const input = document.getElementById('roll-film-input');
+    const polarity = document.getElementById('roll-film-polarity');
+    if (!input || !polarity) return;
+    polarity.value = filmStockImpliesPositive(input.value) ? 'positive' : 'negative';
 }
 
 document.getElementById('roll-film-select').addEventListener('change', (e) => {
@@ -12481,12 +12533,18 @@ document.getElementById('roll-film-select').addEventListener('change', (e) => {
     const polarity = document.getElementById('roll-film-polarity');
     if (e.target.value !== '__new__' && polarity) {
         polarity.value = filmStockImpliesPositive(e.target) ? 'positive' : 'negative';
+        rollPolarityTouchedByUser = false;
     }
     if (e.target.value === '__new__') {
         input.classList.remove('hidden');
         input.focus();
     } else input.classList.add('hidden');
 });
+document.getElementById('roll-film-polarity').addEventListener('change', () => {
+    rollPolarityTouchedByUser = true;
+});
+document.getElementById('roll-film-input').addEventListener('input', syncRollPolarityFromFilmInput);
+document.getElementById('roll-film-input').addEventListener('change', syncRollPolarityFromFilmInput);
 handleInputEnter('roll-film-input', 'roll-film-select');
 
 const showImportChoice = () => {
@@ -12516,6 +12574,7 @@ document.getElementById('btn-import-by-roll').addEventListener('click', () => {
     document.getElementById('roll-format').value = '135';
     document.getElementById('roll-notes').value = '';
     document.getElementById('roll-film-polarity').value = 'negative';
+    rollPolarityTouchedByUser = false;
     const stripScan = document.getElementById('roll-strip-scan');
     if (stripScan) stripScan.checked = false;
     document.getElementById('roll-strip-scan-row')?.classList.remove('hidden');
@@ -12571,6 +12630,7 @@ function openRollMetadataEditor(roll) {
     document.getElementById('roll-film-polarity').value = roll.film_polarity === 'positive'
         ? 'positive'
         : 'negative';
+    rollPolarityTouchedByUser = false;
     document.getElementById('roll-strip-scan-row')?.classList.add('hidden');
     window.NexFilmImportControls?.sync(true);
     document.getElementById('roll-metadata-modal').classList.remove('opacity-0', 'pointer-events-none');
@@ -16590,6 +16650,10 @@ listen('import_progress', (event) => {
         item.rendered_thumbnail_base64 = payload.rendered_thumbnail_base64 || null;
         item.thumbnail_kind = payload.thumbnail_kind || (item.rendered_thumbnail_base64 ? 'rendered' : 'embedded');
         item.file_path = payload.file_path;
+        if (payload.film_polarity === 'positive' || payload.film_polarity === 'negative') {
+            item.film_polarity = payload.film_polarity;
+            item.inversion_enabled = Boolean(payload.inversion_enabled);
+        }
         item.status = 'done';
         item.import_session_id = activeImportSessionId;
         if (payload.roll_id && payload.roll_id === currentRollViewId && isRollEditing) {
@@ -16604,6 +16668,10 @@ listen('import_progress', (event) => {
             item.thumbnail_kind = payload.thumbnail_kind || (item.rendered_thumbnail_base64 ? 'rendered' : 'embedded');
             item.roll_id = payload.roll_id;
             item.file_path = payload.file_path;
+            if (payload.film_polarity === 'positive' || payload.film_polarity === 'negative') {
+                item.film_polarity = payload.film_polarity;
+                item.inversion_enabled = Boolean(payload.inversion_enabled);
+            }
             item.import_session_id = activeImportSessionId;
             if (payload.roll_id && payload.roll_id === currentRollViewId && isRollEditing) {
                 item.in_working_set = true;
@@ -16720,6 +16788,45 @@ listen('import_error', (event) => {
     }
 });
 
+listen('import_polarity_updated', (event) => {
+    const payload = event.payload || {};
+    if (!importEventMatchesSession(payload)) return;
+    const polarity = payload.polarity === 'positive' ? 'positive' : 'negative';
+    const ids = new Set(Array.isArray(payload.frame_ids) ? payload.frame_ids : []);
+    if (payload.roll_id) {
+        const roll = allRolls.find(candidate => candidate.roll_id === payload.roll_id);
+        if (roll) roll.film_polarity = polarity;
+    }
+    const applyToItem = (item) => {
+        if (!item || !ids.has(item.id)) return;
+        item.film_polarity = polarity;
+        item.inversion_enabled = false;
+        liveThumbnailById.delete(item.id);
+        const indexed = itemIndex.get(item.id);
+        if (indexed) {
+            indexed.film_polarity = polarity;
+            indexed.inversion_enabled = false;
+        }
+    };
+    allLibraryItems.forEach(applyToItem);
+    ids.forEach(id => applyToItem(itemIndex.get(id)));
+    if (activeId && ids.has(activeId)) {
+        currentFilmPolarity = polarity;
+        currentInversionEnabled = false;
+        autoInvertAppliedActiveImage = false;
+        resetLocalDensityDefaults(polarity);
+        proxyHasAnalyzedBase = false;
+        activeFrameKeepsRollAnchorNegative = false;
+        updatePolarityUI();
+        updateDustModeAvailability();
+        if (!activeProxyIsFull) {
+            void ensureProxyDisplayed(activeId, { persistThumbnail: false }).catch(() => {});
+        } else {
+            requestRender();
+        }
+    }
+});
+
 listen('import_complete', async (event) => {
     const payload = event.payload || {};
     if (!importEventMatchesSession(payload)) return;
@@ -16811,6 +16918,10 @@ listen('import_complete', async (event) => {
         }, 800);
     } else {
         restoreImportButtons({ clearToast: true });
+    }
+    const autoDetectedPositiveCount = Number(payload.auto_detected_positive_count) || 0;
+    if (autoDetectedPositiveCount > 0) {
+        showToast(i18nText('import.autoDetectedPositive', { count: autoDetectedPositiveCount }), 'success');
     }
     if (currentView === 'develop') {
         try {
@@ -16938,7 +17049,7 @@ const handleDrop = async (event) => {
             allLibraryItems = tempItems;
             await renderLibraryAndFilmstrip(true);
 
-            await invoke('import_roll', { roll, paths });
+            await invoke('import_roll', { roll, paths, autoDetectPolarity: true });
             showToast(`Queued ${paths.length} file(s) for import`, 'success');
         } catch (error) {
             removeTransientItems(transientIds);
