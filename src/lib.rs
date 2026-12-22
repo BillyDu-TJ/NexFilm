@@ -15,6 +15,7 @@ pub mod lut_catalog;
 pub mod persistence;
 pub mod pipeline;
 pub mod polarity_detect;
+pub mod positive_preprocess;
 pub(crate) mod raw_backend;
 pub(crate) mod rawler_backend;
 pub mod scanner_profile;

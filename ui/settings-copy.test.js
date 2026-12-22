@@ -86,6 +86,49 @@ assert.deepEqual(densityLimits.params, {
     d_max_offset: -0.05
 });
 
+const positivePreprocess = {
+    enabled: true,
+    wb_gain: [1.05, 1.0, 0.95],
+    exposure_ev: 0.7,
+    shadow_lift: 0.4,
+    highlight_rolloff: 0.5
+};
+const positiveDensityLimits = createCopyPayload(
+    {
+        ...sourceParams,
+        film_polarity: 'positive',
+        positive_preprocess: positivePreprocess
+    },
+    sourceGeom,
+    ['densityLimits']
+);
+assert.deepEqual(positiveDensityLimits.params.positive_preprocess, positivePreprocess);
+const positiveDensityTarget = mergeCopyPayload(
+    { ...currentParams, film_polarity: 'positive' },
+    currentGeom,
+    positiveDensityLimits
+);
+assert.equal(positiveDensityTarget.warnings, undefined);
+assert.deepEqual(positiveDensityTarget.params.positive_preprocess, positivePreprocess);
+const negativeTargetPreprocess = {
+    enabled: true,
+    wb_gain: [0.9, 1.0, 1.1],
+    exposure_ev: -0.2,
+    shadow_lift: 0.2,
+    highlight_rolloff: 0.3
+};
+const crossPolarityDensity = mergeCopyPayload(
+    {
+        ...currentParams,
+        film_polarity: 'negative',
+        positive_preprocess: negativeTargetPreprocess
+    },
+    currentGeom,
+    positiveDensityLimits
+);
+assert.ok(crossPolarityDensity.warnings.includes('film_polarity_mismatch'));
+assert.deepEqual(crossPolarityDensity.params.positive_preprocess, negativeTargetPreprocess);
+
 const perspectiveOnly = mergeCopyPayload(
     currentParams,
     currentGeom,

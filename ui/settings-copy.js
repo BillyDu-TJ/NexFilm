@@ -9,7 +9,9 @@
             params: ['inversion_enabled'],
             extra: ['base_density', 'base_color', 'base_source', 'invert_active']
         },
-        densityLimits: { params: ['d_min', 'd_max', 'd_min_offset', 'd_max_offset'] },
+        densityLimits: {
+            params: ['d_min', 'd_max', 'd_min_offset', 'd_max_offset', 'positive_preprocess']
+        },
         printerRed: { params: ['exp_r'] },
         printerGreen: { params: ['exp_g'] },
         printerBlue: { params: ['exp_b'] },

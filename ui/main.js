@@ -408,12 +408,49 @@ function densityDefaultsForPolarity(polarity) {
         : { dMin: [0.1, 0.1, 0.1], dMax: [2.0, 2.0, 2.0] };
 }
 
+function defaultPositivePreprocess() {
+    return {
+        enabled: false,
+        wb_gain: [1.0, 1.0, 1.0],
+        exposure_ev: 0.0,
+        shadow_lift: 0.0,
+        highlight_rolloff: 0.0
+    };
+}
+
+function normalizePositivePreprocess(value) {
+    const fallback = defaultPositivePreprocess();
+    const source = value && typeof value === 'object' ? value : {};
+    const gain = Array.isArray(source.wb_gain) && source.wb_gain.length >= 3
+        ? source.wb_gain.slice(0, 3).map(channel => {
+            const numeric = Number(channel);
+            return Number.isFinite(numeric) ? Math.min(1.22, Math.max(0.82, numeric)) : 1.0;
+        })
+        : fallback.wb_gain;
+    const finite = (candidate, minimum, maximum, defaultValue) => {
+        const numeric = Number(candidate);
+        return Number.isFinite(numeric)
+            ? Math.min(maximum, Math.max(minimum, numeric))
+            : defaultValue;
+    };
+    return {
+        enabled: Boolean(source.enabled),
+        wb_gain: gain,
+        exposure_ev: finite(source.exposure_ev, -0.6, 1.8, 0.0),
+        shadow_lift: finite(source.shadow_lift, 0.0, 1.0, 0.0),
+        highlight_rolloff: finite(source.highlight_rolloff, 0.0, 1.0, 0.0)
+    };
+}
+
+let currentPositivePreprocess = defaultPositivePreprocess();
+
 function resetLocalDensityDefaults(polarity) {
     const defaults = densityDefaultsForPolarity(polarity);
     currentDMin = defaults.dMin;
     currentDMax = defaults.dMax;
     currentDMinOffset = 0;
     currentDMaxOffset = 0;
+    currentPositivePreprocess = defaultPositivePreprocess();
     updateDMinMaxDisplay();
     applyMasterDensityOffsetSliders();
 }
@@ -1957,6 +1994,7 @@ function captureEditState() {
             d_max: currentDMax.slice(),
             d_min_offset: currentDMinOffset,
             d_max_offset: currentDMaxOffset,
+            positive_preprocess: normalizePositivePreprocess(currentPositivePreprocess),
             exposure: parseFloat(sliders.exposure.el.value),
             gamma: parseFloat(sliders.gamma.el.value),
             contrast: parseFloat(sliders.contrast.el.value),
@@ -2051,7 +2089,11 @@ async function restoreEditHistory(direction) {
         const polarityOrInversionChanged =
             currentState?.params?.film_polarity !== nextState.params?.film_polarity
             || currentState?.params?.inversion_enabled !== nextState.params?.inversion_enabled;
+        const positivePreprocessChanged =
+            JSON.stringify(currentState?.params?.positive_preprocess)
+            !== JSON.stringify(nextState.params?.positive_preprocess);
         const requiresPipelineRestore = polarityOrInversionChanged
+            || positivePreprocessChanged
             || (Boolean(nextState.pipeline_state)
                 && (JSON.stringify(currentState?.pipeline_state) !== JSON.stringify(nextState.pipeline_state)
                 || JSON.stringify(currentState?.base_density) !== JSON.stringify(nextState.base_density)
@@ -2814,6 +2856,7 @@ function saveCurrentState() {
         d_max: currentDMax.slice(),
         d_min_offset: currentDMinOffset,
         d_max_offset: currentDMaxOffset,
+        positive_preprocess: normalizePositivePreprocess(currentPositivePreprocess),
         exposure: parseFloat(sliders.exposure.el.value),
         gamma: parseFloat(sliders.gamma.el.value),
         contrast: parseFloat(sliders.contrast.el.value),
@@ -4135,6 +4178,11 @@ let u_tint_loc;
 let u_mode_loc;
 let u_invert_enabled_loc;
 let u_film_polarity_loc;
+let u_positive_preprocess_enabled_loc;
+let u_positive_wb_gain_loc;
+let u_positive_exposure_ev_loc;
+let u_positive_shadow_lift_loc;
+let u_positive_highlight_rolloff_loc;
 let u_legacy_pipeline_loc;
 let u_capture_corrected_pipeline_loc;
 let u_high_quality_sampling_loc;
@@ -4327,6 +4375,12 @@ function rollHasCompleteAnchors(rollId) {
         && anchors.d_max_full_exposure?.scope === 'roll';
 }
 
+function positiveRollSupportsPreprocess(rollId) {
+    if (!rollId) return false;
+    const roll = allRolls.find(candidate => candidate.roll_id === rollId);
+    return Boolean(roll && !isLooseImportRoll(roll));
+}
+
 // The frames a Roll's film base and leader were sampled from are calibration
 // objects rather than photographs. The leader frame carries the film's maximum
 // density, so letting it develop would invent a picture the user never took,
@@ -4351,15 +4405,23 @@ function isRollCalibrationFrame(rollId, item) {
 
 function updateInvertActionLayout() {
     if (!btnAutoColorRoll) return;
-    const showRollBatch = currentFilmPolarity !== 'positive'
-        && rollHasCompleteAnchors(getDevelopRollId());
+    const positive = currentFilmPolarity === 'positive';
+    const rollId = getDevelopRollId();
+    const showRollBatch = positive
+        ? positiveRollSupportsPreprocess(rollId)
+        : rollHasCompleteAnchors(rollId);
     btnAutoColorRoll.hidden = !showRollBatch;
+    btnAutoColorRoll.title = i18nText(
+        positive ? 'develop.autoPreprocessRoll' : 'develop.autoInvertRoll'
+    );
+    btnAutoColorRoll.setAttribute('aria-label', btnAutoColorRoll.title);
     const segment = btnAutoColorRoll.closest('.inspector-action-segment');
     if (segment) segment.classList.toggle('is-single-invert', !showRollBatch);
 }
 
 function updateAutoInvertAvailability() {
     const positive = currentFilmPolarity === 'positive';
+    const rollId = getDevelopRollId();
     const needsFilmArea = !positive
         && pipelineRequiresFilmArea()
         && !current_geom?.calibration_points;
@@ -4367,7 +4429,10 @@ function updateAutoInvertAvailability() {
         || isCalibrationMode
         || needsFilmArea
         || Boolean(autoInvertRollProgress);
-    btnAutoColorRoll.disabled = positive || isCalibrationMode || !rollHasCompleteAnchors(getDevelopRollId())
+    const rollReady = positive
+        ? positiveRollSupportsPreprocess(rollId)
+        : rollHasCompleteAnchors(rollId);
+    btnAutoColorRoll.disabled = isCalibrationMode || !rollReady
         || Boolean(autoInvertRollProgress);
     updateInvertActionLayout();
 }
@@ -4393,7 +4458,7 @@ function updatePolarityUI() {
     updateFilmModeButtons();
     updateAutoColorActionLabel();
     const needsPrimaryAction = currentFilmPolarity === 'positive'
-        ? !positiveFrameHasProcessedState()
+        ? !currentPositivePreprocess.enabled && !positiveFrameHasProcessedState()
         : !currentInversionEnabled;
     btnAutoColor.classList.toggle(
         'is-primary-invert',
@@ -4475,6 +4540,11 @@ function initWebGL({ quiet = false } = {}) {
     uniform int u_mode;
     uniform int u_invert_enabled;
     uniform int u_film_polarity;
+    uniform int u_positive_preprocess_enabled;
+    uniform vec3 u_positive_wb_gain;
+    uniform float u_positive_exposure_ev;
+    uniform float u_positive_shadow_lift;
+    uniform float u_positive_highlight_rolloff;
     uniform int u_legacy_pipeline;
     uniform int u_capture_corrected_pipeline;
     uniform int u_high_quality_sampling;
@@ -4630,6 +4700,34 @@ function initWebGL({ quiet = false } = {}) {
 
     float getLuma(vec3 c) {
         return dot(c, vec3(0.2126, 0.7152, 0.0722));
+    }
+
+    vec3 applyPositivePreprocess(vec3 rgb) {
+        if (u_positive_preprocess_enabled == 0) return rgb;
+        vec3 gain = clamp(u_positive_wb_gain, vec3(0.82), vec3(1.22));
+        float exposure = clamp(u_positive_exposure_ev, -0.6, 1.8);
+        float shadowLift = clamp(u_positive_shadow_lift, 0.0, 1.0);
+        float rolloff = clamp(u_positive_highlight_rolloff, 0.0, 1.0);
+        vec3 color = max(rgb * gain, vec3(0.0)) * exp2(exposure);
+        float y = getLuma(color);
+        if (shadowLift > 0.0 && y > 1e-6) {
+            float t = clamp(y, 0.0, 1.0);
+            float blackAnchor = smoothstep(0.0015, 0.006, y);
+            float lift = shadowLift * 1.45 * y * pow(1.0 - t, 3.0) / (y + 0.045) * blackAnchor;
+            float yLifted = y + lift;
+            vec3 scaled = color * (yLifted / y);
+            float chroma = smoothstep(0.002, 0.01, y);
+            color = mix(vec3(yLifted), scaled, chroma);
+        }
+        y = getLuma(color);
+        float knee = mix(0.96, 0.68, rolloff);
+        if (y > knee) {
+            float span = max(1.0 - knee, 1e-6);
+            float excess = y - knee;
+            float yOut = knee + span * (excess / (excess + span));
+            color *= yOut / max(y, 1e-6);
+        }
+        return color;
     }
 
     float rawSourceLumaAt(vec2 uv) {
@@ -5078,10 +5176,15 @@ function initWebGL({ quiet = false } = {}) {
             const float POSITIVE_DENSITY_RANGE = 3.0;
             vec3 input_density = -log(max(raw_rgb, vec3(epsilon))) / log(10.0);
             vec3 span = max(effective_dmax - effective_dmin, vec3(1e-4));
-            vec3 highlight = clamp((effective_dmax - input_density) / span, 0.0, 1.0);
-            vec3 output_density = (vec3(1.0) - highlight) * POSITIVE_DENSITY_RANGE - u_exposure;
+            vec3 highlight = max((effective_dmax - input_density) / span, vec3(0.0));
+            vec3 output_density = clamp(
+                (vec3(1.0) - highlight) * POSITIVE_DENSITY_RANGE - u_exposure,
+                vec3(-1.2),
+                vec3(4.5)
+            );
             vec3 transmission = pow(vec3(10.0), -output_density);
-            norm = clamp(transmission, 0.0, 1.0);
+            norm = clamp(transmission, 0.0, 16.0);
+            norm = mix(vec3(0.0), norm, step(vec3(1e-7), raw_rgb));
         } else {
             float t_r = u_capture_corrected_pipeline != 0 ? raw_rgb.r : max(raw_rgb.r, epsilon);
             float t_g = u_capture_corrected_pipeline != 0 ? raw_rgb.g : max(raw_rgb.g, epsilon);
@@ -5118,14 +5221,29 @@ function initWebGL({ quiet = false } = {}) {
         bool modernPipeline = u_legacy_pipeline == 0 && u_capture_corrected_pipeline == 0;
         bool cameraNativeDisplay = modernPipeline && u_mode == 0 && u_camera_native_display != 0;
         vec3 work = modernPipeline ? max(norm, 0.0) : clamp(norm, 0.0, 1.0);
-        if (u_legacy_pipeline == 0) {
-            work *= exp2(u_master_exposure);
-        }
-        if (modernPipeline) {
-            work = applyLinearHighlights(work, u_highlights);
-            work = finiteSoftClipHighlights(work, 0.88);
-            if (u_mode == 0) {
+        if (u_film_polarity != 0) {
+            if (modernPipeline && u_mode == 0) {
                 work = u_positive_to_display * work;
+            }
+            if (u_positive_preprocess_enabled != 0) {
+                work = applyPositivePreprocess(work);
+            }
+            if (u_legacy_pipeline == 0) {
+                work *= exp2(u_master_exposure);
+            }
+            if (modernPipeline) {
+                work = applyLinearHighlights(work, u_highlights);
+            }
+        } else {
+            if (u_legacy_pipeline == 0) {
+                work *= exp2(u_master_exposure);
+            }
+            if (modernPipeline) {
+                work = applyLinearHighlights(work, u_highlights);
+                work = finiteSoftClipHighlights(work, 0.88);
+                if (u_mode == 0) {
+                    work = u_positive_to_display * work;
+                }
             }
         }
         float safe_gamma = max(u_gamma, 1e-6);
@@ -5312,6 +5430,11 @@ function initWebGL({ quiet = false } = {}) {
     u_mode_loc = gl.getUniformLocation(shaderProgram, "u_mode");
     u_invert_enabled_loc = gl.getUniformLocation(shaderProgram, "u_invert_enabled");
     u_film_polarity_loc = gl.getUniformLocation(shaderProgram, "u_film_polarity");
+    u_positive_preprocess_enabled_loc = gl.getUniformLocation(shaderProgram, "u_positive_preprocess_enabled");
+    u_positive_wb_gain_loc = gl.getUniformLocation(shaderProgram, "u_positive_wb_gain");
+    u_positive_exposure_ev_loc = gl.getUniformLocation(shaderProgram, "u_positive_exposure_ev");
+    u_positive_shadow_lift_loc = gl.getUniformLocation(shaderProgram, "u_positive_shadow_lift");
+    u_positive_highlight_rolloff_loc = gl.getUniformLocation(shaderProgram, "u_positive_highlight_rolloff");
     u_legacy_pipeline_loc = gl.getUniformLocation(shaderProgram, "u_legacy_pipeline");
     u_capture_corrected_pipeline_loc = gl.getUniformLocation(shaderProgram, "u_capture_corrected_pipeline");
     u_high_quality_sampling_loc = gl.getUniformLocation(shaderProgram, "u_high_quality_sampling");
@@ -7328,6 +7451,15 @@ function applyDevelopUniforms({
     const shouldInvert = positiveFilm || (currentInversionEnabled && proxyHasAnalyzedBase);
     baseUniform1i(u_invert_enabled_loc, shouldInvert ? 1 : 0);
     baseUniform1i(u_film_polarity_loc, positiveFilm ? 1 : 0);
+    const positivePreprocess = normalizePositivePreprocess(currentPositivePreprocess);
+    baseUniform1i(
+        u_positive_preprocess_enabled_loc,
+        positiveFilm && positivePreprocess.enabled ? 1 : 0
+    );
+    baseUniform3fv(u_positive_wb_gain_loc, positivePreprocess.wb_gain);
+    baseUniform1f(u_positive_exposure_ev_loc, positivePreprocess.exposure_ev);
+    baseUniform1f(u_positive_shadow_lift_loc, positivePreprocess.shadow_lift);
+    baseUniform1f(u_positive_highlight_rolloff_loc, positivePreprocess.highlight_rolloff);
     baseUniform1i(u_high_quality_sampling_loc, previewStaticSamplingActive() ? 1 : 0);
     baseUniform1i(
         u_visualize_spots_loc,
@@ -8263,6 +8395,8 @@ function updateUIFromParams(params, geom) {
     currentDMax = params.d_max.slice();
     currentDMinOffset = Number(params.d_min_offset) || 0;
     currentDMaxOffset = Number(params.d_max_offset) || 0;
+    currentPositivePreprocess = normalizePositivePreprocess(params.positive_preprocess);
+    histogramReadbackReady = false;
     updateDMinMaxDisplay();
     applyMasterDensityOffsetSliders();
     
@@ -11952,7 +12086,9 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
 
         canvasWrapper.style.display = 'block';
         updateCanvasTransform();
-        if (needsFilmAreaConfirmation && pipelineRequiresFilmArea()) {
+        if (currentFilmPolarity !== 'positive'
+            && needsFilmAreaConfirmation
+            && pipelineRequiresFilmArea()) {
             // First-time setup starts at the full frame. Border detection is
             // only requested by the explicit Auto Area action.
             enterCalibrationMode();
@@ -12012,6 +12148,7 @@ async function selectFilmMode(target) {
             return;
         }
 
+        if (isCalibrationMode) exitCalibrationMode();
         pushUndoState();
         try {
             await flushPendingBackendSync();
@@ -14245,7 +14382,9 @@ function renderAutoInvertRollProgress(progress) {
     }
     const title = progress?.phase === 'highlight'
         ? i18nText('develop.calibratingRollWhitePoint')
-        : i18nText('develop.processingRoll');
+        : progress?.operation === 'positive_preprocess'
+            ? i18nText('develop.processingPositiveRoll')
+            : i18nText('develop.processingRoll');
     // The white-point pass walks the whole Roll before the first frame is
     // rendered. Say what it is doing and drop the success counters, which are
     // still zero and make the card look stuck.
@@ -14512,6 +14651,109 @@ async function runAutoInvertRoll(rollId) {
     }
 }
 
+async function runAutoPreprocessRoll(rollId) {
+    if (!rollId || !positiveRollSupportsPreprocess(rollId)) return false;
+    const batchToken = ++autoInvertRollRevision;
+    const fetchedFrameItems = await invoke('get_roll_filmstrip', { rollId });
+    if (!Array.isArray(fetchedFrameItems) || fetchedFrameItems.length === 0) {
+        showToast(i18nText('develop.rollNoFrames'), 'error');
+        return false;
+    }
+    const positiveFrames = fetchedFrameItems.filter(
+        frame => frame.film_polarity === 'positive'
+            && !isRollCalibrationFrame(rollId, frame)
+    );
+    if (positiveFrames.length === 0) {
+        showToast(i18nText('develop.rollNoFrames'), 'info');
+        return false;
+    }
+    const priorityId = activeId;
+    const frameItems = [...positiveFrames].sort((a, b) => {
+        const aPriority = a.id === priorityId ? 0 : 1;
+        const bPriority = b.id === priorityId ? 0 : 1;
+        return aPriority - bPriority;
+    });
+    rememberItems(frameItems);
+    autoInvertRollCancelRequested = false;
+    btnAutoColor.disabled = true;
+    btnAutoColorRoll.disabled = true;
+    try {
+        const result = {
+            roll_id: rollId,
+            total: frameItems.length,
+            processed: 0,
+            succeeded: 0,
+            failed: 0,
+            skipped: 0,
+            failed_ids: [],
+        };
+        renderAutoInvertRollProgress({ ...result, operation: 'positive_preprocess', done: false });
+        for (const frame of frameItems) {
+            if (autoInvertRollCancelRequested || batchToken !== autoInvertRollRevision) break;
+            try {
+                const prepared = await invoke('prepare_proxy', {
+                    id: frame.id,
+                    targetLongEdge: PREVIEW_PROXY_BASE_LONG_EDGE,
+                });
+                applyPreparedProxyResult(frame.id, prepared);
+                const frameResult = await invoke('auto_preprocess_positive_roll', {
+                    rollId,
+                    frameId: frame.id,
+                    emitProgress: false,
+                });
+                result.processed += 1;
+                result.succeeded += Number(frameResult?.succeeded) || 0;
+                result.failed += Number(frameResult?.failed) || 0;
+                if (Array.isArray(frameResult?.failed_ids)) result.failed_ids.push(...frameResult.failed_ids);
+            } catch (error) {
+                result.processed += 1;
+                result.failed += 1;
+                result.failed_ids.push(`${frame.id}:${error}`);
+            }
+            renderAutoInvertRollProgress({ ...result, operation: 'positive_preprocess', done: false });
+            await refreshRollFilmstripThumbnails(rollId);
+            if (frame.id === activeId && !autoInvertRollCancelRequested) {
+                try {
+                    await syncActiveFrameAfterRollInvert(rollId);
+                } catch (error) {
+                    console.debug('Active frame refresh after roll preprocess skipped', error);
+                }
+            }
+        }
+        renderAutoInvertRollProgress({
+            ...result,
+            operation: 'positive_preprocess',
+            done: true,
+            cancelled: autoInvertRollCancelRequested
+        });
+        await refreshRollFilmstripThumbnails(rollId);
+        await renderLibraryAndFilmstrip(true);
+        if (activeId && frameItems.some(frame => frame.id === activeId)) {
+            await syncActiveFrameAfterRollInvert(rollId);
+        }
+        showToast(i18nText('develop.rollPositivePreprocessComplete', {
+            succeeded: result.succeeded,
+            failed: result.failed,
+        }), result.failed ? 'error' : 'info');
+        return true;
+    } catch (error) {
+        renderAutoInvertRollProgress({
+            total: frameItems.length,
+            processed: 0,
+            succeeded: 0,
+            failed: 1,
+            operation: 'positive_preprocess',
+            done: true
+        });
+        showToast(i18nText('develop.rollPositivePreprocessFailed', { error }), 'error', {
+            diagnostic: autoInvertRollDiagnostic(rollId, error, frameItems.length),
+        });
+        return false;
+    } finally {
+        if (batchToken === autoInvertRollRevision) updateAutoInvertAvailability();
+    }
+}
+
 async function runAutoInvert() {
     if (!activeId) return;
     if (isCalibrationMode) {
@@ -14621,6 +14863,12 @@ async function runAutoOptimize() {
         currentDMax = dMax.map(Number);
         currentDMinOffset = 0;
         currentDMaxOffset = 0;
+        currentPositivePreprocess = normalizePositivePreprocess({
+            ...(limits?.positive_preprocess || {}),
+            enabled: true
+        });
+        histogramReadbackReady = false;
+        updatePolarityUI();
         updateDMinMaxDisplay();
         applyMasterDensityOffsetSliders();
         await updateBackendParams(targetId, saveCurrentState(), generation);
@@ -14810,9 +15058,16 @@ btnAutoColor.addEventListener('click', async () => {
 
 btnAutoColorRoll.addEventListener('click', async () => {
     const rollId = getDevelopRollId();
-    if (!rollId || !rollHasCompleteAnchors(rollId)) return;
-    pushUndoState();
-    await runAutoInvertRoll(rollId);
+    if (!rollId) return;
+    if (currentFilmPolarity === 'positive') {
+        if (!positiveRollSupportsPreprocess(rollId)) return;
+        pushUndoState();
+        await runAutoPreprocessRoll(rollId);
+    } else {
+        if (!rollHasCompleteAnchors(rollId)) return;
+        pushUndoState();
+        await runAutoInvertRoll(rollId);
+    }
 });
 
 function updateDevelopSamplingCursor() {
@@ -14971,6 +15226,7 @@ btnResetColor.addEventListener('click', async () => {
     currentDMax = resetDensityDefaults.dMax;
     currentDMinOffset = 0;
     currentDMaxOffset = 0;
+    currentPositivePreprocess = defaultPositivePreprocess();
     currentInversionEnabled = false;
     autoInvertAppliedActiveImage = resetPositiveFilm;
     activeFrameKeepsRollAnchorNegative = false;
@@ -16813,7 +17069,7 @@ listen('import_polarity_updated', (event) => {
     if (activeId && ids.has(activeId)) {
         currentFilmPolarity = polarity;
         currentInversionEnabled = false;
-        autoInvertAppliedActiveImage = false;
+        autoInvertAppliedActiveImage = polarity === 'positive';
         resetLocalDensityDefaults(polarity);
         proxyHasAnalyzedBase = false;
         activeFrameKeepsRollAnchorNegative = false;

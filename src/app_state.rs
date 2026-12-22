@@ -1341,6 +1341,33 @@ impl DensityParams {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PositivePreprocessParams {
+    pub enabled: bool,
+    /// Conservative linear-light colour-cast neutralisation gain. Geometric
+    /// mean is normalised to 1.0 and each channel is bounded to [0.82, 1.22].
+    pub wb_gain: [f32; 3],
+    /// Linear exposure calibration in EV stops, bounded to [-0.6, 1.8].
+    pub exposure_ev: f32,
+    /// D-Max shadow-protection lift strength in [0.0, 1.0].
+    pub shadow_lift: f32,
+    /// Soft S-shaped highlight shoulder strength in [0.0, 1.0].
+    pub highlight_rolloff: f32,
+}
+
+impl Default for PositivePreprocessParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            wb_gain: [1.0; 3],
+            exposure_ev: 0.0,
+            shadow_lift: 0.0,
+            highlight_rolloff: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct ExposureParams {
     pub exposure: f32,
@@ -1574,6 +1601,8 @@ pub struct TuningParams {
     pub dust_spots: Vec<DustSpot>,
     #[serde(flatten)]
     pub density: DensityParams,
+    #[serde(default)]
+    pub positive_preprocess: PositivePreprocessParams,
     #[serde(flatten)]
     pub exposure: ExposureParams,
     #[serde(flatten)]
@@ -1599,6 +1628,7 @@ impl Default for TuningParams {
             source_region: None,
             dust_spots: Vec::new(),
             density: DensityParams::default(),
+            positive_preprocess: PositivePreprocessParams::default(),
             exposure: ExposureParams::default(),
             tone: ToneParams::default(),
             curve: CurveParams::default(),
@@ -1623,6 +1653,7 @@ impl TuningParams {
     pub fn reset_density_for_polarity(&mut self, polarity: FilmPolarity) {
         self.film_polarity = polarity;
         self.density.reset_for_polarity(polarity);
+        self.positive_preprocess = PositivePreprocessParams::default();
         self.inversion_enabled = false;
     }
 }
@@ -1658,7 +1689,7 @@ pub fn frame_is_developed(params: &TuningParams) -> bool {
 
 #[cfg(test)]
 mod tuning_params_tests {
-    use super::{FilmMode, FilmPolarity, SourceRegion, TuningParams};
+    use super::{FilmMode, FilmPolarity, PositivePreprocessParams, SourceRegion, TuningParams};
 
     #[test]
     fn polarity_reset_uses_safe_density_defaults_and_preserves_repairs() {
@@ -1666,6 +1697,10 @@ mod tuning_params_tests {
         assert_eq!(positive.density.d_min, [0.0; 3]);
         assert_eq!(positive.density.d_max, [3.0; 3]);
         assert!(!positive.inversion_enabled);
+        assert_eq!(
+            positive.positive_preprocess,
+            PositivePreprocessParams::default()
+        );
 
         let mut params = TuningParams::default();
         let source = SourceRegion {
@@ -1700,6 +1735,13 @@ mod tuning_params_tests {
         assert_eq!(params.dust_spots.len(), 1);
         assert_eq!(params.source_region, Some(source));
 
+        params.positive_preprocess = PositivePreprocessParams {
+            enabled: true,
+            wb_gain: [1.05, 0.98, 0.97],
+            exposure_ev: 0.4,
+            shadow_lift: 0.3,
+            highlight_rolloff: 0.4,
+        };
         params.density.d_min = [0.2, 0.3, 0.4];
         params.density.d_max = [2.2, 2.3, 2.4];
         params.reset_density_for_polarity(FilmPolarity::Negative);
@@ -1709,6 +1751,24 @@ mod tuning_params_tests {
         assert!(!params.inversion_enabled);
         assert_eq!(params.dust_spots.len(), 1);
         assert!(params.source_region.is_some());
+        assert_eq!(
+            params.positive_preprocess,
+            PositivePreprocessParams::default()
+        );
+    }
+
+    #[test]
+    fn legacy_tuning_json_defaults_positive_preprocess() {
+        let mut legacy = serde_json::to_value(TuningParams::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("positive_preprocess");
+        let params: TuningParams = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            params.positive_preprocess,
+            PositivePreprocessParams::default()
+        );
     }
 
     #[test]

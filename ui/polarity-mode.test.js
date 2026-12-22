@@ -28,6 +28,7 @@ const polaritySource = [
     extract('function updateAutoColorActionLabel(', 'function updatePipelineStatus('),
     extract('function updateInvertActionLayout(', 'function updateAutoInvertAvailability('),
     extract('function updateAutoInvertAvailability(', 'function updateFilmModeButtons('),
+    extract('function positiveRollSupportsPreprocess(', "// The frames a Roll's film base"),
     extract('function updateFilmModeButtons(', 'function updatePolarityUI('),
     extract('function updatePolarityUI(', '// Base analysis belongs'),
     extract('function applyCachedFrameState(', 'function uniqueItemsByPath('),
@@ -189,6 +190,8 @@ function createContext(overrides = {}) {
         },
         getDevelopRollId: () => 'roll-1',
         rollHasCompleteAnchors: () => false,
+        allRolls: [],
+        isLooseImportRoll: () => false,
         pipelineRequiresFilmArea: () => false,
         ensureProxyDisplayed: async (id, options) => {
             calls.ensureProxyDisplayed.push({ id, options });
@@ -273,6 +276,7 @@ function createContext(overrides = {}) {
                 d_max: context.currentDMax.slice(),
                 d_min_offset: context.currentDMinOffset,
                 d_max_offset: context.currentDMaxOffset,
+                positive_preprocess: JSON.parse(JSON.stringify(context.getPositivePreprocess())),
                 dust_spots: context.currentDustSpots.slice(),
                 exposure: context.exposureValue ?? 0,
             };
@@ -302,6 +306,7 @@ function createContext(overrides = {}) {
             context.currentDMax = params.d_max.slice();
             context.currentDMinOffset = Number(params.d_min_offset) || 0;
             context.currentDMaxOffset = Number(params.d_max_offset) || 0;
+            context.setPositivePreprocess(params.positive_preprocess);
             context.exposureValue = Number(params.exposure) || 0;
             context.autoInvertAppliedActiveImage = context.currentFilmPolarity === 'positive'
                 || context.currentInversionEnabled;
@@ -320,6 +325,17 @@ function createContext(overrides = {}) {
     context.upsertLibraryItem = context.upsertLibraryItem.bind(context);
     vm.createContext(context);
     vm.runInContext(polaritySource, context, { filename: 'ui/main.js#polarity' });
+    context.getPositivePreprocess = () => vm.runInContext(
+        'currentPositivePreprocess',
+        context
+    );
+    context.setPositivePreprocess = value => {
+        context.__positivePreprocessInput = value;
+        vm.runInContext(
+            'currentPositivePreprocess = normalizePositivePreprocess(__positivePreprocessInput); delete __positivePreprocessInput;',
+            context
+        );
+    };
     return context;
 }
 
@@ -538,6 +554,51 @@ function createContext(overrides = {}) {
         assert.equal(context.btnModePositive.classList.contains('is-active'), true);
         assert.equal(context.calls.thumbnailSync, 2);
         assert.equal(context.findKnownItem('frame-1').film_polarity, 'positive');
+    }
+
+    {
+        const context = createContext();
+        context.currentFilmPolarity = 'positive';
+        context.currentInversionEnabled = false;
+        context.currentFilmMode = 'Color';
+        context.currentDMin = [0.1, 0.1, 0.1];
+        context.currentDMax = [2.8, 2.8, 2.8];
+        context.setPositivePreprocess({
+            enabled: true,
+            wb_gain: [1.04, 1.0, 0.96],
+            exposure_ev: 0.5,
+            shadow_lift: 0.4,
+            highlight_rolloff: 0.5,
+        });
+        context.activeProxyIsFull = true;
+        context.proxyPixels = new Uint16Array(4);
+        const processedState = context.captureEditState();
+        context.undoStacks['frame-1'] = [{
+            ...processedState,
+            params: {
+                ...processedState.params,
+                d_min: [0, 0, 0],
+                d_max: [3, 3, 3],
+                positive_preprocess: context.defaultPositivePreprocess(),
+            },
+        }];
+        context.redoStacks['frame-1'] = [];
+
+        await context.restoreEditHistory('undo');
+        const restoreCall = context.calls.invoke.find(
+            call => call.command === 'restore_image_edit_state'
+        );
+        assert.ok(
+            restoreCall,
+            'undoing positive preprocess must use the full pipeline restore path'
+        );
+        assert.equal(restoreCall.args.params.positive_preprocess.enabled, false);
+        assert.equal(context.getPositivePreprocess().enabled, false);
+        assert.equal(context.btnAutoColor.classList.contains('is-primary-invert'), true);
+
+        await context.restoreEditHistory('redo');
+        assert.equal(context.getPositivePreprocess().enabled, true);
+        assert.equal(context.btnAutoColor.classList.contains('is-primary-invert'), false);
     }
 
     {

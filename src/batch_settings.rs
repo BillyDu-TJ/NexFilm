@@ -1086,7 +1086,14 @@ mod tests {
                 "film_polarity": "positive",
                 "inversion_enabled": false,
                 "d_min": [0.1, 0.1, 0.1],
-                "d_max": [2.0, 2.0, 2.0]
+                "d_max": [2.0, 2.0, 2.0],
+                "positive_preprocess": {
+                    "enabled": true,
+                    "wb_gain": [1.04, 1.0, 0.96],
+                    "exposure_ev": 0.5,
+                    "shadow_lift": 0.4,
+                    "highlight_rolloff": 0.5
+                }
             }),
             "[32768,32768,32768]",
             &film_base_state("unresolved"),
@@ -1117,6 +1124,11 @@ mod tests {
         let params: Value = serde_json::from_str(&params).unwrap();
         assert_eq!(params["film_polarity"], json!("positive"));
         assert_eq!(params["inversion_enabled"], json!(false));
+        assert_eq!(params["positive_preprocess"]["enabled"], json!(true));
+        assert_eq!(
+            params["positive_preprocess"]["wb_gain"],
+            json!([1.04, 1.0, 0.96])
+        );
         assert_eq!(base_color, "[32768,32768,32768]");
         assert_eq!(rendered.as_deref(), Some("target"));
     }

@@ -9,6 +9,7 @@ const main = read('ui/main.js');
 const html = read('ui/index.html');
 const i18n = read('ui/i18n.js');
 const commands = read('src/commands.rs');
+const positivePreprocess = read('src/positive_preprocess.rs');
 const appState = read('src/app_state.rs');
 const persistence = read('src/persistence.rs');
 const mainRs = read('src/main.rs');
@@ -72,6 +73,11 @@ assert.doesNotMatch(
 assert.match(selectFilmModeSource, /flushPendingBackendSync\(\)/);
 assert.match(selectFilmModeSource, /ensureProxyDisplayed\(targetId, \{ persistThumbnail: false \}\)/);
 assert.match(selectFilmModeSource, /renderLibraryAndFilmstrip\(true\)/);
+assert.match(
+    selectFilmModeSource,
+    /if \(isCalibrationMode\) exitCalibrationMode\(\);/,
+    'switching to Positive must leave the negative film-area blocker',
+);
 assert.match(main, /function setActiveFrameInversion\(/);
 assert.match(main, /invoke\('set_frame_inversion'/);
 assert.match(main, /resetLocalDensityDefaults\(polarity\);/);
@@ -86,7 +92,7 @@ assert.match(main, /u_film_polarity/);
 assert.match(main, /vec3 input_density = -log\(max\(raw_rgb/);
 assert.match(main, /POSITIVE_DENSITY_RANGE = 3\.0/);
 assert.match(main, /vec3 transmission = pow\(vec3\(10\.0\), -output_density\);/);
-assert.match(main, /norm = clamp\(transmission, 0\.0, 1\.0\);/);
+assert.match(main, /norm = clamp\(transmission, 0\.0, 16\.0\);/);
 assert.doesNotMatch(
     main,
     /transmission - vec3\(black_transmission\)/,
@@ -126,6 +132,11 @@ assert.match(
 );
 assert.match(
     main,
+    /if \(currentFilmPolarity !== 'positive'[\s\S]{0,120}?needsFilmAreaConfirmation[\s\S]{0,80}?pipelineRequiresFilmArea\(\)\)/,
+    'entering a positive frame must not force the negative film-area dialog',
+);
+assert.match(
+    main,
     /const revealed = revealPreviewCanvasIfReady\(targetId, token\);[\s\S]{0,120}?histogramReadbackReady = false;[\s\S]{0,80}?renderWebGL\(\);/,
     'loading a proxy must render once and refresh the histogram after reveal',
 );
@@ -133,6 +144,11 @@ assert.match(
     main,
     /currentState\?\.params\?\.film_polarity !== nextState\.params\?\.film_polarity[\s\S]{0,240}?currentState\?\.params\?\.inversion_enabled !== nextState\.params\?\.inversion_enabled/,
     'Undo/Redo must restore cross-polarity state through the pipeline restore path',
+);
+assert.match(
+    main,
+    /const positivePreprocessChanged =[\s\S]{0,160}?positive_preprocess[\s\S]{0,240}?requiresPipelineRestore = polarityOrInversionChanged\s*\|\| positivePreprocessChanged/,
+    'Undo/Redo must restore positive preprocess state through the pipeline restore path',
 );
 assert.match(main, /applyCachedFrameState\(imageId, null/);
 assert.match(main, /updatePolarityUI\(\);\s*updateDustModeAvailability\(\);/);
@@ -157,6 +173,11 @@ const resetSource = main.slice(resetStart, resetEnd > resetStart ? resetEnd : un
 assert.ok(resetStart >= 0 && resetEnd > resetStart, 'Reset handler was not found');
 assert.match(resetSource, /densityDefaultsForPolarity\(currentFilmPolarity\)/);
 assert.match(resetSource, /currentInversionEnabled = false;/);
+assert.match(
+    resetSource,
+    /currentPositivePreprocess = defaultPositivePreprocess\(\);/,
+    'Reset must clear the persisted positive preprocess state',
+);
 assert.match(
     resetSource,
     /publishThumbnailUpdate\(targetId, item\.embedded_thumbnail_base64, \{ rendered: false \}\)/,
@@ -232,7 +253,10 @@ assert.match(mainRs, /commands::set_frames_film_polarity/);
 assert.match(mainRs, /commands::set_frame_inversion/);
 assert.match(mainRs, /commands::set_roll_film_polarity/);
 assert.match(commands, /POSITIVE_TRANSMISSION_DENSITY_RANGE: f32 = 3\.0/);
-assert.match(commands, /output\[channel\] = 10\.0f32\.powf\(-mapped_density\)\.clamp\(0\.0, 1\.0\);/);
+assert.match(
+    positivePreprocess,
+    /output\[channel\] = 10\.0f32\.powf\(-output_density\)\.clamp\(0\.0, 16\.0\);/
+);
 assert.doesNotMatch(commands, /black_transmission/);
 assert.match(commands, /reset_density_for_polarity\(polarity\)/);
 assert.match(appState, /pub fn for_polarity\(polarity: FilmPolarity\)/);
