@@ -9,10 +9,10 @@ use crate::app_state::{
     DensityAnchors, DustPixelRect, DustProxyEncoding, DustSpot, DustWorkingProxy, EngineState,
     FilmItem, FilmMode, FilmPolarity, FilmstripItem, GeometryState, InputDomainConfidence,
     InputDomainRecord, InputDomainSource, InputPrimaries, InputReference, InputTransferCurve,
-    LutDomain, PipelineProcessingReport, PipelineState, ProcessingContract, RenderMapping,
-    RenderMode, Roll, RollBaseStatus, RollCalibrationFormat, RollCalibrationMode,
-    RollCalibrationStatus, RollDmaxStatus, RollFrameStatus, RollToneStatus, SourceRegion,
-    TuningParams, WorkingBasis, CALIBRATION_PROFILE_PAYLOAD_VERSION,
+    LutDomain, PipelineProcessingReport, PipelineState, PositivePreprocessParams,
+    ProcessingContract, RenderMapping, RenderMode, Roll, RollBaseStatus, RollCalibrationFormat,
+    RollCalibrationMode, RollCalibrationStatus, RollDmaxStatus, RollFrameStatus, RollToneStatus,
+    SourceRegion, TuningParams, WorkingBasis, CALIBRATION_PROFILE_PAYLOAD_VERSION,
     CALIBRATION_PROFILE_SCHEMA_VERSION,
 };
 use crate::batch_settings::{BatchCopyResult, ImageKey};
@@ -42,6 +42,9 @@ use crate::dng_opcode;
 use crate::lut_catalog::LutStage;
 use crate::persistence::{self, RAW_DECODE_VERSION};
 use crate::pipeline::FilmPipeline;
+use crate::positive_preprocess::{
+    apply_positive_preprocess, positive_edge_trim_rect, PositivePreprocessAnalysis,
+};
 use crate::scanner_profile::{
     finalize_imported_profile, import_local_profile, record_is_current, ScannerProfileRecord,
 };
@@ -4478,6 +4481,7 @@ fn compute_content_limits_f32_with_bounds(
         d_max: high,
         base_density,
         pipeline_state: None,
+        positive_preprocess: None,
     })
 }
 
@@ -5320,6 +5324,7 @@ fn prepare_content_render_limits(
             d_max: [0.0; 3],
             base_density: limits.base_density,
             pipeline_state: None,
+            positive_preprocess: None,
         };
         for channel in 0..3 {
             relative.d_min[channel] = limits.d_min[channel] / span[channel];
@@ -5917,6 +5922,8 @@ pub struct AutoColorLimits {
     pub base_density: [f32; 3],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pipeline_state: Option<PipelineState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positive_preprocess: Option<PositivePreprocessParams>,
 }
 
 /// The film base a pasted inversion actually runs on, reported back so the
@@ -6257,6 +6264,7 @@ fn compute_auto_color_limits(
         d_max,
         base_density: [0.0; 3],
         pipeline_state: None,
+        positive_preprocess: None,
     })
 }
 
@@ -15495,33 +15503,37 @@ pub async fn analyze_proxy_density_limits(
     if positive_optimize.unwrap_or(false) {
         let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
         return tokio::task::spawn_blocking(move || {
-            let (proxy, quality, geom) = {
+            let (proxy, quality, geom, pipeline_state) = {
                 let item = read_lock(&item_arc);
                 if !item.params.film_polarity.is_positive() {
                     return Err(
                         "Positive Auto Optimize only applies to positive frames.".to_string()
                     );
                 }
+                let mut effective = item.effective_pipeline_state().clone();
+                clear_retired_legacy_domain(&mut effective);
                 if let Some(relative) = item.relative_transmission_proxy.as_ref() {
                     (
                         relative.clone(),
                         item.relative_transmission_quality.clone(),
                         item.geom.clone(),
+                        effective,
                     )
                 } else if let Some(prophoto) = item.prophoto_estimate_proxy.as_ref() {
-                    (prophoto.clone(), None, item.geom.clone())
+                    (prophoto.clone(), None, item.geom.clone(), effective)
                 } else if let Some(legacy) = item.proxy_image.as_ref() {
                     let converted =
                         ImageBuffer::from_fn(legacy.width(), legacy.height(), |x, y| {
                             let pixel = legacy.get_pixel(x, y).0;
                             Rgb(pixel.map(|value| value as f32 / 65535.0))
                         });
-                    (converted, None, item.geom.clone())
+                    (converted, None, item.geom.clone(), effective)
                 } else {
                     return Err("PROXY_NOT_READY".to_string());
                 }
             };
-            compute_positive_auto_density_limits(&proxy, quality.as_ref(), &geom)
+            compute_positive_preprocess_analysis(&proxy, quality.as_ref(), &geom, &pipeline_state)
+                .map(|(limits, _, _, _)| limits)
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -15579,6 +15591,7 @@ pub async fn analyze_proxy_density_limits(
                 d_max: mapping.density_high,
                 base_density: [0.0; 3],
                 pipeline_state: None,
+                positive_preprocess: None,
             }
         } else if pipeline_state.contract == ProcessingContract::LegacyV1
             || is_smart_auto_compatibility(&pipeline_state)
@@ -15674,52 +15687,99 @@ pub async fn analyze_proxy_density_limits(
     .map_err(|error| error.to_string())?
 }
 
-/// Constrained positive dynamic-range analysis. It reads the prepared proxy
-/// without mutating frame state or measuring a film base. The highlight
-/// endpoint stays at physical zero so a bright sky or sunset never gets
-/// normalized to white; only the dense-shadow endpoint is gently trimmed from
-/// a robust luminance percentile inside a narrow safe window.
+fn positive_analysis_display_matrix(pipeline_state: &PipelineState) -> [f32; 9] {
+    if pipeline_state.contract == ProcessingContract::LegacyV1
+        || pipeline_state.contract == ProcessingContract::CaptureCorrectedV11
+        || is_smart_auto_compatibility(pipeline_state)
+    {
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    } else {
+        positive_to_display_matrix(pipeline_state)
+    }
+}
+
+fn collect_positive_rect_samples(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    rect: [f32; 4],
+) -> Vec<[f32; 3]> {
+    let (width, height) = proxy.dimensions();
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let sample_width = ((rect[2] * width as f32).round() as u32).clamp(2, 512);
+    let sample_height = ((rect[3] * height as f32).round() as u32).clamp(2, 512);
+    let mut samples = Vec::with_capacity((sample_width * sample_height) as usize);
+    for y in 0..sample_height {
+        for x in 0..sample_width {
+            let local_u = x as f32 / (sample_width - 1) as f32;
+            let local_v = y as f32 / (sample_height - 1) as f32;
+            let uv = [rect[0] + local_u * rect[2], rect[1] + local_v * rect[3]];
+            if let Some(pixel) = sample_rgb32_nearest_checked(proxy, quality, uv) {
+                samples.push(pixel);
+            }
+        }
+    }
+    samples
+}
+
+fn compute_positive_preprocess_analysis(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    geom: &GeometryState,
+    pipeline_state: &PipelineState,
+) -> Result<
+    (
+        AutoColorLimits,
+        PositivePreprocessParams,
+        PositivePreprocessAnalysis,
+        [f32; 4],
+    ),
+    String,
+> {
+    let display_matrix = positive_analysis_display_matrix(pipeline_state);
+    let (samples, effective_rect) = if geom.calibration_points.is_some() {
+        (
+            collect_film_area_rgb32(proxy, quality, geom, false),
+            [0.0, 0.0, 1.0, 1.0],
+        )
+    } else {
+        let rect = positive_edge_trim_rect(proxy);
+        (collect_positive_rect_samples(proxy, quality, rect), rect)
+    };
+    let analysis = crate::positive_preprocess::analyze_positive_samples(&samples, display_matrix)?;
+    let limits = AutoColorLimits {
+        d_min: analysis.d_min,
+        d_max: analysis.d_max,
+        base_density: [0.0; 3],
+        pipeline_state: None,
+        positive_preprocess: Some(analysis.params.clone()),
+    };
+    Ok((limits, analysis.params.clone(), analysis, effective_rect))
+}
+
+/// Positive dynamic-range and NLP-style preprocessing analysis. It reads the
+/// prepared proxy without mutating frame state or measuring a film base.
+#[allow(dead_code)]
 fn compute_positive_auto_density_limits(
     proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
     quality: Option<&crate::raw_backend::QualityMask>,
     geom: &GeometryState,
 ) -> Result<AutoColorLimits, String> {
-    const POSITIVE_AUTO_MAX_DENSITY_FLOOR: f32 = 2.70;
-    const POSITIVE_AUTO_SHADOW_MARGIN: f32 = 0.18;
-    let samples = collect_film_area_rgb32(proxy, quality, geom, true);
-    if samples.len() < 64 {
-        return Err("The selected film area contains too little positive image data.".to_string());
-    }
-    let mut densities = samples
-        .into_iter()
-        .filter_map(|pixel| {
-            let luma = pixel[0] * 0.2126 + pixel[1] * 0.7152 + pixel[2] * 0.0722;
-            (luma.is_finite() && luma > 1.0e-4).then(|| -luma.log10())
-        })
-        .filter(|density| density.is_finite())
-        .collect::<Vec<_>>();
-    if densities.len() < 64 {
-        return Err("The selected film area has no usable positive density range.".to_string());
-    }
-    densities.sort_unstable_by(|left, right| left.total_cmp(right));
-    let percentile = |fraction: f32| -> f32 {
-        let position = (densities.len() - 1) as f32 * fraction;
-        let lower = position.floor() as usize;
-        let upper = position.ceil() as usize;
-        let weight = position - lower as f32;
-        densities[lower] * (1.0 - weight) + densities[upper] * weight
-    };
-    let high = percentile(0.95);
-    let d_max = (high + POSITIVE_AUTO_SHADOW_MARGIN).clamp(
-        POSITIVE_AUTO_MAX_DENSITY_FLOOR,
-        POSITIVE_TRANSMISSION_DENSITY_RANGE,
-    );
-    Ok(AutoColorLimits {
-        d_min: [0.0; 3],
-        d_max: [d_max; 3],
-        base_density: [0.0; 3],
-        pipeline_state: None,
-    })
+    compute_positive_preprocess_analysis(proxy, quality, geom, &PipelineState::default())
+        .map(|(limits, _, _, _)| limits)
+}
+
+fn update_positive_preprocess_params(
+    params: &mut TuningParams,
+    limits: &AutoColorLimits,
+    positive_preprocess: PositivePreprocessParams,
+) {
+    params.density.d_min = limits.d_min;
+    params.density.d_max = limits.d_max;
+    params.density.d_min_offset = 0.0;
+    params.density.d_max_offset = 0.0;
+    params.positive_preprocess = positive_preprocess;
 }
 
 /// Apply the fixed mapping for every frame in one Roll. The UI prepares each
@@ -15729,9 +15789,10 @@ fn compute_positive_auto_density_limits(
 /// authoritative order and hides split parents whose ids no longer appear in
 /// it; legacy Rolls without frame ids fall back to path order while still
 /// excluding hidden parents.
-fn roll_negative_frame_arcs(
+fn roll_polarity_frame_arcs(
     state: &EngineState,
     roll_id: &str,
+    positive: bool,
 ) -> Vec<(String, Arc<RwLock<FilmItem>>)> {
     let Some(roll) = read_lock(&state.rolls)
         .iter()
@@ -15766,7 +15827,7 @@ fn roll_negative_frame_arcs(
                 continue;
             };
             let item = read_lock(entry.value());
-            if item.roll_id == roll_id && !item.params.film_polarity.is_positive() {
+            if item.roll_id == roll_id && item.params.film_polarity.is_positive() == positive {
                 result.push((id.clone(), entry.value().clone()));
             }
         }
@@ -15791,7 +15852,9 @@ fn roll_negative_frame_arcs(
                 || normalized_roll_paths
                     .iter()
                     .any(|path| path == &normalized_path);
-            (item.roll_id == roll_id && listed_in_roll && !item.params.film_polarity.is_positive())
+            (item.roll_id == roll_id
+                && listed_in_roll
+                && item.params.film_polarity.is_positive() == positive)
                 .then(|| {
                     let rank = normalized_roll_paths
                         .iter()
@@ -15811,12 +15874,37 @@ fn roll_negative_frame_arcs(
     result
 }
 
+fn roll_negative_frame_arcs(
+    state: &EngineState,
+    roll_id: &str,
+) -> Vec<(String, Arc<RwLock<FilmItem>>)> {
+    roll_polarity_frame_arcs(state, roll_id, false)
+}
+
+fn roll_positive_frame_arcs(
+    state: &EngineState,
+    roll_id: &str,
+) -> Vec<(String, Arc<RwLock<FilmItem>>)> {
+    roll_polarity_frame_arcs(state, roll_id, true)
+}
+
 fn auto_invert_roll_frame_arcs(
     state: &EngineState,
     roll_id: &str,
     requested_frame_id: Option<&str>,
 ) -> Vec<(String, Arc<RwLock<FilmItem>>)> {
     roll_negative_frame_arcs(state, roll_id)
+        .into_iter()
+        .filter(|(id, _)| requested_frame_id.is_none_or(|requested| requested == id))
+        .collect()
+}
+
+fn auto_preprocess_positive_roll_frame_arcs(
+    state: &EngineState,
+    roll_id: &str,
+    requested_frame_id: Option<&str>,
+) -> Vec<(String, Arc<RwLock<FilmItem>>)> {
+    roll_positive_frame_arcs(state, roll_id)
         .into_iter()
         .filter(|(id, _)| requested_frame_id.is_none_or(|requested| requested == id))
         .collect()
@@ -16037,6 +16125,127 @@ pub async fn auto_invert_roll(
     })
     .await
     .map_err(|error| format!("Roll auto-invert worker failed: {error}"))??;
+    state.roll_batch_cancellations.remove(&result.roll_id);
+    Ok(result)
+}
+
+/// Run the positive NLP-style preprocessing pass over one Roll's logical
+/// positive frames. It reuses the same cancellation map and progress event as
+/// Auto Invert so the Develop progress card and filmstrip refresh stay shared.
+#[tauri::command]
+pub async fn auto_preprocess_positive_roll(
+    roll_id: String,
+    frame_id: Option<String>,
+    emit_progress: Option<bool>,
+    state: State<'_, EngineState>,
+    app_handle: tauri::AppHandle,
+) -> Result<AutoInvertRollResult, String> {
+    let _activity = acquire_auto_invert_activity()?;
+    let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    state
+        .roll_batch_cancellations
+        .insert(roll_id.clone(), cancellation.clone());
+    let requested_frame_id = frame_id.clone();
+    let emit_progress = emit_progress.unwrap_or(true);
+    let item_arcs =
+        auto_preprocess_positive_roll_frame_arcs(&state, &roll_id, requested_frame_id.as_deref());
+    let total = item_arcs.len();
+    if total == 0 {
+        state.roll_batch_cancellations.remove(&roll_id);
+        return Err(format!("Roll has no editable positive frames: {roll_id}"));
+    }
+    let worker_cancellation = cancellation.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut result = AutoInvertRollResult {
+            roll_id: roll_id.clone(),
+            total,
+            processed: 0,
+            succeeded: 0,
+            failed: 0,
+            skipped: 0,
+            failed_ids: Vec::new(),
+        };
+        let emit = |result: &AutoInvertRollResult, done: bool| {
+            if !emit_progress {
+                return;
+            }
+            let _ = app_handle.emit(
+                "auto_invert_roll_progress",
+                serde_json::json!({
+                    "roll_id": result.roll_id,
+                    "operation": "positive_preprocess",
+                    "total": result.total,
+                    "processed": result.processed,
+                    "succeeded": result.succeeded,
+                    "failed": result.failed,
+                    "skipped": result.skipped,
+                    "failed_ids": result.failed_ids,
+                    "done": done
+                }),
+            );
+        };
+        emit(&result, false);
+        for (id, item_arc) in item_arcs {
+            if worker_cancellation.load(Ordering::Acquire) {
+                break;
+            }
+            let outcome = (|| -> Result<(), String> {
+                let mut item = write_lock(&item_arc);
+                if !item.params.film_polarity.is_positive() {
+                    return Err("not_positive".to_string());
+                }
+                let mut pipeline_state = item.effective_pipeline_state().clone();
+                clear_retired_legacy_domain(&mut pipeline_state);
+                let (proxy, quality, geom) =
+                    if let Some(relative) = item.relative_transmission_proxy.as_ref() {
+                        (
+                            relative.clone(),
+                            item.relative_transmission_quality.clone(),
+                            item.geom.clone(),
+                        )
+                    } else if let Some(prophoto) = item.prophoto_estimate_proxy.as_ref() {
+                        (prophoto.clone(), None, item.geom.clone())
+                    } else if let Some(legacy) = item.proxy_image.as_ref() {
+                        let converted =
+                            ImageBuffer::from_fn(legacy.width(), legacy.height(), |x, y| {
+                                let pixel = legacy.get_pixel(x, y).0;
+                                Rgb(pixel.map(|value| value as f32 / 65535.0))
+                            });
+                        (converted, None, item.geom.clone())
+                    } else {
+                        return Err("PROXY_NOT_READY".to_string());
+                    };
+                let (limits, positive_preprocess, _, _) = compute_positive_preprocess_analysis(
+                    &proxy,
+                    quality.as_ref(),
+                    &geom,
+                    &pipeline_state,
+                )?;
+                let mut params = item.params.clone();
+                update_positive_preprocess_params(&mut params, &limits, positive_preprocess);
+                persist_tuning_parameters(&item.id, &params)?;
+                item.params = params;
+                let thumbnail = generate_processed_thumbnail(&item)
+                    .ok_or_else(|| "THUMBNAIL_RENDER_FAILED".to_string())?;
+                persist_rendered_thumbnail(&item.id, &thumbnail)?;
+                item.rendered_thumbnail_base64 = Some(thumbnail);
+                Ok(())
+            })();
+            result.processed += 1;
+            match outcome {
+                Ok(()) => result.succeeded += 1,
+                Err(error) => {
+                    result.failed += 1;
+                    result.failed_ids.push(format!("{id}:{error}"));
+                }
+            }
+            emit(&result, false);
+        }
+        emit(&result, true);
+        Ok::<AutoInvertRollResult, String>(result)
+    })
+    .await
+    .map_err(|error| format!("Positive roll preprocess worker failed: {error}"))??;
     state.roll_batch_cancellations.remove(&result.roll_id);
     Ok(result)
 }
@@ -19500,6 +19709,7 @@ const CAMERA_DISPLAY_GAMMA_TOE: f32 = 0.018;
 // highlight. With endpoints [0, 3] the mapped density is the input density,
 // so inverse log restores transmittance one-to-one without crushing D-max
 // shadows or synthesizing extra contrast.
+#[allow(dead_code)]
 const POSITIVE_TRANSMISSION_DENSITY_RANGE: f32 = 3.0;
 
 /// Physical positive prototype: map transmission density to linear light.
@@ -19514,15 +19724,12 @@ fn map_positive_density_to_linear(
     d_max: [f32; 3],
     printer_offsets: [f32; 3],
 ) -> [f32; 3] {
-    let mut output = [0.0; 3];
-    for channel in 0..3 {
-        let span = (d_max[channel] - d_min[channel]).max(1e-4);
-        let highlight = ((d_max[channel] - input_density[channel]) / span).clamp(0.0, 1.0);
-        let mapped_density =
-            (1.0 - highlight) * POSITIVE_TRANSMISSION_DENSITY_RANGE - printer_offsets[channel];
-        output[channel] = 10.0f32.powf(-mapped_density).clamp(0.0, 1.0);
-    }
-    output
+    crate::positive_preprocess::map_positive_density_to_linear(
+        input_density,
+        d_min,
+        d_max,
+        printer_offsets,
+    )
 }
 
 /// Encode a linear-light positive for display. The user gamma is applied in
@@ -19970,12 +20177,17 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 // Positive film is read in transmission density. The mapped
                 // output density is returned to linear light with
                 // T' = 10^(-D') before it reaches the display matrix.
-                map_positive_density_to_linear(
+                let mapped = map_positive_density_to_linear(
                     input_density,
                     d_min,
                     d_max,
                     channel_exposure_offsets,
-                )
+                );
+                [
+                    if raw[0] <= 1.0e-7 { 0.0 } else { mapped[0] },
+                    if raw[1] <= 1.0e-7 { 0.0 } else { mapped[1] },
+                    if raw[2] <= 1.0e-7 { 0.0 } else { mapped[2] },
+                ]
             } else {
                 let density = if pipeline_state.contract == ProcessingContract::CaptureCorrectedV11
                 {
@@ -19992,7 +20204,28 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                     normalize(density[2], d_min[2], d_max[2]),
                 ]
             };
-            let positive_linear = if modern_pipeline {
+            let positive_linear = if positive_frame {
+                if modern_pipeline {
+                    let mut work = normalized_working.map(|value| value.max(0.0));
+                    if params.film_mode == FilmMode::Color {
+                        if let Some(matrix) = positive_display {
+                            work = apply_linear_matrix(work, matrix);
+                        }
+                    }
+                    work = apply_positive_preprocess(work, &params.positive_preprocess);
+                    let exposure_gain = 2.0f32.powf(master_exposure);
+                    work = work.map(|value| value * exposure_gain);
+                    apply_linear_highlight_adjustment_rgb(work, params.tone.highlights)
+                } else {
+                    let work = normalized_working.map(|value| value.clamp(0.0, 1.0));
+                    let work = apply_positive_preprocess(work, &params.positive_preprocess);
+                    if legacy_compatibility {
+                        work
+                    } else {
+                        work.map(|value| value * 2.0f32.powf(master_exposure))
+                    }
+                }
+            } else if modern_pipeline {
                 let exposure_gain = 2.0f32.powf(master_exposure);
                 let work = normalized_working.map(|value| value.max(0.0) * exposure_gain);
                 let work = apply_linear_highlight_adjustment_rgb(work, params.tone.highlights);
@@ -20000,13 +20233,6 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 positive_display
                     .map(|matrix| apply_linear_matrix(work, matrix))
                     .unwrap_or(work)
-            } else if positive_frame {
-                let work = normalized_working.map(|value| value.clamp(0.0, 1.0));
-                if legacy_compatibility {
-                    work
-                } else {
-                    work.map(|value| value * 2.0f32.powf(master_exposure))
-                }
             } else {
                 let positive_linear = positive_to_display
                     .map(|matrix| apply_linear_matrix(normalized_working, matrix))
@@ -32015,6 +32241,7 @@ mod import_contract_tests {
             d_max: [0.95, 1.25, 1.50],
             base_density: [0.0; 3],
             pipeline_state: None,
+            positive_preprocess: None,
         };
         let original = limits.clone();
         let (_, short_content) = prepare_content_render_limits(&mut limits, &anchors, base.density);
@@ -32070,6 +32297,7 @@ mod import_contract_tests {
             d_max: [0.80, 0.96, 1.28],
             base_density: [0.0; 3],
             pipeline_state: None,
+            positive_preprocess: None,
         };
         prepare_content_render_limits(&mut limits, &anchors, base_density);
 
@@ -32502,6 +32730,7 @@ mod import_contract_tests {
             d_max: [0.92, 1.08, 1.24],
             base_density: [0.0; 3],
             pipeline_state: None,
+            positive_preprocess: None,
         };
         let measured = limits.clone();
         prepare_content_render_limits(&mut limits, &anchors, base.density);
@@ -35242,6 +35471,7 @@ mod import_contract_tests {
             d_max: [0.16, 1.45, 1.75],
             base_density: [0.0; 3],
             pipeline_state: None,
+            positive_preprocess: None,
         };
         let (offsets, _) =
             prepare_content_render_limits(&mut limits, &DensityAnchors::default(), [0.0; 3]);
@@ -38861,6 +39091,7 @@ mod import_contract_tests {
             d_max: [0.80, 1.00, 1.20],
             base_density: [0.0; 3],
             pipeline_state: None,
+            positive_preprocess: None,
         };
         let offsets = share_smart_auto_density_scale(&mut limits);
         let spans = [
@@ -38885,6 +39116,7 @@ mod import_contract_tests {
             d_max: [0.40, 0.50, 0.60],
             base_density: [0.0; 3],
             pipeline_state: None,
+            positive_preprocess: None,
         };
         preserve_smart_auto_content_span(&mut limits);
         for (actual, expected) in limits.d_min.into_iter().zip([-0.10, 0.0, 0.10]) {
@@ -46861,23 +47093,32 @@ mod phase1_polarity_tests {
         });
         let limits =
             compute_positive_auto_density_limits(&proxy, None, &GeometryState::default()).unwrap();
-        assert!(limits.d_min.iter().all(|value| *value == 0.0));
+        assert!(limits
+            .d_min
+            .iter()
+            .all(|value| (0.0..=0.45).contains(value)));
         assert!(limits
             .d_max
             .iter()
-            .all(|value| (2.70..=3.0).contains(value)));
+            .all(|value| (2.20..=3.20).contains(value)));
         assert!(limits.d_min.iter().all(|value| *value == limits.d_min[0]));
         assert!(limits.d_max.iter().all(|value| *value == limits.d_max[0]));
+        assert!(limits
+            .positive_preprocess
+            .as_ref()
+            .is_some_and(|params| params.enabled));
 
-        // The brightest sky channel must stay below white after the bounded
-        // endpoints are applied; a max-pixel white-point fit would clip it.
+        // The brightest sky channel may use the new highlight headroom, but it
+        // must stay finite and inside the safety range.
         let brightest: f32 = 0.72 + 0.16 + 127.0 / 2222.5;
         let density = -brightest.log10();
         let mapped =
             map_positive_density_to_linear([density; 3], limits.d_min, limits.d_max, [0.0; 3]);
         assert!(
-            mapped[0] < 0.99,
-            "constrained sky optimization pushed highlights to white: {mapped:?}"
+            mapped
+                .iter()
+                .all(|value| value.is_finite() && *value <= 16.0),
+            "constrained sky optimization left the safety range: {mapped:?}"
         );
     }
 
@@ -51766,5 +52007,638 @@ mod strip_subframe_regression_tests {
                 "{name}: {detection:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod phase_c_positive_preprocess_tests {
+    use super::*;
+    use crate::app_state::{
+        BaseColor, FilmItem, FilmMode, FilmPolarity, GeometryState, PipelineState,
+        PositivePreprocessParams, Roll, TuningParams,
+    };
+    use crate::core_math::neutral_density_bounds;
+    use image::{ImageBuffer, Rgb};
+    use std::path::{Path, PathBuf};
+
+    fn identity_matrix() -> [f32; 9] {
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    }
+
+    fn reference_srgb_encode(value: f32) -> f32 {
+        let linear = value.max(0.0);
+        let encoded = if linear <= 0.0031308 {
+            linear * 12.92
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        encoded.clamp(0.0, 1.0)
+    }
+
+    fn reference_apply_positive_preprocess(
+        rgb: [f32; 3],
+        params: &PositivePreprocessParams,
+    ) -> [f32; 3] {
+        if !params.enabled {
+            return rgb;
+        }
+        let gain = params.wb_gain.map(|value| value.clamp(0.82, 1.22));
+        let exposure = params.exposure_ev.clamp(-0.6, 1.8);
+        let mut color = [
+            (rgb[0] * gain[0]).max(0.0) * 2.0f32.powf(exposure),
+            (rgb[1] * gain[1]).max(0.0) * 2.0f32.powf(exposure),
+            (rgb[2] * gain[2]).max(0.0) * 2.0f32.powf(exposure),
+        ];
+        let luma = |c: [f32; 3]| {
+            c[0] * DENSITY_LUMA_COEFFICIENTS[0]
+                + c[1] * DENSITY_LUMA_COEFFICIENTS[1]
+                + c[2] * DENSITY_LUMA_COEFFICIENTS[2]
+        };
+        let mut y = luma(color);
+        let shadow_lift = params.shadow_lift.clamp(0.0, 1.0);
+        if shadow_lift > 0.0 && y > 1.0e-6 {
+            let t = y.clamp(0.0, 1.0);
+            let anchor_t = ((y - 0.0015) / 0.0045).clamp(0.0, 1.0);
+            let black_anchor = anchor_t * anchor_t * (3.0 - 2.0 * anchor_t);
+            let lift = shadow_lift * 1.45 * y * (1.0 - t).powi(3) / (y + 0.045) * black_anchor;
+            let y_lifted = y + lift;
+            let scaled = color.map(|value| value * (y_lifted / y));
+            let chroma_t = ((y - 0.002) / 0.008).clamp(0.0, 1.0);
+            let chroma = chroma_t * chroma_t * (3.0 - 2.0 * chroma_t);
+            color = scaled.map(|value| y_lifted + (value - y_lifted) * chroma);
+        }
+        y = luma(color);
+        let rolloff = params.highlight_rolloff.clamp(0.0, 1.0);
+        let knee = 0.96 + (0.68 - 0.96) * rolloff;
+        if y > knee {
+            let span = (1.0 - knee).max(1.0e-6);
+            let excess = y - knee;
+            let y_out = knee + span * (excess / (excess + span));
+            color = color.map(|value| value * (y_out / y.max(1.0e-6)));
+        }
+        color
+    }
+
+    fn reference_positive_render(
+        raw: [f32; 3],
+        params: &TuningParams,
+        state: &PipelineState,
+        lut: Option<&ParsedLut>,
+    ) -> [u16; 3] {
+        let positive_frame = params.film_polarity.is_positive();
+        assert!(positive_frame);
+        let (base_min, base_max) = (params.density.d_min, params.density.d_max);
+        let (d_min, d_max) = if params.film_mode == FilmMode::BW {
+            let (low, high) = neutral_density_bounds(base_min, base_max);
+            ([low; 3], [high; 3])
+        } else {
+            (base_min, base_max)
+        };
+        let (d_min, d_max) = trim_density_endpoints(
+            d_min,
+            d_max,
+            params.density.d_min_offset,
+            params.density.d_max_offset,
+        );
+        let channel_exposure = if params.film_mode == FilmMode::BW {
+            [0.0; 3]
+        } else {
+            [
+                params.exposure.exp_r * CHANNEL_CONTROL_SCALE,
+                params.exposure.exp_g * CHANNEL_CONTROL_SCALE,
+                params.exposure.exp_b * CHANNEL_CONTROL_SCALE,
+            ]
+        };
+        let mut norm = [0.0; 3];
+        for channel in 0..3 {
+            let input_density = -raw[channel].max(1.0e-6).log10();
+            let span = (d_max[channel] - d_min[channel]).max(1.0e-4);
+            let highlight = ((d_max[channel] - input_density) / span).max(0.0);
+            let output_density =
+                ((1.0 - highlight) * 3.0 - channel_exposure[channel]).clamp(-1.2, 4.5);
+            norm[channel] = 10.0f32.powf(-output_density).clamp(0.0, 16.0);
+            if raw[channel] <= 1.0e-7 {
+                norm[channel] = 0.0;
+            }
+        }
+        let mut work = norm.map(|value| value.max(0.0));
+        if params.film_mode == FilmMode::Color {
+            let matrix = state
+                .processing_report
+                .camera_to_display
+                .unwrap_or_else(|| identity_matrix());
+            work = apply_linear_matrix(work, matrix);
+        }
+        work = reference_apply_positive_preprocess(work, &params.positive_preprocess);
+        work = work.map(|value| value * 2.0f32.powf(params.exposure.exposure));
+        // The parity test keeps Highlights at zero; the shader identity path is
+        // a no-op there.
+        assert_eq!(params.tone.highlights, 0.0);
+        let display_linear = if params.film_mode == FilmMode::Color
+            && state.processing_report.camera_to_display.is_some()
+        {
+            let maximum = work[0].max(work[1]).max(work[2]);
+            if maximum <= 0.85 {
+                work.map(|value| value.max(0.0))
+            } else {
+                let span = 0.990 - 0.85;
+                let excess = maximum - 0.85;
+                let compressed = 0.85 + span * excess / (span + excess);
+                work.map(|value| value.max(0.0) * (compressed / maximum))
+            }
+        } else {
+            work.map(|value| value.clamp(0.0, 1.0))
+        };
+        let gamma = params.density.gamma.max(1.0e-6);
+        let mut base_display =
+            display_linear.map(|value| reference_srgb_encode(value.max(0.0).powf(1.0 / gamma)));
+        let is_bw = params.film_mode == FilmMode::BW;
+        if is_bw {
+            let luma = base_display[0] * DENSITY_LUMA_COEFFICIENTS[0]
+                + base_display[1] * DENSITY_LUMA_COEFFICIENTS[1]
+                + base_display[2] * DENSITY_LUMA_COEFFICIENTS[2];
+            base_display = [luma; 3];
+        }
+        let mut rendered = base_display;
+        if let Some(lut) = lut {
+            let mut print_linear = work.map(|value| value.max(0.0).powf(1.0 / gamma));
+            if is_bw {
+                let luma = print_linear[0] * DENSITY_LUMA_COEFFICIENTS[0]
+                    + print_linear[1] * DENSITY_LUMA_COEFFICIENTS[1]
+                    + print_linear[2] * DENSITY_LUMA_COEFFICIENTS[2];
+                print_linear = [luma; 3];
+            }
+            let lut_in = encode_print_cineon_headroom(print_linear);
+            let print_display = lut.sample(lut_in);
+            let opacity = params.lut.lut_opacity.clamp(0.0, 1.0);
+            let mixed = [
+                base_display[0] + (print_display[0] - base_display[0]) * opacity,
+                base_display[1] + (print_display[1] - base_display[1]) * opacity,
+                base_display[2] + (print_display[2] - base_display[2]) * opacity,
+            ];
+            let contrast = params.lut.print_contrast.clamp(-1.0, 1.0);
+            let smooth = |value: f32| {
+                let t = value.clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let contrasted = mixed.map(|value| {
+                if contrast >= 0.0 {
+                    value + (smooth(value) - value) * contrast
+                } else {
+                    let flattened = 0.5 + (value - 0.5) * 0.65;
+                    value + (flattened - value) * -contrast
+                }
+            });
+            let tint = params.lut.print_paper_tint.clamp(-1.0, 1.0);
+            rendered = [
+                contrasted[0] * (1.0 + 0.04 * tint),
+                contrasted[1],
+                contrasted[2] * (1.0 - 0.04 * tint),
+            ];
+        }
+        rendered.map(|value| (value.clamp(0.0, 1.0) * 65535.0).round() as u16)
+    }
+
+    fn identity_print_lut() -> ParsedLut {
+        let mut rgba = Vec::with_capacity(2 * 2 * 2 * 4);
+        for blue in 0..=1 {
+            for green in 0..=1 {
+                for red in 0..=1 {
+                    rgba.extend_from_slice(&[red as f32, green as f32, blue as f32, 1.0]);
+                }
+            }
+        }
+        ParsedLut {
+            size: 2,
+            rgba,
+            is_1d: false,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+            stage: LutStage::Print,
+            is_builtin: true,
+        }
+    }
+
+    fn positive_pipeline_state() -> PipelineState {
+        let mut state = PipelineState::smart_auto();
+        state.processing_report.camera_to_display =
+            Some([1.25, -0.20, -0.05, -0.10, 1.15, -0.05, 0.00, -0.15, 1.15]);
+        state
+    }
+
+    #[test]
+    fn positive_unprocessed_render_is_exact_identity_including_black() {
+        let mut params = TuningParams::for_polarity(FilmPolarity::Positive);
+        params.density.gamma = 1.0;
+        assert!(!params.positive_preprocess.enabled);
+        let state = PipelineState::default();
+        for raw in [
+            [0.0, 0.0, 0.0],
+            [0.001, 0.001, 0.001],
+            [0.18, 0.18, 0.18],
+            [0.5, 0.5, 0.5],
+            [1.0, 1.0, 1.0],
+        ] {
+            let rendered = render_shader_equivalent_core(
+                1,
+                1,
+                |_| Some(raw),
+                &params,
+                &GeometryState::default(),
+                &BaseColor::default(),
+                &state,
+                None,
+            );
+            let expected = reference_srgb_encode(raw[0]);
+            let expected_u16 = (expected * 65535.0).round() as u16;
+            let actual = rendered.get_pixel(0, 0).0;
+            assert!(
+                actual.iter().all(|value| value.abs_diff(expected_u16) <= 2),
+                "raw={raw:?} actual={actual:?} expected={expected_u16}"
+            );
+        }
+    }
+
+    #[test]
+    fn positive_density_mapping_preserves_highlight_headroom() {
+        let mapped = map_positive_density_to_linear([0.0; 3], [0.2; 3], [2.5; 3], [0.0; 3]);
+        assert!(mapped.iter().all(|value| *value > 1.0 && *value <= 16.0));
+        let dense = map_positive_density_to_linear([5.0; 3], [0.0; 3], [3.0; 3], [0.0; 3]);
+        assert!(dense.iter().all(|value| (*value - 0.001).abs() < 1e-5));
+    }
+
+    #[test]
+    fn glsl_reference_matches_cpu_positive_color_bw_and_print_lut() {
+        let state = positive_pipeline_state();
+        let preprocess = PositivePreprocessParams {
+            enabled: true,
+            wb_gain: [1.06, 0.99, 0.94],
+            exposure_ev: 0.35,
+            shadow_lift: 0.45,
+            highlight_rolloff: 0.40,
+        };
+        let lut = identity_print_lut();
+        for (mode, use_lut) in [
+            (FilmMode::Color, false),
+            (FilmMode::BW, false),
+            (FilmMode::Color, true),
+        ] {
+            let mut params = TuningParams::for_polarity(FilmPolarity::Positive);
+            params.film_mode = mode.clone();
+            params.density.d_min = [0.12, 0.10, 0.08];
+            params.density.d_max = [2.55, 2.45, 2.35];
+            params.density.gamma = 1.0;
+            params.positive_preprocess = preprocess.clone();
+            params.lut.lut_opacity = 1.0;
+            params.lut.print_paper_tint = 0.2;
+            params.lut.print_contrast = 0.1;
+            let parsed_lut = use_lut.then_some(&lut);
+            for raw in [[0.08, 0.12, 0.16], [0.18, 0.22, 0.26], [0.32, 0.28, 0.24]] {
+                let rendered = render_shader_equivalent_core(
+                    1,
+                    1,
+                    |_| Some(raw),
+                    &params,
+                    &GeometryState::default(),
+                    &BaseColor::default(),
+                    &state,
+                    parsed_lut,
+                );
+                let actual = rendered.get_pixel(0, 0).0;
+                let expected = reference_positive_render(raw, &params, &state, parsed_lut);
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(left, right)| (*left as i32 - right as i32).abs() <= 257),
+                    "mode={mode:?} lut={use_lut} raw={raw:?} cpu={actual:?} ref={expected:?}"
+                );
+            }
+        }
+    }
+
+    fn test_item(id: &str, roll_id: &str, path: &str) -> FilmItem {
+        FilmItem {
+            id: id.to_string(),
+            roll_id: roll_id.to_string(),
+            file_path: path.to_string(),
+            embedded_thumbnail_base64: String::new(),
+            rendered_thumbnail_base64: None,
+            original_proxy: None,
+            proxy_image: None,
+            prophoto_estimate_proxy: None,
+            relative_transmission_proxy: None,
+            relative_transmission_quality: None,
+            pristine_proxy: None,
+            base_color: BaseColor::default(),
+            runtime_pipeline_state: None,
+            runtime_density_provenance: None,
+            runtime_pipeline_key: None,
+            runtime_frame_base: None,
+            runtime_frame_highlight: None,
+            pipeline_state: PipelineState::default(),
+            params: TuningParams::default(),
+            geom: GeometryState::default(),
+            is_loose: false,
+            in_library: true,
+        }
+    }
+
+    #[test]
+    fn positive_roll_arcs_only_select_visible_positive_logical_frames() {
+        let state = EngineState::new();
+        let roll_id = "positive-roll";
+        let paths = ["neg.dng", "pos.dng", "parent.dng", "child.dng"];
+        let frame_ids = ["neg", "pos", "parent", "child"];
+        let roll = Roll {
+            roll_id: roll_id.to_string(),
+            date: "2026-12-22".to_string(),
+            format: "135".to_string(),
+            film_stock: "E100".to_string(),
+            camera: "Test".to_string(),
+            notes: String::new(),
+            image_paths: paths.iter().map(|path| path.to_string()).collect(),
+            frame_ids: frame_ids.iter().map(|id| id.to_string()).collect(),
+            film_polarity: FilmPolarity::Positive,
+            density_anchors: Default::default(),
+            calibration_profile_id: None,
+            scanner_profile_id: None,
+        };
+        let mut neg = test_item("neg", roll_id, paths[0]);
+        neg.params.film_polarity = FilmPolarity::Negative;
+        let mut pos = test_item("pos", roll_id, paths[1]);
+        pos.params.film_polarity = FilmPolarity::Positive;
+        let mut parent = test_item("parent", roll_id, paths[2]);
+        parent.params.film_polarity = FilmPolarity::Positive;
+        let mut child = test_item("child", roll_id, paths[3]);
+        child.params.film_polarity = FilmPolarity::Positive;
+        child.params.source_region = Some(SourceRegion {
+            x: 0.0,
+            y: 0.0,
+            width: 0.5,
+            height: 1.0,
+            angle_degrees: 0.0,
+            parent_frame_id: Some("parent".to_string()),
+            frame_index: Some(0),
+        });
+        for (index, item) in [neg, pos, parent, child].into_iter().enumerate() {
+            state
+                .items
+                .insert(frame_ids[index].to_string(), Arc::new(RwLock::new(item)));
+        }
+        *write_lock(&state.rolls) = vec![roll];
+        let arcs = roll_positive_frame_arcs(&state, roll_id);
+        let ids = arcs.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, vec!["pos", "child"]);
+        let requested = auto_preprocess_positive_roll_frame_arcs(&state, roll_id, Some("pos"));
+        assert_eq!(
+            requested
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pos"]
+        );
+    }
+
+    #[test]
+    fn positive_preprocess_update_keeps_user_grading_sliders_untouched() {
+        let mut params = TuningParams::for_polarity(FilmPolarity::Positive);
+        params.exposure.exposure = 0.25;
+        params.exposure.exp_r = 0.1;
+        params.tone.contrast = 0.2;
+        params.density.d_min_offset = 0.05;
+        let limits = AutoColorLimits {
+            d_min: [0.11; 3],
+            d_max: [2.85; 3],
+            base_density: [0.0; 3],
+            pipeline_state: None,
+            positive_preprocess: None,
+        };
+        let preprocess = PositivePreprocessParams {
+            enabled: true,
+            wb_gain: [1.04, 1.0, 0.96],
+            exposure_ev: 0.6,
+            shadow_lift: 0.4,
+            highlight_rolloff: 0.5,
+        };
+        update_positive_preprocess_params(&mut params, &limits, preprocess.clone());
+        assert_eq!(params.density.d_min, limits.d_min);
+        assert_eq!(params.density.d_max, limits.d_max);
+        assert_eq!(params.density.d_min_offset, 0.0);
+        assert_eq!(params.density.d_max_offset, 0.0);
+        assert_eq!(params.positive_preprocess, preprocess);
+        assert_eq!(params.exposure.exposure, 0.25);
+        assert_eq!(params.exposure.exp_r, 0.1);
+        assert_eq!(params.tone.contrast, 0.2);
+    }
+
+    fn positive_fixture_dir() -> PathBuf {
+        if let Ok(root) = std::env::var("NEXFILM_TEST_PICTURE_DIR") {
+            let candidate = PathBuf::from(root).join("正片翻拍");
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test_picture")
+            .join("正片翻拍");
+        if manifest.is_dir() {
+            return manifest;
+        }
+        let main_workspace = Path::new(r"E:\Code\NegativeConverter\test_picture").join("正片翻拍");
+        if main_workspace.is_dir() {
+            return main_workspace;
+        }
+        panic!(
+            "Phase C real positive fixtures were not found; set NEXFILM_TEST_PICTURE_DIR or provide test_picture/正片翻拍"
+        );
+    }
+
+    fn save_tiff16(path: &Path, image: &ImageBuffer<Rgb<u16>, Vec<u16>>) {
+        image::DynamicImage::ImageRgb16(image.clone())
+            .save(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    }
+
+    fn save_jpeg8(path: &Path, image: &ImageBuffer<Rgb<u16>, Vec<u16>>) {
+        let rgb8 =
+            ImageBuffer::<Rgb<u8>, Vec<u8>>::from_fn(image.width(), image.height(), |x, y| {
+                let pixel = image.get_pixel(x, y).0;
+                Rgb([
+                    (pixel[0] >> 8) as u8,
+                    (pixel[1] >> 8) as u8,
+                    (pixel[2] >> 8) as u8,
+                ])
+            });
+        rgb8.save(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    }
+
+    fn border_mean_u16(image: &ImageBuffer<Rgb<u16>, Vec<u16>>) -> f32 {
+        let (width, height) = image.dimensions();
+        let band = (height / 20).max(1);
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for y in (0..band).chain(height.saturating_sub(band)..height) {
+            for x in 0..width {
+                let pixel = image.get_pixel(x, y).0;
+                let luma =
+                    pixel[0] as f64 * 0.2126 + pixel[1] as f64 * 0.7152 + pixel[2] as f64 * 0.0722;
+                sum += luma;
+                count += 1;
+            }
+        }
+        (sum / count.max(1) as f64) as f32
+    }
+
+    fn near_black_fraction(image: &ImageBuffer<Rgb<u16>, Vec<u16>>) -> f32 {
+        let mut black = 0usize;
+        let mut total = 0usize;
+        for pixel in image.pixels() {
+            let luma =
+                pixel[0] as f64 * 0.2126 + pixel[1] as f64 * 0.7152 + pixel[2] as f64 * 0.0722;
+            if luma < 2048.0 {
+                black += 1;
+            }
+            total += 1;
+        }
+        black as f32 / total.max(1) as f32
+    }
+
+    #[test]
+    fn real_positive_frames_run_full_preprocess_and_export_before_after() {
+        let fixture_dir = positive_fixture_dir();
+        let output_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("positive_verify");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let geometry = GeometryState::default();
+        let mut report_frames = Vec::new();
+        for name in ["_1464043.RW2", "_1464071.RW2", "_1464073.RW2"] {
+            let path = fixture_dir.join(name);
+            assert!(
+                path.is_file(),
+                "required real positive fixture is missing: {}",
+                path.display()
+            );
+            let (working, camera_to_display) = decode_scanner_profiled_estimate_with_matrix(
+                path.to_string_lossy().as_ref(),
+                DecodeMode::DevelopProxy,
+                None,
+                1600,
+            )
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let mut pipeline = PipelineState::smart_auto();
+            pipeline.processing_report.camera_to_display = camera_to_display;
+            let (limits, preprocess, analysis, effective_rect) =
+                compute_positive_preprocess_analysis(&working, None, &geometry, &pipeline)
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            assert!(preprocess.enabled);
+            assert!(limits
+                .d_min
+                .iter()
+                .all(|value| (0.0..=0.45).contains(value)));
+            assert!(limits
+                .d_max
+                .iter()
+                .all(|value| (2.20..=3.20).contains(value)));
+            assert!(analysis.after.p50 > analysis.before.p50);
+            assert!(analysis.after.p98 <= 1.0 + 1.0e-4);
+            let geometric_mean =
+                (preprocess.wb_gain[0] * preprocess.wb_gain[1] * preprocess.wb_gain[2]).cbrt();
+            assert!(
+                (geometric_mean - 1.0).abs() < 0.02,
+                "{name}: wb geometric mean {geometric_mean}"
+            );
+
+            let mut before_params = TuningParams::for_polarity(FilmPolarity::Positive);
+            before_params.density.gamma = 1.0;
+            let before = render_f32_shader_equivalent_with_camera_rolloff(
+                &working,
+                None,
+                &before_params,
+                &geometry,
+                &BaseColor::default(),
+                &pipeline,
+                None,
+                true,
+            );
+            let mut after_params = before_params.clone();
+            update_positive_preprocess_params(&mut after_params, &limits, preprocess.clone());
+            let after = render_f32_shader_equivalent_with_camera_rolloff(
+                &working,
+                None,
+                &after_params,
+                &geometry,
+                &BaseColor::default(),
+                &pipeline,
+                None,
+                true,
+            );
+            let border_mean = border_mean_u16(&after);
+            let before_black = near_black_fraction(&before);
+            let after_black = near_black_fraction(&after);
+            assert!(
+                after_black >= before_black * 0.80,
+                "{name}: black border was lifted after preprocess (before={before_black}, after={after_black})"
+            );
+
+            let stem = Path::new(name)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            if name == "_1464043.RW2" {
+                save_tiff16(&output_dir.join(format!("{stem}_before.tif")), &before);
+                save_tiff16(&output_dir.join(format!("{stem}_after.tif")), &after);
+                save_jpeg8(&output_dir.join(format!("{stem}_after.jpg")), &after);
+            }
+            report_frames.push(serde_json::json!({
+                "file": name,
+                "source": path.to_string_lossy(),
+                "dimensions": [working.width(), working.height()],
+                "effective_rect": effective_rect,
+                "before": {
+                    "Y_p10": analysis.before.p10,
+                    "Y_p50": analysis.before.p50,
+                    "Y_p98": analysis.before.p98
+                },
+                "after": {
+                    "Y_p10": analysis.after.p10,
+                    "Y_p50": analysis.after.p50,
+                    "Y_p98": analysis.after.p98
+                },
+                "d_min": limits.d_min,
+                "d_max": limits.d_max,
+                "exposure_ev": preprocess.exposure_ev,
+                "shadow_lift": preprocess.shadow_lift,
+                "highlight_rolloff": preprocess.highlight_rolloff,
+                "wb_gain": preprocess.wb_gain,
+                "dark_frac": analysis.dark_frac,
+                "neutral_ratio": analysis.neutral_ratio,
+                "density_span": analysis.density_p98 - analysis.density_p02,
+                "border_mean_u16": border_mean,
+                "near_black_before": before_black,
+                "near_black_after": after_black
+            }));
+        }
+        let report_path = output_dir.join("positive_preprocess_report.json");
+        std::fs::write(
+            &report_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "frames": report_frames,
+                "outputs": {
+                    "before_tiff": "_1464043_before.tif",
+                    "after_tiff": "_1464043_after.tif",
+                    "after_jpeg": "_1464043_after.jpg"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        println!(
+            "[Phase C] positive preprocess report: {}",
+            report_path.display()
+        );
     }
 }
