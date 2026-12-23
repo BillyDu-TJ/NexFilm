@@ -25,6 +25,99 @@
         const turns = Math.trunc(Number(value) || 0);
         return ((turns % 4) + 4) % 4;
     };
+    const currentSafeInset = () => clamp(
+        Number(document.getElementById('strip-safe-inset')?.value || 0.015) || 0,
+        0,
+        0.12
+    );
+    function updateRangeFill(input, rawValue) {
+        if (!input?.style) return;
+        const fallbackMin = input.id === 'strip-frame-angle' ? -8 : 0;
+        const fallbackMax = input.id === 'strip-frame-angle'
+            ? 8
+            : input.id === 'strip-safe-inset'
+                ? 0.12
+                : 100;
+        const hasMin = input.min !== undefined && input.min !== null && input.min !== '';
+        const hasMax = input.max !== undefined && input.max !== null && input.max !== '';
+        const minimum = hasMin ? Number(input.min) : fallbackMin;
+        const maximum = hasMax ? Number(input.max) : fallbackMax;
+        const value = Number(rawValue ?? input.value);
+        if (!Number.isFinite(minimum) || !Number.isFinite(maximum)
+            || maximum <= minimum || !Number.isFinite(value)) {
+            return;
+        }
+        const percent = `${clamp((value - minimum) / (maximum - minimum) * 100, 0, 100)}%`;
+        if (typeof input.style.setProperty === 'function') {
+            input.style.setProperty('--val', percent);
+        } else {
+            input.style['--val'] = percent;
+        }
+    }
+    function initializeBaseRegions(frames, inset) {
+        const safeInset = clamp(Number(inset) || 0, 0, 0.12);
+        const scale = Math.max(0.05, 1 - 2 * safeInset);
+        for (const frame of frames || []) {
+            const width = Math.max(1e-6, Number(frame.width) || 0);
+            const height = Math.max(1e-6, Number(frame.height) || 0);
+            frame.base_region = {
+                cx: (Number(frame.x) || 0) + width / 2,
+                cy: (Number(frame.y) || 0) + height / 2,
+                width: width / scale,
+                height: height / scale,
+            };
+        }
+    }
+    function syncFrameBaseRegion(frame, inset) {
+        if (!frame) return;
+        const safeInset = clamp(Number(inset) || 0, 0, 0.12);
+        const scale = Math.max(0.05, 1 - 2 * safeInset);
+        const width = Math.max(1e-6, Number(frame.width) || 0);
+        const height = Math.max(1e-6, Number(frame.height) || 0);
+        frame.base_region = {
+            cx: (Number(frame.x) || 0) + width / 2,
+            cy: (Number(frame.y) || 0) + height / 2,
+            width: width / scale,
+            height: height / scale,
+        };
+    }
+    function applySafeInsetToFrame(frame, inset) {
+        if (!frame) return;
+        if (!frame.base_region) {
+            syncFrameBaseRegion(frame, inset);
+            return;
+        }
+        const safeInset = clamp(Number(inset) || 0, 0, 0.12);
+        const scale = Math.max(0.05, 1 - 2 * safeInset);
+        const width = clamp(frame.base_region.width * scale, 0.02, 1);
+        const height = clamp(frame.base_region.height * scale, 0.02, 1);
+        frame.width = width;
+        frame.height = height;
+        frame.x = clamp(frame.base_region.cx - width / 2, 0, Math.max(0, 1 - width));
+        frame.y = clamp(frame.base_region.cy - height / 2, 0, Math.max(0, 1 - height));
+    }
+    function applySafeInset(inset) {
+        const strip = activeStrip();
+        if (!strip) return;
+        const safeInset = clamp(Number(inset) || 0, 0, 0.12);
+        for (const frame of strip.frames || []) {
+            applySafeInsetToFrame(frame, safeInset);
+        }
+    }
+    function canvasPalette() {
+        const dark = document.body?.dataset?.theme === 'dark';
+        return {
+            selectedStroke: '#f4c95d',
+            selectedFill: 'rgba(244,201,93,.12)',
+            unselectedStroke: dark ? '#4893dd' : '#0a5aa8',
+            unselectedFill: dark ? 'rgba(72,147,221,.08)' : 'rgba(10,90,168,.06)',
+            selectedBadge: '#f4c95d',
+            selectedBadgeText: '#2b2108',
+            unselectedBadge: dark ? '#4893dd' : '#0a5aa8',
+            unselectedBadgeText: '#f8fbff',
+            topEdge: '#ffad4d',
+        };
+    }
     const ORIENTATION_TOP_EDGES = ['top', 'left', 'bottom', 'right'];
     const ORIENTATION_STATES = [
         { topEdge: 'top', badge: '', stateKey: 'strip.orientation0' },
@@ -192,10 +285,11 @@
             }
         }
         const next = [];
+        const safeInset = currentSafeInset();
         for (const entry of parents.values()) {
             const detection = await invoke('detect_strip_frames', {
                 frameId: entry.parentId,
-                safeInset: Number(document.getElementById('strip-safe-inset')?.value || 0.015),
+                safeInset,
                 useExisting: entry.useExisting,
             });
             let preview = '';
@@ -204,17 +298,19 @@
             } catch (error) {
                 console.debug('strip preview unavailable', error);
             }
+            const frames = (detection.frames || []).map((frame, index) => ({
+                ...frame,
+                frame_index: frame.frame_index || index + 1,
+                rotate_90_count: normalizeQuarterTurns(frame.rotate_90_count),
+            }));
+            initializeBaseRegions(frames, safeInset);
             next.push({
                 ...detection,
                 item: entry.item,
                 rollId: detection.roll_id,
                 preview,
                 image: null,
-                frames: (detection.frames || []).map((frame, index) => ({
-                    ...frame,
-                    frame_index: frame.frame_index || index + 1,
-                    rotate_90_count: normalizeQuarterTurns(frame.rotate_90_count),
-                })),
+                frames,
             });
         }
         strips = next;
@@ -293,6 +389,7 @@
         if (angle) angle.value = String(frame?.angle_degrees || 0);
         const angleValue = document.getElementById('strip-frame-angle-value');
         if (angleValue) angleValue.textContent = `${Number(frame?.angle_degrees || 0).toFixed(1)}°`;
+        updateRangeFill(angle, Number(frame?.angle_degrees || 0));
         for (const id of ['btn-strip-rotate-ccw', 'btn-strip-rotate-cw', 'btn-strip-apply-orientation']) {
             const button = document.getElementById(id);
             if (button) button.disabled = !frame;
@@ -317,8 +414,9 @@
         }
         const safeInset = document.getElementById('strip-safe-inset');
         const safeInsetValue = document.getElementById('strip-safe-inset-value');
-        if (safeInset && safeInsetValue) {
-            safeInsetValue.textContent = Number(safeInset.value || 0).toFixed(3);
+        if (safeInset) updateRangeFill(safeInset, Number(safeInset.value || 0));
+        if (safeInsetValue) {
+            safeInsetValue.textContent = Number(safeInset?.value || 0).toFixed(3);
         }
         const empty = document.getElementById('strip-workbench-empty');
         if (empty) empty.hidden = Boolean(activeStrip()?.image);
@@ -453,8 +551,8 @@
         previewCtx.restore?.();
     }
 
-    function draw() {
-        drawSelectedFramePreview();
+    function draw(renderPreview = true) {
+        if (renderPreview !== false) drawSelectedFramePreview();
         if (!ctx || !canvas) return;
         const size = canvasSize();
         ctx.clearRect(0, 0, size.width, size.height);
@@ -464,38 +562,50 @@
         if (strip.image) {
             ctx.drawImage(strip.image, layout.left, layout.top, layout.width, layout.height);
         }
+        const palette = canvasPalette();
         strip.frames.forEach((frame, index) => {
             const rect = frameCanvasRect(frame, layout);
+            const selected = index === selectedFrame;
             ctx.save();
             ctx.translate(rect.centerX, rect.centerY);
             ctx.rotate((frame.angle_degrees || 0) * Math.PI / 180);
-            ctx.lineWidth = index === selectedFrame ? 2.5 : 1.5;
-            ctx.strokeStyle = index === selectedFrame ? '#f4d35e' : '#6fd3ff';
-            ctx.fillStyle = index === selectedFrame ? 'rgba(244,211,94,.12)' : 'rgba(111,211,255,.06)';
+            ctx.lineWidth = selected ? 2.5 : 1.5;
+            ctx.strokeStyle = selected ? palette.selectedStroke : palette.unselectedStroke;
+            ctx.fillStyle = selected ? palette.selectedFill : palette.unselectedFill;
             ctx.fillRect(-rect.width / 2, -rect.height / 2, rect.width, rect.height);
             ctx.strokeRect(-rect.width / 2, -rect.height / 2, rect.width, rect.height);
             const orientation = getFrameOrientation(frame);
             const halfWidth = rect.width / 2;
             const halfHeight = rect.height / 2;
-            const selected = index === selectedFrame;
             const frameNumber = frame.frame_index || index + 1;
             const label = `#${frameNumber}`;
-            if (orientation.turns === 0) {
-                ctx.fillStyle = selected ? '#f4d35e' : '#6fd3ff';
-                ctx.font = '700 12px system-ui, sans-serif';
-                ctx.fillText(label, -halfWidth + 7, -halfHeight + 16);
-            } else {
-                const badgeLabel = `${label} ${orientation.badge}`;
-                ctx.font = '700 11px system-ui, sans-serif';
-                const badgeWidth = Math.max(34, measureCanvasText(ctx, badgeLabel) + 14);
-                const badgeHeight = 18;
-                const badgeLeft = -halfWidth + 5;
-                const badgeTop = -halfHeight + 5;
-                ctx.fillStyle = 'rgba(12,14,18,.78)';
-                fillCanvasPill(ctx, badgeLeft, badgeTop, badgeWidth, badgeHeight);
-                ctx.fillStyle = selected ? '#ffd166' : '#ffb86b';
-                ctx.fillText(badgeLabel, badgeLeft + 7, badgeTop + 13);
-            }
+            const badgeLabel = orientation.turns === 0
+                ? label
+                : `${label} ${orientation.badge}`;
+            ctx.font = orientation.turns === 0
+                ? '700 11px system-ui, sans-serif'
+                : '700 10px system-ui, sans-serif';
+            const badgeWidth = Math.max(
+                orientation.turns === 0 ? 26 : 38,
+                measureCanvasText(ctx, badgeLabel) + 12
+            );
+            const badgeHeight = 18;
+            const badgeLeft = -halfWidth + 5;
+            const badgeTop = -halfHeight + 5;
+            ctx.fillStyle = selected ? palette.selectedBadge : palette.unselectedBadge;
+            fillCanvasPill(ctx, badgeLeft, badgeTop, badgeWidth, badgeHeight);
+            ctx.fillStyle = selected
+                ? palette.selectedBadgeText
+                : palette.unselectedBadgeText;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(
+                badgeLabel,
+                badgeLeft + badgeWidth / 2,
+                badgeTop + badgeHeight / 2 + 0.5
+            );
+            ctx.textAlign = 'start';
+            ctx.textBaseline = 'alphabetic';
             if (selected
                 && orientation.turns !== 0
                 && typeof ctx.beginPath === 'function'
@@ -503,8 +613,8 @@
                 && typeof ctx.lineTo === 'function'
                 && typeof ctx.stroke === 'function'
                 && typeof ctx.fill === 'function') {
-                ctx.strokeStyle = '#ff9f43';
-                ctx.fillStyle = '#ff9f43';
+                ctx.strokeStyle = palette.topEdge;
+                ctx.fillStyle = palette.topEdge;
                 ctx.lineWidth = 3.5;
                 ctx.beginPath();
                 if (orientation.topEdge === 'top') {
@@ -552,7 +662,7 @@
                     topLabelWidth,
                     topLabelHeight
                 );
-                ctx.fillStyle = '#ff9f43';
+                ctx.fillStyle = palette.topEdge;
                 ctx.textAlign = 'center';
                 ctx.textBaseline = 'middle';
                 ctx.fillText(topText, topLabelX, topLabelY + 0.5);
@@ -654,6 +764,7 @@
         if (!drag.edge) {
             frame.x = clamp(start.x + dx / imageWidth, 0, 1 - frame.width);
             frame.y = clamp(start.y + dy / imageHeight, 0, 1 - frame.height);
+            syncFrameBaseRegion(frame, currentSafeInset());
             draw();
             return;
         }
@@ -685,6 +796,7 @@
         frame.height = constrained.height;
         frame.x = constrained.x;
         frame.y = constrained.y;
+        syncFrameBaseRegion(frame, currentSafeInset());
         draw();
     }
 
@@ -709,11 +821,13 @@
             previous,
             angle: Number(document.getElementById('strip-frame-angle')?.value || 0),
         });
-        strip.frames.push({
+        const addedFrame = {
             ...box,
             frame_index: strip.frames.length + 1,
             rotate_90_count: 0,
-        });
+        };
+        syncFrameBaseRegion(addedFrame, currentSafeInset());
+        strip.frames.push(addedFrame);
         selectedFrame = strip.frames.length - 1;
         syncControls();
         draw();
@@ -753,11 +867,13 @@
                 useExisting: false,
                 frameAspect: Number.isFinite(aspectValue) && aspectValue > 0 ? aspectValue : undefined,
             });
+            const safeInset = currentSafeInset();
             strip.frames = detection.frames.map((frame, index) => ({
                 ...frame,
                 frame_index: index + 1,
                 rotate_90_count: normalizeQuarterTurns(frame.rotate_90_count),
             }));
+            initializeBaseRegions(strip.frames, safeInset);
             selectedFrame = strip.frames.length ? 0 : -1;
             syncControls();
             draw();
@@ -978,12 +1094,17 @@
         document.getElementById('btn-strip-clear-frames')?.addEventListener('click', clearFrames);
         document.getElementById('btn-strip-confirm')?.addEventListener('click', confirmSplit);
         document.getElementById('btn-strip-restore')?.addEventListener('click', restoreOriginal);
-        document.getElementById('strip-frame-angle')?.addEventListener('input', (event) => {
+        const angleInput = document.getElementById('strip-frame-angle');
+        const safeInsetInput = document.getElementById('strip-safe-inset');
+        updateRangeFill(angleInput, Number(angleInput?.value || 0));
+        updateRangeFill(safeInsetInput, Number(safeInsetInput?.value || 0.015));
+        angleInput?.addEventListener('input', (event) => {
             const value = Number(event.target.value || 0);
             const frame = selectedRegion();
             if (frame) frame.angle_degrees = value;
             const label = document.getElementById('strip-frame-angle-value');
             if (label) label.textContent = `${value.toFixed(1)}°`;
+            updateRangeFill(event.target, value);
             draw();
         });
         const rotateSelectedFrame = (delta) => {
@@ -1021,10 +1142,14 @@
             syncControls();
             draw();
         });
-        document.getElementById('strip-safe-inset')?.addEventListener('input', (event) => {
-            const value = Number(event.target.value || 0);
+        safeInsetInput?.addEventListener('input', (event) => {
+            const value = clamp(Number(event.target.value || 0) || 0, 0, 0.12);
             const label = document.getElementById('strip-safe-inset-value');
             if (label) label.textContent = value.toFixed(3);
+            updateRangeFill(event.target, value);
+            applySafeInset(value);
+            draw(false);
+            drawSelectedFramePreview();
         });
         document.getElementById('strip-frame-aspect')?.addEventListener('change', () => {
             void detectActive();

@@ -420,9 +420,112 @@ fn refine_with_dynamic_programming(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn trim_rebate_band(
+    lane: (usize, usize),
+    from_low: bool,
+    max_trim: usize,
+    row_mean: &[f32],
+    row_std: &[f32],
+    row_p10: &[f32],
+    row_median: &[f32],
+    row_p60: &[f32],
+    row_p95: &[f32],
+    row_dark_ratio: &[f32],
+) -> (usize, usize) {
+    let lane_h = lane.1.saturating_sub(lane.0);
+    if lane_h < 8 || max_trim < 2 {
+        return lane;
+    }
+    let minimum_remaining = ((lane_h as f32 * 0.60).round() as usize).max(4);
+    let limit = max_trim.min(lane_h.saturating_sub(minimum_remaining));
+    if limit < 2 {
+        return lane;
+    }
+    let index_at = |depth: usize| -> usize {
+        if from_low {
+            lane.0 + depth
+        } else {
+            lane.1 - 1 - depth
+        }
+    };
+    let evidence = |index: usize| -> bool {
+        let median = row_median[index];
+        let spread = median - row_p10[index];
+        let highlight = row_p95[index] - median;
+        (row_dark_ratio[index] >= 0.65
+            && median < 0.14
+            && row_p60[index] < 0.18
+            && row_p95[index] < 0.85)
+            || (median >= 0.10
+                && row_p60[index] >= 0.10
+                && row_p60[index] < 0.27
+                && highlight > 0.18
+                && highlight > 7.0 * spread.max(0.015))
+    };
+
+    // Edge markings can sit a few rows inside the light-table boundary, so
+    // allow a short leading base strip before requiring text/dark evidence.
+    let leading_limit = ((lane_h as f32 * 0.08).round() as usize)
+        .max(3)
+        .min(limit - 1);
+    let search_start = ((lane_h as f32 * 0.01).round() as usize)
+        .max(4)
+        .min(limit - 1);
+    let Some(first_evidence) =
+        (search_start..=leading_limit).find(|depth| evidence(index_at(*depth)))
+    else {
+        return lane;
+    };
+    let internal_gap = ((lane_h as f32 * 0.02).round() as usize).max(2);
+    let mut last_evidence = first_evidence;
+    let mut evidence_count = 0usize;
+    let mut gap = 0usize;
+    let mut depth = first_evidence;
+    while depth < limit {
+        if evidence(index_at(depth)) {
+            last_evidence = depth;
+            evidence_count += 1;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > internal_gap {
+                break;
+            }
+        }
+        depth += 1;
+    }
+    if evidence_count < 2 {
+        return lane;
+    }
+
+    // Some rebates keep a dark base strip between the edge text and the gate.
+    // Cross that strip only at a real inward step into picture content.
+    let tail_limit = ((lane_h as f32 * 0.04).round() as usize).max(3);
+    let tail_end = (last_evidence + tail_limit).min(limit - 1);
+    let mut boundary = last_evidence + 1;
+    for candidate in (last_evidence + 1)..=tail_end {
+        let inner = index_at(candidate);
+        let outer = index_at(candidate - 1);
+        let enters_picture = row_p95[inner] - row_p95[outer] > 0.10
+            || row_mean[inner] - row_mean[outer] > 0.035
+            || row_std[inner] - row_std[outer] > 0.05;
+        if enters_picture {
+            boundary = candidate;
+            break;
+        }
+    }
+    boundary = boundary.min(limit);
+    if from_low {
+        (lane.0 + boundary, lane.1)
+    } else {
+        (lane.0, lane.1 - boundary)
+    }
+}
+
 /// Stage 1: detect one or more strip picture lanes along the perpendicular axis
 /// before running frame segmentation, excluding black scanner dividers,
-/// bright light-table bands, and thin dark text rebates.
+/// bright light-table bands, and dark text rebates.
 fn detect_perpendicular_lanes(gray: &GrayImage, horizontal: bool) -> (Vec<(usize, usize)>, bool) {
     let (width, height) = gray.dimensions();
     let (axis_len, perp_len) = if horizontal {
@@ -434,25 +537,51 @@ fn detect_perpendicular_lanes(gray: &GrayImage, horizontal: bool) -> (Vec<(usize
         return (Vec::new(), false);
     }
     let stride = (axis_len / 720).max(1);
+    let sampled_axes = (0..axis_len).step_by(stride).collect::<Vec<_>>();
     let mut row_mean = vec![0.0f32; perp_len];
     let mut row_std = vec![0.0f32; perp_len];
-    let sample_count = (0..axis_len).step_by(stride).count().max(1) as f32;
+    let mut row_p10 = vec![0.0f32; perp_len];
+    let mut row_median = vec![0.0f32; perp_len];
+    let mut row_p60 = vec![0.0f32; perp_len];
+    let mut row_p95 = vec![0.0f32; perp_len];
+    let mut row_dark_ratio = vec![0.0f32; perp_len];
+    let sample_count = sampled_axes.len().max(1) as f32;
     for perp in 0..perp_len {
         let mut sum = 0.0f32;
         let mut sum_sq = 0.0f32;
-        for axis in (0..axis_len).step_by(stride) {
+        let mut values = Vec::with_capacity(sampled_axes.len());
+        let mut dark_count = 0usize;
+        for &axis in &sampled_axes {
             let (x, y) = if horizontal {
                 (axis as u32, perp as u32)
             } else {
                 (perp as u32, axis as u32)
             };
             let value = gray.get_pixel(x, y).0[0] as f32 / 255.0;
+            values.push(value);
+            if value < 0.14 {
+                dark_count += 1;
+            }
             sum += value;
             sum_sq += value * value;
         }
         let mean = sum / sample_count;
         row_mean[perp] = mean;
         row_std[perp] = (sum_sq / sample_count - mean * mean).max(0.0).sqrt();
+        row_dark_ratio[perp] = dark_count as f32 / sample_count;
+        values.sort_unstable_by(|left, right| left.total_cmp(right));
+        let sorted_percentile = |percentile: f32| -> f32 {
+            if values.is_empty() {
+                0.0
+            } else {
+                let index = ((values.len() - 1) as f32 * percentile).round() as usize;
+                values[index.min(values.len() - 1)]
+            }
+        };
+        row_p10[perp] = sorted_percentile(0.10);
+        row_median[perp] = sorted_percentile(0.50);
+        row_p60[perp] = sorted_percentile(0.60);
+        row_p95[perp] = sorted_percentile(0.95);
     }
     let radius = (perp_len / 150).max(1);
     let s_mean = smooth(&row_mean, radius);
@@ -524,35 +653,84 @@ fn detect_perpendicular_lanes(gray: &GrayImage, horizontal: bool) -> (Vec<(usize
         return (Vec::new(), has_backlight);
     }
 
-    // When bright light-table bands flank the strip, tighten past thin dark
-    // text rebates directly adjacent to the backlight.
+    // When bright light-table bands or black scan borders flank the strip,
+    // tighten past dark/text rebates. Sparse bright lettering raises row_std,
+    // so trim decisions use robust row percentiles and the dark-pixel share.
     if has_backlight {
         let search_out = (perp_len as f32 * 0.10).round().max(1.0) as usize;
-        let max_trim = (perp_len as f32 * 0.06).round().max(1.0) as usize;
         for lane in &mut lanes {
+            let lane_h = lane.1.saturating_sub(lane.0);
+            let max_trim = ((lane_h as f32 * 0.14).round() as usize).max(2);
             let low_backlight =
                 (lane.0.saturating_sub(search_out)..lane.0).any(|pos| is_backlight[pos]);
-            if low_backlight {
-                let mut trimmed = 0usize;
-                while lane.0 + 4 < lane.1
-                    && trimmed < max_trim
-                    && (row_mean[lane.0] < 0.24 || row_std[lane.0] < peak_std * 0.45)
-                {
-                    lane.0 += 1;
-                    trimmed += 1;
-                }
+            let low_black = (lane.0.saturating_sub(3)..lane.0).any(|pos| is_black[pos]);
+            if low_backlight || low_black {
+                *lane = trim_rebate_band(
+                    *lane,
+                    true,
+                    max_trim,
+                    &row_mean,
+                    &row_std,
+                    &row_p10,
+                    &row_median,
+                    &row_p60,
+                    &row_p95,
+                    &row_dark_ratio,
+                );
             }
             let high_backlight =
                 (lane.1..(lane.1 + search_out).min(perp_len)).any(|pos| is_backlight[pos]);
-            if high_backlight {
-                let mut trimmed = 0usize;
-                while lane.1 > lane.0 + 4
-                    && trimmed < max_trim
-                    && (row_mean[lane.1 - 1] < 0.24 || row_std[lane.1 - 1] < peak_std * 0.45)
-                {
-                    lane.1 -= 1;
-                    trimmed += 1;
-                }
+            let high_black = (lane.1..(lane.1 + 3).min(perp_len)).any(|pos| is_black[pos]);
+            if high_backlight || high_black {
+                *lane = trim_rebate_band(
+                    *lane,
+                    false,
+                    max_trim,
+                    &row_mean,
+                    &row_std,
+                    &row_p10,
+                    &row_median,
+                    &row_p60,
+                    &row_p95,
+                    &row_dark_ratio,
+                );
+            }
+        }
+        lanes.retain(|(lo, hi)| hi > lo && hi - lo >= min_lane);
+    }
+
+    if !has_backlight && !lanes.is_empty() {
+        let max_trim = (perp_len as f32 * 0.06).round().max(2.0) as usize;
+        for lane in &mut lanes {
+            let low_black = (lane.0.saturating_sub(3)..lane.0).any(|pos| is_black[pos]);
+            if low_black {
+                *lane = trim_rebate_band(
+                    *lane,
+                    true,
+                    max_trim,
+                    &row_mean,
+                    &row_std,
+                    &row_p10,
+                    &row_median,
+                    &row_p60,
+                    &row_p95,
+                    &row_dark_ratio,
+                );
+            }
+            let high_black = (lane.1..(lane.1 + 3).min(perp_len)).any(|pos| is_black[pos]);
+            if high_black {
+                *lane = trim_rebate_band(
+                    *lane,
+                    false,
+                    max_trim,
+                    &row_mean,
+                    &row_std,
+                    &row_p10,
+                    &row_median,
+                    &row_p60,
+                    &row_p95,
+                    &row_dark_ratio,
+                );
             }
         }
         lanes.retain(|(lo, hi)| hi > lo && hi - lo >= min_lane);
@@ -612,16 +790,237 @@ fn lane_prior_ratio(
     base_ratio
 }
 
+fn trim_outer_frame_borders(
+    frames: &mut [(usize, usize)],
+    lane_h: usize,
+    col_mean: &[f32],
+    col_std: &[f32],
+    col_dark_ratio: &[f32],
+    col_shadow_ratio: &[f32],
+) {
+    if frames.len() < 2 {
+        return;
+    }
+    let max_scan = ((lane_h as f32 * 0.10).round() as usize).max(2);
+    let transition_lookahead = ((lane_h as f32 * 0.02).round() as usize).max(6);
+
+    let (start, end) = frames[0];
+    let max_first = max_scan.min((end.saturating_sub(start)) / 3).max(1);
+    let mut new_start = start;
+    let mut scanned = 0usize;
+    while new_start + 4 < end && scanned < max_first {
+        let is_left_border = |index: usize| -> bool {
+            col_mean[index] > 0.65
+                || (col_shadow_ratio[index] >= 0.75
+                    && col_std[index] < 0.04
+                    && col_mean[index] < 0.24)
+        };
+        let bright_border = col_mean[new_start] > 0.65;
+        let dark_border = col_shadow_ratio[new_start] >= 0.75
+            && col_std[new_start] < 0.04
+            && col_mean[new_start] < 0.24;
+        if !(bright_border || dark_border) {
+            // A slight rotation mixes the outer frame edge with fill pixels.
+            // Skip those transition columns only when a real border follows.
+            let transition_to_border = (1..=transition_lookahead).any(|offset| {
+                let candidate = new_start + offset;
+                candidate < end && is_left_border(candidate)
+            });
+            if !transition_to_border {
+                break;
+            }
+        }
+        new_start += 1;
+        scanned += 1;
+    }
+    if new_start > start {
+        let picture_like = col_shadow_ratio[new_start] < 0.60
+            || col_std[new_start] > 0.06
+            || col_mean[new_start] > 0.30;
+        if picture_like {
+            frames[0].0 = new_start;
+        }
+    }
+
+    let last = frames.len() - 1;
+    let (start, end) = frames[last];
+    let max_last = max_scan.min((end.saturating_sub(start)) / 3).max(1);
+    let mut new_end = end;
+    let mut scanned = 0usize;
+    while new_end > start + 4 && scanned < max_last {
+        let is_right_border = |index: usize| -> bool {
+            col_mean[index] > 0.65
+                || (col_dark_ratio[index] > 0.60 && col_mean[index] < 0.12 && col_std[index] < 0.02)
+        };
+        let index = new_end - 1;
+        let bright_border = col_mean[index] > 0.65;
+        let dark_border =
+            col_dark_ratio[index] > 0.60 && col_mean[index] < 0.12 && col_std[index] < 0.02;
+        if !(bright_border || dark_border) {
+            let transition_to_border = (1..=transition_lookahead)
+                .any(|offset| new_end > start + offset && is_right_border(new_end - 1 - offset));
+            if !transition_to_border {
+                break;
+            }
+        }
+        new_end -= 1;
+        scanned += 1;
+    }
+    if new_end < end {
+        let picture_index = new_end.saturating_sub(1).max(start);
+        let picture_like = col_mean[picture_index] > 0.09
+            || col_dark_ratio[picture_index] < 0.75
+            || col_std[picture_index] > 0.035;
+        if picture_like {
+            frames[last].1 = new_end;
+        }
+    }
+}
+
+fn balance_lane_frame_widths(
+    frames: &mut [(usize, usize)],
+    axis_len: usize,
+    col_mean: &[f32],
+    col_std: &[f32],
+    col_shadow_ratio: &[f32],
+) {
+    if frames.len() < 2 {
+        return;
+    }
+    frames.sort_by_key(|frame| frame.0);
+    let widths = frames
+        .iter()
+        .map(|(start, end)| end.saturating_sub(*start) as f32)
+        .collect::<Vec<_>>();
+    let median_w = percentile(&widths, 0.50);
+    if median_w < 8.0 {
+        return;
+    }
+    let minimum_full_width = median_w * 0.94;
+    let target_width = median_w.round() as usize;
+    let edge_strength = |position: usize| -> f32 {
+        if position == 0 || position >= axis_len {
+            return f32::INFINITY;
+        }
+        let outside = position - 1;
+        let inside = position;
+        (col_mean[inside] - col_mean[outside]).abs()
+            + 2.0 * (col_std[inside] - col_std[outside]).abs()
+            + 0.5 * (col_shadow_ratio[inside] - col_shadow_ratio[outside]).abs()
+    };
+
+    for index in 0..frames.len() {
+        let (start, end) = frames[index];
+        let width = end.saturating_sub(start);
+        if width as f32 >= minimum_full_width {
+            continue;
+        }
+        let mut deficit = target_width.saturating_sub(width);
+        if deficit == 0 {
+            continue;
+        }
+        let min_start = if index == 0 {
+            0
+        } else {
+            frames[index - 1].1.saturating_add(1)
+        };
+        let max_end = if index + 1 == frames.len() {
+            axis_len
+        } else {
+            frames[index + 1].0.saturating_sub(1)
+        };
+        let mut left_room = start.saturating_sub(min_start);
+        let mut right_room = max_end.saturating_sub(end);
+
+        if index == 0 && left_room > 0 {
+            // Do not grow through a real backlight or near-black outer border.
+            let mut allowed = 0usize;
+            while allowed < left_room {
+                let column = start - 1 - allowed;
+                let hard_border = col_mean[column] > 0.65
+                    || (col_mean[column] < 0.05
+                        && col_shadow_ratio[column] > 0.90
+                        && col_std[column] < 0.02);
+                if hard_border {
+                    break;
+                }
+                allowed += 1;
+            }
+            left_room = allowed;
+        }
+        if index + 1 == frames.len() && right_room > 0 {
+            let mut allowed = 0usize;
+            while allowed < right_room {
+                let column = end + allowed;
+                let hard_border = col_mean[column] > 0.65
+                    || (col_mean[column] < 0.05
+                        && col_shadow_ratio[column] > 0.90
+                        && col_std[column] < 0.02);
+                if hard_border {
+                    break;
+                }
+                allowed += 1;
+            }
+            right_room = allowed;
+        }
+        if left_room == 0 && right_room == 0 {
+            continue;
+        }
+
+        let prefer_left = if index == 0 {
+            true
+        } else if index + 1 == frames.len() {
+            false
+        } else {
+            edge_strength(start) <= edge_strength(end)
+        };
+        let mut expand_left = |frames: &mut [(usize, usize)], deficit: &mut usize| {
+            let amount = (*deficit).min(left_room);
+            if amount > 0 {
+                frames[index].0 -= amount;
+                *deficit -= amount;
+                left_room -= amount;
+            }
+        };
+        let mut expand_right = |frames: &mut [(usize, usize)], deficit: &mut usize| {
+            let amount = (*deficit).min(right_room);
+            if amount > 0 {
+                frames[index].1 += amount;
+                *deficit -= amount;
+                right_room -= amount;
+            }
+        };
+        if prefer_left {
+            expand_left(frames, &mut deficit);
+            expand_right(frames, &mut deficit);
+        } else {
+            expand_right(frames, &mut deficit);
+            expand_left(frames, &mut deficit);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct LaneFrameDetection {
+    frames: Vec<(usize, usize)>,
+    found_multi_frame_gap: bool,
+    min_div: f32,
+    mean_div: f32,
+    width_cv: f32,
+    mean_gap_width: f32,
+}
+
 /// Stage 2: segment one detected picture lane along the strip axis using a
 /// periodic gap comb search (matching clear film-base or dark divider gaps)
 /// with signed net-gain DP as fallback when inter-frame gaps lack clear contrast.
-fn detect_frames_in_lane(
+fn detect_frames_in_lane_evidence(
     gray: &GrayImage,
     horizontal: bool,
     lane_low: usize,
     lane_high: usize,
     prior_ratio: f32,
-) -> Vec<(usize, usize)> {
+    allow_fallback: bool,
+) -> LaneFrameDetection {
     let (width, height) = gray.dimensions();
     let (axis_len, perp_len) = if horizontal {
         (width as usize, height as usize)
@@ -632,7 +1031,7 @@ fn detect_frames_in_lane(
     let hi = lane_high.min(perp_len).max(lo + 1);
     let lane_h = hi - lo;
     if axis_len < 8 || lane_h < 2 {
-        return Vec::new();
+        return LaneFrameDetection::default();
     }
     let margin = ((lane_h as f32 * 0.10).round() as usize).min(lane_h.saturating_sub(1) / 2);
     let sample_lo = lo + margin;
@@ -642,11 +1041,15 @@ fn detect_frames_in_lane(
     let mut col_mean = vec![0.0f32; axis_len];
     let mut col_std = vec![0.0f32; axis_len];
     let mut col_grad = vec![0.0f32; axis_len];
+    let mut col_dark_ratio = vec![0.0f32; axis_len];
+    let mut col_shadow_ratio = vec![0.0f32; axis_len];
     for axis in 0..axis_len {
         let mut sum = 0.0f32;
         let mut sum_sq = 0.0f32;
         let mut grad_sum = 0.0f32;
         let mut previous_value = 0.0f32;
+        let mut dark_count = 0usize;
+        let mut shadow_count = 0usize;
         for (offset, perp) in (sample_lo..sample_hi).enumerate() {
             let (x, y) = if horizontal {
                 (axis as u32, perp as u32)
@@ -654,6 +1057,12 @@ fn detect_frames_in_lane(
                 (perp as u32, axis as u32)
             };
             let value = gray.get_pixel(x, y).0[0] as f32 / 255.0;
+            if value < 0.10 {
+                dark_count += 1;
+            }
+            if value < 0.14 {
+                shadow_count += 1;
+            }
             sum += value;
             sum_sq += value * value;
             if offset > 0 {
@@ -664,6 +1073,8 @@ fn detect_frames_in_lane(
         let mean = sum / sample_count;
         col_mean[axis] = mean;
         col_std[axis] = (sum_sq / sample_count - mean * mean).max(0.0).sqrt();
+        col_dark_ratio[axis] = dark_count as f32 / sample_count;
+        col_shadow_ratio[axis] = shadow_count as f32 / sample_count;
         col_grad[axis] = if sample_hi - sample_lo > 1 {
             grad_sum / (sample_hi - sample_lo - 1) as f32
         } else {
@@ -691,7 +1102,18 @@ fn detect_frames_in_lane(
         let std_low = (1.0 - col_std[axis] / (med_std * 0.70)).clamp(0.0, 1.0);
         let quiet = std_low.max(uniform);
         let bright_extreme = ((col_mean[axis] - bright_base) / 0.08).clamp(0.0, 1.0);
-        let dark_extreme = ((dark_base - col_mean[axis]) / 0.032).clamp(0.0, 1.0);
+        // A dark picture edge can be almost as dim as a film-base gap. Require
+        // a nearly all-dark column, or a very uniform shadow column that is
+        // measurably darker than the image's dark reference.
+        let consistent_dark = col_dark_ratio[axis] >= 0.80
+            || (col_shadow_ratio[axis] >= 0.80
+                && col_mean[axis] <= dark_base - 0.010
+                && col_std[axis] < med_std * 0.55);
+        let dark_extreme = if consistent_dark {
+            ((dark_base - col_mean[axis]) / 0.032).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         raw_gap[axis] = (bright_extreme * quiet).max(dark_extreme * quiet);
     }
     let gap = smooth(&raw_gap, 1);
@@ -708,7 +1130,14 @@ fn detect_frames_in_lane(
     };
     let strip_span = strip_end.saturating_sub(strip_start);
     if strip_span < 4 {
-        return fallback_runs(axis_len, lane_h, prior_ratio);
+        return if allow_fallback {
+            LaneFrameDetection {
+                frames: fallback_runs(axis_len, lane_h, prior_ratio),
+                ..Default::default()
+            }
+        } else {
+            LaneFrameDetection::default()
+        };
     }
 
     let min_ratio = 0.45f32.min(prior_ratio * 0.55);
@@ -716,6 +1145,9 @@ fn detect_frames_in_lane(
     let mut best_score = f32::NEG_INFINITY;
     let mut best_frames: Option<Vec<(usize, usize)>> = None;
     let mut found_multi_frame_gap = false;
+    let mut best_min_div = 0.0f32;
+    let mut best_mean_div = 0.0f32;
+    let mut best_width_cv = 1.0f32;
 
     for count in 1..=MAX_FRAMES_PER_LANE {
         let pitch = strip_span as f32 / count as f32;
@@ -791,7 +1223,7 @@ fn detect_frames_in_lane(
         if score <= best_score {
             continue;
         }
-        let max_step = (pitch * 0.08).round().max(1.0) as usize;
+        let max_step = (pitch * 0.30).round().max(1.0) as usize;
         let mut refined = Vec::with_capacity(count);
         for index in 0..count {
             let mut f0 = pts[index];
@@ -815,16 +1247,67 @@ fn detect_frames_in_lane(
             }
         }
         if refined.len() == count {
+            let refined_widths = refined
+                .iter()
+                .map(|(start, end)| end.saturating_sub(*start) as f32)
+                .collect::<Vec<_>>();
+            let refined_mean = (refined_widths.iter().sum::<f32>()
+                / refined_widths.len().max(1) as f32)
+                .max(1.0e-4);
+            let refined_variance = refined_widths
+                .iter()
+                .map(|width| (width - refined_mean).powi(2))
+                .sum::<f32>()
+                / refined_widths.len().max(1) as f32;
+            let refined_cv = refined_variance.sqrt() / refined_mean;
             found_multi_frame_gap = true;
             best_score = score;
+            best_min_div = min_div;
+            best_mean_div = mean_div;
+            best_width_cv = refined_cv;
             best_frames = Some(refined);
         }
     }
 
     if found_multi_frame_gap {
-        if let Some(frames) = best_frames {
-            return frames;
+        if let Some(mut frames) = best_frames {
+            trim_outer_frame_borders(
+                &mut frames,
+                lane_h,
+                &col_mean,
+                &col_std,
+                &col_dark_ratio,
+                &col_shadow_ratio,
+            );
+            balance_lane_frame_widths(
+                &mut frames,
+                axis_len,
+                &col_mean,
+                &col_std,
+                &col_shadow_ratio,
+            );
+            let final_gaps = frames
+                .windows(2)
+                .map(|pair| pair[1].0.saturating_sub(pair[0].1) as f32)
+                .collect::<Vec<_>>();
+            let mean_gap_width = if final_gaps.is_empty() {
+                0.0
+            } else {
+                final_gaps.iter().sum::<f32>() / final_gaps.len() as f32
+            };
+            return LaneFrameDetection {
+                frames,
+                found_multi_frame_gap: true,
+                min_div: best_min_div,
+                mean_div: best_mean_div,
+                width_cv: best_width_cv,
+                mean_gap_width,
+            };
         }
+    }
+
+    if !allow_fallback {
+        return LaneFrameDetection::default();
     }
 
     let peak_act = percentile(&act, 0.95).max(1.0e-6);
@@ -836,12 +1319,105 @@ fn detect_frames_in_lane(
     let mut detected = refine_with_dynamic_programming(&dp_score, expected, axis_len);
     detected.retain(|(start, end)| end > start && *end <= axis_len);
     if !detected.is_empty() && detected.len() <= MAX_FRAMES_PER_LANE {
-        return detected;
+        return LaneFrameDetection {
+            frames: detected,
+            ..Default::default()
+        };
     }
     if let Some(single) = best_frames {
-        return single;
+        return LaneFrameDetection {
+            frames: single,
+            ..Default::default()
+        };
     }
-    fallback_runs(axis_len, lane_h, prior_ratio)
+    LaneFrameDetection {
+        frames: fallback_runs(axis_len, lane_h, prior_ratio),
+        ..Default::default()
+    }
+}
+
+fn detect_frames_in_lane(
+    gray: &GrayImage,
+    horizontal: bool,
+    lane_low: usize,
+    lane_high: usize,
+    prior_ratio: f32,
+) -> Vec<(usize, usize)> {
+    detect_frames_in_lane_evidence(gray, horizontal, lane_low, lane_high, prior_ratio, true).frames
+}
+
+/// Cheap library-suggestion check for camera-scanned strips whose aspect ratio
+/// is not extreme enough for the dimension-only fast path. This only accepts
+/// clear periodic frame gaps; DP and fallback segmentation are intentionally
+/// excluded so ordinary single-frame photos do not produce false suggestions.
+pub fn looks_like_multi_frame_strip(image: &DynamicImage) -> bool {
+    const SUGGESTION_LONG_EDGE: u32 = 384;
+    let (width, height) = (image.width(), image.height());
+    if width < 24 || height < 24 {
+        return false;
+    }
+    let long_edge = width.max(height);
+    let scaled = if long_edge == SUGGESTION_LONG_EDGE {
+        image.clone()
+    } else {
+        let scale = SUGGESTION_LONG_EDGE as f32 / long_edge as f32;
+        image.resize_exact(
+            (width as f32 * scale).round().max(1.0) as u32,
+            (height as f32 * scale).round().max(1.0) as u32,
+            image::imageops::FilterType::Triangle,
+        )
+    };
+    let gray = scaled.to_luma8();
+    let primary_horizontal = width >= height;
+    for horizontal in [primary_horizontal, !primary_horizontal] {
+        let (gray_width, gray_height) = gray.dimensions();
+        let perp_len = if horizontal {
+            gray_height as usize
+        } else {
+            gray_width as usize
+        };
+        if perp_len < 8 {
+            continue;
+        }
+        let (lanes, has_backlight) = detect_perpendicular_lanes(&gray, horizontal);
+        if lanes.is_empty() {
+            continue;
+        }
+        let multi_lane = lanes.len() >= 2;
+        let mut multi_lane_matches = 0usize;
+        for (lane_low, lane_high) in lanes {
+            let lane_h = lane_high.saturating_sub(lane_low);
+            let lane_ratio = lane_h as f32 / perp_len as f32;
+            let evidence =
+                detect_frames_in_lane_evidence(&gray, horizontal, lane_low, lane_high, 1.0, false);
+            if !evidence.found_multi_frame_gap
+                || evidence.frames.len() < 2
+                || evidence.mean_gap_width < 1.8
+            {
+                continue;
+            }
+            if multi_lane {
+                multi_lane_matches += 1;
+                continue;
+            }
+            let clamped_single_lane = has_backlight || lane_ratio <= 0.72;
+            if clamped_single_lane
+                && evidence.min_div >= 0.42
+                && evidence.mean_div >= 0.52
+                && evidence.width_cv <= 0.16
+            {
+                return true;
+            }
+        }
+        // A bright photo background can split ordinary content into two
+        // pseudo-lanes. In backlit images require both lanes to carry real
+        // periodic gaps; a dark-divider dual-lane scan needs only one.
+        let required_multi_lane_matches = if has_backlight { 2 } else { 1 };
+        if multi_lane && multi_lane_matches >= required_multi_lane_matches {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1026,7 +1602,6 @@ fn detect_strip_frames_with_context(
     } else {
         detected_lanes
     };
-
     let lane_count = lanes.len();
     let mut frames = Vec::new();
     for (lane_lo, lane_hi) in lanes {
@@ -1503,5 +2078,229 @@ mod tests {
             );
             assert!(frame.height >= 0.36 && frame.height <= 0.48, "{frame:?}");
         }
+    }
+
+    #[test]
+    fn looks_like_multi_frame_strip_requires_confident_periodic_gaps() {
+        let mut strip = RgbImage::from_pixel(600, 400, Rgb([2, 2, 2]));
+        for y in [74..94, 288..304] {
+            for x in 0..600 {
+                for row in y.clone() {
+                    strip.put_pixel(x, row, Rgb([248, 248, 248]));
+                }
+            }
+        }
+        for y in 94..288 {
+            for x in 0..600 {
+                strip.put_pixel(x, y, Rgb([28, 28, 28]));
+            }
+        }
+        for &(x0, x1) in &[(10u32, 190u32), (208, 388), (406, 586)] {
+            for y in 104..278 {
+                for x in x0..x1 {
+                    let value = if ((x / 8) + (y / 8)) % 2 == 0 {
+                        180
+                    } else {
+                        75
+                    };
+                    strip.put_pixel(x, y, Rgb([value, value, value]));
+                }
+            }
+        }
+        assert!(looks_like_multi_frame_strip(&DynamicImage::ImageRgb8(
+            strip.clone()
+        )));
+
+        // Same camera-scan framing, but only one picture gate: no suggestion.
+        let mut single_gate = RgbImage::from_pixel(600, 400, Rgb([2, 2, 2]));
+        for y in [74..94, 288..304] {
+            for x in 0..600 {
+                for row in y.clone() {
+                    single_gate.put_pixel(x, row, Rgb([248, 248, 248]));
+                }
+            }
+        }
+        for y in 94..288 {
+            for x in 0..600 {
+                single_gate.put_pixel(x, y, Rgb([28, 28, 28]));
+            }
+        }
+        for y in 104..278 {
+            for x in 30..570 {
+                let value = if ((x / 8) + (y / 8)) % 2 == 0 {
+                    180
+                } else {
+                    75
+                };
+                single_gate.put_pixel(x, y, Rgb([value, value, value]));
+            }
+        }
+        assert!(!looks_like_multi_frame_strip(&DynamicImage::ImageRgb8(
+            single_gate
+        )));
+
+        // A normal single-frame capture with sprocket holes is not a strip.
+        let mut sprocket_photo = RgbImage::from_pixel(600, 400, Rgb([205, 150, 120]));
+        for y in 100..300 {
+            for x in 90..510 {
+                let value = if ((x / 10) + (y / 10)) % 2 == 0 {
+                    130
+                } else {
+                    70
+                };
+                sprocket_photo.put_pixel(x, y, Rgb([value, value, value]));
+            }
+        }
+        for &(y0, y1) in &[(28u32, 62u32), (338, 372)] {
+            for x in (30..570).step_by(70) {
+                for y in y0..y1 {
+                    for px in x..(x + 30).min(600) {
+                        sprocket_photo.put_pixel(px, y, Rgb([250, 250, 250]));
+                    }
+                }
+            }
+        }
+        assert!(!looks_like_multi_frame_strip(&DynamicImage::ImageRgb8(
+            sprocket_photo
+        )));
+    }
+
+    #[test]
+    fn looks_like_multi_frame_strip_accepts_dual_lane_scan() {
+        let (width, height) = (200u32, 720u32);
+        let mut image = RgbImage::from_pixel(width, height, Rgb([0, 0, 0]));
+        let gap_y = 6u32;
+        let frame_h = (height - 7 * gap_y) / 6;
+        for &(x0, x1) in &[(4u32, 84u32), (114u32, 194u32)] {
+            for y in 0..height {
+                for x in x0..x1 {
+                    image.put_pixel(x, y, Rgb([185, 185, 185]));
+                }
+            }
+            for frame in 0..6u32 {
+                let y0 = gap_y + frame * (frame_h + gap_y);
+                for y in y0..(y0 + frame_h).min(height) {
+                    for x in x0..x1 {
+                        let value = if ((x / 5) + (y / 5)) % 2 == 0 {
+                            135
+                        } else {
+                            55
+                        };
+                        image.put_pixel(x, y, Rgb([value, value, value]));
+                    }
+                }
+            }
+        }
+        assert!(looks_like_multi_frame_strip(&DynamicImage::ImageRgb8(
+            image
+        )));
+    }
+
+    #[test]
+    fn text_rebates_and_dark_picture_edges_are_trimmed_without_overcut() {
+        let (width, height) = (600u32, 400u32);
+        let mut image = RgbImage::from_pixel(width, height, Rgb([2, 2, 2]));
+        for y in [74..94, 288..304] {
+            for x in 0..width {
+                for row in y.clone() {
+                    image.put_pixel(x, row, Rgb([248, 248, 248]));
+                }
+            }
+        }
+        for y in 94..288 {
+            for x in 0..width {
+                let text_row = (94..104).contains(&y) || (278..288).contains(&y);
+                let value = if text_row && x % 6 == 0 { 200 } else { 28 };
+                image.put_pixel(x, y, Rgb([value, value, value]));
+            }
+        }
+        let frames_x = [(10u32, 190u32), (208, 388), (406, 586)];
+        for &(x0, x1) in &frames_x {
+            for y in 104..278 {
+                for x in x0..x1 {
+                    let value = if ((x / 8) + (y / 8)) % 2 == 0 {
+                        180
+                    } else {
+                        75
+                    };
+                    image.put_pixel(x, y, Rgb([value, value, value]));
+                }
+            }
+        }
+        // The rightmost gate ends in a dark picture area, not a film-base gap.
+        for y in 104..278 {
+            for x in 560..586 {
+                image.put_pixel(x, y, Rgb([38, 38, 38]));
+            }
+        }
+        let detection = detect_strip_frames_with_format(
+            &DynamicImage::ImageRgb8(image),
+            Some("135"),
+            0.015,
+            0.165,
+            Some(1.5),
+        )
+        .unwrap();
+        assert_eq!(detection.frames.len(), 3, "{detection:?}");
+        let widths = detection
+            .frames
+            .iter()
+            .map(|frame| frame.width)
+            .collect::<Vec<_>>();
+        let max_width = widths.iter().copied().fold(0.0f32, f32::max);
+        let min_width = widths.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(max_width / min_width <= 1.06, "{detection:?}");
+        for frame in &detection.frames {
+            assert!(
+                frame.y >= 0.26 && frame.y + frame.height <= 0.695,
+                "text rebate leaked into the gate: {frame:?}"
+            );
+            assert!(
+                frame.height >= 0.405 && frame.height <= 0.435,
+                "picture gate was over-trimmed: {frame:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn equal_width_check_recovers_a_frame_edge_lost_in_a_dark_gap() {
+        let (width, height) = (420u32, 100u32);
+        let mut image = RgbImage::from_pixel(width, height, Rgb([30, 30, 30]));
+        for &start in &[12u32, 150u32, 288u32] {
+            for y in 0..height {
+                for x in start..start + 120 {
+                    let value = if ((x / 6) + (y / 6)) % 2 == 0 {
+                        210
+                    } else {
+                        95
+                    };
+                    image.put_pixel(x, y, Rgb([value, value, value]));
+                }
+            }
+        }
+        // The second frame starts with a featureless dark picture area that is
+        // almost identical to the film-base gaps on either side.
+        for y in 0..height {
+            for x in 150..174 {
+                image.put_pixel(x, y, Rgb([31, 31, 31]));
+            }
+        }
+        let detection = detect_strip_frames(&DynamicImage::ImageRgb8(image), 1.085, 0.0).unwrap();
+        assert_eq!(detection.frames.len(), 3, "{detection:?}");
+        let widths = detection
+            .frames
+            .iter()
+            .map(|frame| frame.width)
+            .collect::<Vec<_>>();
+        let max_width = widths.iter().copied().fold(0.0f32, f32::max);
+        let min_width = widths.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(
+            max_width / min_width <= 1.05,
+            "equal-width check should restore the dark edge: {detection:?}"
+        );
+        assert!(
+            detection.frames[1].width >= 120.0 / 420.0 * 0.96,
+            "{detection:?}"
+        );
     }
 }

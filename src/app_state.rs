@@ -2074,6 +2074,10 @@ pub struct EngineState {
     /// of the same source file. Only populated when `source_region` is present
     /// and the source cannot use the uncompressed-TIFF ROI streaming fast path.
     pub strip_parent_decode_cache: RwLock<Option<std::sync::Arc<CachedParentDecode>>>,
+    /// Non-extreme-aspect strip candidates keyed by frame id. The stored value
+    /// carries a thumbnail/path fingerprint so reimports self-invalidate even
+    /// if an explicit cache cleanup is missed.
+    pub strip_candidate_cache: dashmap::DashMap<String, (u64, bool)>,
 }
 
 impl EngineState {
@@ -2090,6 +2094,7 @@ impl EngineState {
             proxy_loaded_order: RwLock::new(VecDeque::new()),
             dust_work_proxies: dashmap::DashMap::new(),
             strip_parent_decode_cache: RwLock::new(None),
+            strip_candidate_cache: dashmap::DashMap::new(),
         }
     }
 }

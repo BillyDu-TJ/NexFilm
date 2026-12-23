@@ -631,6 +631,282 @@ async function createOrientationWorkbench() {
     );
 }
 
+async function createSafeInsetWorkbench() {
+    const source = fs.readFileSync(path.join(__dirname, 'strip-workbench.js'), 'utf8');
+    const elements = new Map();
+    const mainDraw = { drawImages: 0 };
+    const previewDraw = { drawImages: 0 };
+    const ctx = {
+        setTransform() {},
+        clearRect() {},
+        drawImage() {
+            mainDraw.drawImages++;
+        },
+        save() {},
+        restore() {},
+        translate() {},
+        rotate() {},
+        fillRect() {},
+        strokeRect() {},
+        fillText() {},
+        beginPath() {},
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        fill() {},
+    };
+    const previewCtx = {
+        setTransform() {},
+        clearRect() {},
+        save() {},
+        restore() {},
+        beginPath() {},
+        rect() {},
+        clip() {},
+        translate() {},
+        scale() {},
+        rotate() {},
+        drawImage() {
+            previewDraw.drawImages++;
+        },
+        strokeRect() {},
+    };
+    const createElement = () => ({
+        style: {},
+        dataset: {},
+        hidden: false,
+        checked: false,
+        value: '',
+        textContent: '',
+        innerHTML: '',
+        disabled: false,
+        classList: { add() {}, remove() {}, toggle() {} },
+        setAttribute() {},
+        addEventListener() {},
+        replaceChildren() {},
+        append() {},
+        appendChild() {},
+        setPointerCapture() {},
+        releasePointerCapture() {},
+    });
+    const getElementById = id => {
+        if (!elements.has(id)) {
+            const element = createElement();
+            element.listeners = {};
+            element.addEventListener = (type, handler) => {
+                (element.listeners[type] ||= []).push(handler);
+            };
+            if (id === 'strip-workbench-canvas') {
+                element.clientWidth = 800;
+                element.clientHeight = 600;
+                element.width = 0;
+                element.height = 0;
+                element.getContext = () => ctx;
+            }
+            if (id === 'strip-frame-preview-canvas') {
+                element.clientWidth = 260;
+                element.clientHeight = 120;
+                element.width = 0;
+                element.height = 0;
+                element.getContext = () => previewCtx;
+            }
+            if (id === 'strip-safe-inset') {
+                element.value = '0.015';
+                element.min = '0';
+                element.max = '0.12';
+            }
+            if (id === 'strip-frame-angle') {
+                element.value = '0';
+                element.min = '-8';
+                element.max = '8';
+            }
+            if (id === 'strip-frame-aspect') element.value = '1.5';
+            elements.set(id, element);
+        }
+        return elements.get(id);
+    };
+    const splitFrames = [];
+    let detectCalls = 0;
+    const invoke = async (command, args) => {
+        if (command === 'detect_strip_frames') {
+            detectCalls++;
+            return {
+                parent_frame_id: args.frameId,
+                roll_id: 'roll-1',
+                file_path: 'strip.tif',
+                axis: 'horizontal',
+                angle_degrees: 0,
+                source_width: 1200,
+                source_height: 600,
+                gate_aspect: 1.5,
+                frames: [
+                    {
+                        x: 0.04,
+                        y: 0.08,
+                        width: 0.42,
+                        height: 0.84,
+                        angle_degrees: 0,
+                        frame_index: 1,
+                        rotate_90_count: 0,
+                    },
+                    {
+                        x: 0.52,
+                        y: 0.08,
+                        width: 0.42,
+                        height: 0.84,
+                        angle_degrees: 0,
+                        frame_index: 2,
+                        rotate_90_count: 0,
+                    },
+                ],
+            };
+        }
+        if (command === 'get_embedded_preview') return 'preview-data';
+        if (command === 'split_strip_frame') {
+            splitFrames.push(...(args.frames || []).map(frame => ({ ...frame })));
+            return [];
+        }
+        return {};
+    };
+    class MockImage {
+        constructor() {
+            this.naturalWidth = 1200;
+            this.naturalHeight = 600;
+        }
+        set src(value) {
+            this._src = value;
+            this.onload?.();
+        }
+        get src() {
+            return this._src || '';
+        }
+    }
+    const window = {
+        __TAURI__: { core: { invoke } },
+        devicePixelRatio: 1,
+        addEventListener() {},
+    };
+    vm.runInNewContext(source, {
+        window,
+        document: { getElementById, createElement },
+        console,
+        Math,
+        Number,
+        String,
+        Array,
+        Set,
+        Map,
+        Image: MockImage,
+        HTMLElement: class {},
+    });
+    const workbench = window.NexFilmStripWorkbench;
+    workbench.init({
+        i18nText: key => key,
+        showToast() {},
+        onChanged: async () => {},
+        getRollCandidateIds: async () => [],
+    });
+    await workbench.open([{ id: 'parent', file_path: 'strip.tif' }]);
+
+    const frames = workbench._test.getActiveFrames();
+    const inset = getElementById('strip-safe-inset');
+    const canvas = getElementById('strip-workbench-canvas');
+    const confirm = getElementById('btn-strip-confirm');
+    const initial = frames.map(frame => ({
+        x: frame.x,
+        y: frame.y,
+        width: frame.width,
+        height: frame.height,
+        cx: frame.x + frame.width / 2,
+        cy: frame.y + frame.height / 2,
+    }));
+    assert.ok(frames.every(frame => frame.base_region), 'each frame stores its un-inset base region');
+    assert.equal(inset.style['--val'], '12.5%', 'safe-inset range initializes its CSS fill safely');
+
+    const mainBefore = mainDraw.drawImages;
+    const previewBefore = previewDraw.drawImages;
+    inset.value = '0.06';
+    inset.listeners.input[0]({ target: inset });
+    const scaleToSixPercent = (1 - 0.12) / (1 - 0.03);
+    frames.forEach((frame, index) => {
+        const before = initial[index];
+        assert.ok(Math.abs(frame.width - before.width * scaleToSixPercent) < 1e-9);
+        assert.ok(Math.abs(frame.height - before.height * scaleToSixPercent) < 1e-9);
+        assert.ok(Math.abs(frame.x + frame.width / 2 - before.cx) < 1e-9);
+        assert.ok(Math.abs(frame.y + frame.height / 2 - before.cy) < 1e-9);
+    });
+    assert.equal(inset.style['--val'], '50%');
+    assert.ok(mainDraw.drawImages > mainBefore, 'dragging the inset redraws the main canvas immediately');
+    assert.ok(previewDraw.drawImages > previewBefore, 'dragging the inset redraws the selected preview immediately');
+
+    const mainAfterFirst = mainDraw.drawImages;
+    const previewAfterFirst = previewDraw.drawImages;
+    inset.value = '0.015';
+    inset.listeners.input[0]({ target: inset });
+    frames.forEach((frame, index) => {
+        const before = initial[index];
+        assert.ok(Math.abs(frame.x - before.x) < 1e-9);
+        assert.ok(Math.abs(frame.y - before.y) < 1e-9);
+        assert.ok(Math.abs(frame.width - before.width) < 1e-9);
+        assert.ok(Math.abs(frame.height - before.height) < 1e-9);
+    });
+    assert.ok(mainDraw.drawImages > mainAfterFirst);
+    assert.ok(previewDraw.drawImages > previewAfterFirst);
+
+    // Drag the first frame 3% of the image width to the right.
+    const layout = { left: 24, top: 112, width: 752, height: 376 };
+    const startX = layout.left + (frames[0].x + frames[0].width / 2) * layout.width;
+    const startY = layout.top + (frames[0].y + frames[0].height / 2) * layout.height;
+    const pointer = {
+        button: 0,
+        pointerId: 1,
+        clientX: startX,
+        clientY: startY,
+        offsetX: startX,
+        offsetY: startY,
+        preventDefault() {},
+    };
+    canvas.listeners.pointerdown[0](pointer);
+    canvas.listeners.pointermove[0]({ ...pointer, clientX: startX + 0.03 * layout.width });
+    canvas.listeners.pointerup[0]({ ...pointer, clientX: startX + 0.03 * layout.width });
+    const moved = {
+        x: frames[0].x,
+        y: frames[0].y,
+        width: frames[0].width,
+        height: frames[0].height,
+        cx: frames[0].x + frames[0].width / 2,
+        cy: frames[0].y + frames[0].height / 2,
+    };
+    assert.ok(Math.abs(moved.x - (initial[0].x + 0.03)) < 1e-6, 'manual drag moves the frame');
+    assert.ok(Math.abs(moved.cx - (initial[0].cx + 0.03)) < 1e-6);
+
+    inset.value = '0.06';
+    inset.listeners.input[0]({ target: inset });
+    assert.ok(Math.abs(frames[0].x + frames[0].width / 2 - moved.cx) < 1e-9);
+    assert.ok(Math.abs(frames[0].y + frames[0].height / 2 - moved.cy) < 1e-9);
+    assert.ok(Math.abs(frames[0].width - moved.width * scaleToSixPercent) < 1e-9);
+    inset.value = '0.015';
+    inset.listeners.input[0]({ target: inset });
+    assert.ok(Math.abs(frames[0].x - moved.x) < 1e-9, 'manual position survives inset round-trip');
+    assert.ok(Math.abs(frames[0].width - moved.width) < 1e-9);
+
+    // Confirm uses the exact previewed regions without forcing a re-detect.
+    inset.value = '0.06';
+    inset.listeners.input[0]({ target: inset });
+    const previewed = frames.map(frame => ({ ...frame }));
+    const detectsBeforeConfirm = detectCalls;
+    await confirm.listeners.click[0]();
+    assert.equal(detectCalls, detectsBeforeConfirm, 'confirming the preview does not re-run detection');
+    assert.equal(splitFrames.length, previewed.length);
+    splitFrames.forEach((frame, index) => {
+        assert.ok(Math.abs(frame.x - previewed[index].x) < 1e-9);
+        assert.ok(Math.abs(frame.y - previewed[index].y) < 1e-9);
+        assert.ok(Math.abs(frame.width - previewed[index].width) < 1e-9);
+        assert.ok(Math.abs(frame.height - previewed[index].height) < 1e-9);
+    });
+}
+
 Promise.all([
     createInteractiveWorkbench('object').run(),
     createInteractiveWorkbench('throw').run(),
@@ -653,6 +929,7 @@ Promise.all([
         'a failed TIFF export must never report success'
     );
     await createOrientationWorkbench();
+    await createSafeInsetWorkbench();
     console.log('strip-workbench helpers verified.');
 }).catch(error => {
     console.error(error);

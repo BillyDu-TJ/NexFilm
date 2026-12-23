@@ -9750,6 +9750,7 @@ async fn import_images_with_guard(
                 state
                     .items
                     .insert(item_id.clone(), Arc::new(RwLock::new(item)));
+                state.strip_candidate_cache.remove(&item_id);
                 if let Ok(mut order) = state.item_order.write() {
                     if !order.contains(&item_id) {
                         order.push(item_id);
@@ -10600,13 +10601,67 @@ pub fn get_strip_candidate_ids(
     roll_id: String,
     state: State<'_, EngineState>,
 ) -> Result<Vec<String>, String> {
+    Ok(strip_candidate_ids_for_state(state.inner(), &roll_id))
+}
+
+fn strip_candidate_ids_for_state(state: &EngineState, roll_id: &str) -> Vec<String> {
     let mut candidates = state
         .items
         .iter()
-        .filter_map(|entry| strip_candidate_id(&read_lock(entry.value()), &roll_id))
+        .filter_map(|entry| {
+            let item = read_lock(entry.value());
+            strip_candidate_id_cached(state, &item, roll_id)
+        })
         .collect::<Vec<_>>();
     candidates.sort();
-    Ok(candidates)
+    candidates
+}
+
+fn clear_strip_candidate_cache_for_frames<'a>(
+    state: &EngineState,
+    frame_ids: impl IntoIterator<Item = &'a str>,
+) {
+    for frame_id in frame_ids {
+        state.strip_candidate_cache.remove(frame_id);
+    }
+}
+
+fn strip_candidate_fingerprint(item: &FilmItem) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    item.file_path.hash(&mut hasher);
+    let encoded = item.embedded_thumbnail_base64.as_bytes();
+    encoded.len().hash(&mut hasher);
+    if encoded.len() <= 192 {
+        encoded.hash(&mut hasher);
+    } else {
+        encoded[..64].hash(&mut hasher);
+        let middle = encoded.len() / 2;
+        encoded[middle - 32..middle + 32].hash(&mut hasher);
+        encoded[encoded.len() - 64..].hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn strip_candidate_id_cached(
+    state: &EngineState,
+    item: &FilmItem,
+    roll_id: &str,
+) -> Option<String> {
+    if item.roll_id != roll_id || !item.in_library || item.params.source_region.is_some() {
+        return None;
+    }
+    let fingerprint = strip_candidate_fingerprint(item);
+    if let Some(entry) = state.strip_candidate_cache.get(&item.id) {
+        if entry.value().0 == fingerprint {
+            return entry.value().1.then(|| item.id.clone());
+        }
+    }
+    let matched = strip_candidate_id(item, roll_id).is_some();
+    state
+        .strip_candidate_cache
+        .insert(item.id.clone(), (fingerprint, matched));
+    matched.then(|| item.id.clone())
 }
 
 fn embedded_thumbnail_dimensions(encoded: &str) -> Option<(u32, u32)> {
@@ -10636,7 +10691,14 @@ fn strip_candidate_id(item: &FilmItem, roll_id: &str) -> Option<String> {
         return None;
     }
     let ratio = width as f32 / height as f32;
-    (ratio >= 2.8 || ratio <= 0.36).then(|| item.id.clone())
+    if ratio >= 2.8 || ratio <= 0.36 {
+        return Some(item.id.clone());
+    }
+    if item.embedded_thumbnail_base64.is_empty() {
+        return None;
+    }
+    let image = decode_base64_image(&item.embedded_thumbnail_base64)?;
+    crate::strip_split::looks_like_multi_frame_strip(&image).then(|| item.id.clone())
 }
 
 fn source_region_iou(left: &SourceRegion, right: &SourceRegion) -> f32 {
@@ -11146,7 +11208,9 @@ fn apply_split_strip_commit(state: &EngineState, commit: SplitStripCommit) -> Ve
     for child_id in &old_child_ids {
         state.items.remove(child_id);
         state.dust_work_proxies.remove(child_id);
+        state.strip_candidate_cache.remove(child_id);
     }
+    state.strip_candidate_cache.remove(&parent_id);
     {
         let mut parent = write_lock(&parent_entry);
         parent.in_library = false;
@@ -11193,6 +11257,7 @@ fn apply_split_strip_commit(state: &EngineState, commit: SplitStripCommit) -> Ve
     }
     let mut stored_children = children;
     for child in stored_children.drain(..) {
+        state.strip_candidate_cache.remove(&child.id);
         state
             .items
             .insert(child.id.clone(), Arc::new(RwLock::new(child)));
@@ -11303,7 +11368,9 @@ fn apply_restored_strip_parent_state(
     clear_strip_parent_decode_cache(state);
     for child_id in old_child_ids {
         state.items.remove(child_id);
+        state.strip_candidate_cache.remove(child_id);
     }
+    state.strip_candidate_cache.remove(parent_id);
     {
         let mut parent = write_lock(&parent_entry);
         parent.in_library = true;
@@ -25391,6 +25458,7 @@ pub async fn delete_rolls(
     let removed_ids: HashSet<String> = ids_to_remove.iter().cloned().collect();
     for id in ids_to_remove {
         state.items.remove(&id);
+        state.strip_candidate_cache.remove(&id);
     }
     state
         .item_order
@@ -25698,6 +25766,7 @@ pub async fn delete_images(
     let removed_ids = ids_to_remove.iter().cloned().collect::<HashSet<_>>();
     for id in &ids_to_remove {
         state.items.remove(id);
+        state.strip_candidate_cache.remove(id);
     }
     state
         .item_order
@@ -25733,6 +25802,7 @@ pub async fn delete_images(
         })
         .collect::<Vec<_>>();
     for parent_id in &orphan_parent_ids {
+        state.strip_candidate_cache.remove(parent_id);
         if let Some((_, entry)) = state.items.remove(parent_id) {
             let item = read_lock(&entry);
             source_paths
@@ -26659,6 +26729,7 @@ fn invalidate_relocated_state_caches(
     }
     if !relocated_ids.is_empty() {
         write_lock(&state.proxy_loaded_order).retain(|id| !relocated_ids.contains(id));
+        clear_strip_candidate_cache_for_frames(state, relocated_ids.iter().map(String::as_str));
     }
     for (old_path, new_path) in mapping_by_old {
         clear_film_border_cache_for_file(state, roll_id, old_path);
@@ -27314,6 +27385,7 @@ fn load_all_image_states_from_connection(
     state: &crate::app_state::EngineState,
     connection: &rusqlite::Connection,
 ) -> Result<(), String> {
+    state.strip_candidate_cache.clear();
     let mut statement = connection
         .prepare(
             "SELECT frame_id, roll_id, file_path,
@@ -42518,11 +42590,13 @@ mod import_contract_tests {
 #[cfg(test)]
 mod library_management_contract_tests {
     use super::{
-        activate_library_roll, clear_library_membership, load_all_image_states_from_connection,
-        migrate_legacy_loose_roll, normalize_path, persist_import_batch, persist_reset_image_state,
-        persist_restored_image_state, persist_tuning_parameters_on_connection,
-        preserve_virtual_source_region, process_source_paths, read_lock, strip_candidate_id,
-        sync_roll_frame_ids_with_persist, write_lock, DeleteRollsResult,
+        activate_library_roll, clear_library_membership, clear_strip_candidate_cache_for_frames,
+        load_all_image_states_from_connection, migrate_legacy_loose_roll, normalize_path,
+        persist_import_batch, persist_reset_image_state, persist_restored_image_state,
+        persist_tuning_parameters_on_connection, preserve_virtual_source_region,
+        process_source_paths, read_lock, strip_candidate_fingerprint, strip_candidate_id,
+        strip_candidate_ids_for_state, sync_roll_frame_ids_with_persist, write_lock,
+        DeleteRollsResult,
     };
     use crate::app_state::{
         BaseColor, EngineState, FilmItem, GeometryState, PipelineState, Roll, SourceRegion,
@@ -42860,6 +42934,84 @@ mod library_management_contract_tests {
             Some("dng")
         );
         assert_eq!(strip_candidate_id(&normal, "roll"), None);
+    }
+
+    #[test]
+    fn strip_candidate_cache_hits_invalidates_and_refreshes_changed_thumbnails() {
+        let encode = |image: image::RgbImage| {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image)
+                .write_to(&mut cursor, image::ImageOutputFormat::Png)
+                .unwrap();
+            general_purpose::STANDARD.encode(cursor.into_inner())
+        };
+        let build_scan = |multi_frame: bool| {
+            let mut image = image::RgbImage::from_pixel(600, 400, image::Rgb([2, 2, 2]));
+            for y in [74..94, 288..304] {
+                for x in 0..600 {
+                    for row in y.clone() {
+                        image.put_pixel(x, row, image::Rgb([248, 248, 248]));
+                    }
+                }
+            }
+            for y in 94..288 {
+                for x in 0..600 {
+                    image.put_pixel(x, y, image::Rgb([28, 28, 28]));
+                }
+            }
+            let gates = if multi_frame {
+                vec![(10..190), (208..388), (406..586)]
+            } else {
+                vec![(30..570)]
+            };
+            for gate in gates {
+                for y in 104..278 {
+                    for x in gate.clone() {
+                        let value = if ((x / 8) + (y / 8)) % 2 == 0 {
+                            180
+                        } else {
+                            75
+                        };
+                        image.put_pixel(x, y, image::Rgb([value, value, value]));
+                    }
+                }
+            }
+            encode(image)
+        };
+
+        let state = EngineState::new();
+        let mut strip_item = item("strip", "roll", "scans\\camera-strip.dng", true);
+        strip_item.embedded_thumbnail_base64 = build_scan(true);
+        state
+            .items
+            .insert("strip".to_string(), Arc::new(RwLock::new(strip_item)));
+
+        assert_eq!(strip_candidate_ids_for_state(&state, "roll"), vec!["strip"]);
+        let fingerprint = {
+            let cached = state.strip_candidate_cache.get("strip").unwrap();
+            assert!(cached.value().1);
+            cached.value().0
+        };
+        assert_eq!(
+            fingerprint,
+            strip_candidate_fingerprint(&read_lock(state.items.get("strip").unwrap().value()))
+        );
+
+        // Same fingerprint: the cached negative decision is returned without re-decoding.
+        state
+            .strip_candidate_cache
+            .insert("strip".to_string(), (fingerprint, false));
+        assert!(strip_candidate_ids_for_state(&state, "roll").is_empty());
+
+        clear_strip_candidate_cache_for_frames(&state, ["strip"]);
+        assert!(!state.strip_candidate_cache.contains_key("strip"));
+        assert_eq!(strip_candidate_ids_for_state(&state, "roll"), vec!["strip"]);
+
+        // Replacing the thumbnail with a normal single-frame photo misses the old fingerprint.
+        write_lock(state.items.get("strip").unwrap().value()).embedded_thumbnail_base64 =
+            build_scan(false);
+        assert!(strip_candidate_ids_for_state(&state, "roll").is_empty());
+        assert!(!state.strip_candidate_cache.get("strip").unwrap().value().1);
     }
 
     #[test]
@@ -51745,26 +51897,140 @@ mod strip_subframe_regression_tests {
             .unwrap();
             assert_eq!(detection.axis, "horizontal", "{name}: {detection:?}");
             assert_eq!(detection.frames.len(), 3, "{name}: {detection:?}");
+            let widths = detection
+                .frames
+                .iter()
+                .map(|frame| frame.width)
+                .collect::<Vec<_>>();
+            let max_width = widths.iter().copied().fold(0.0f32, f32::max);
+            let min_width = widths.iter().copied().fold(f32::INFINITY, f32::min);
+            assert!(
+                max_width / min_width <= 1.08,
+                "{name}: frames must share one gate width: {detection:?}"
+            );
             for frame in &detection.frames {
                 assert!(
-                    frame.y >= 0.20 && frame.y + frame.height <= 0.78,
-                    "{name}: frame escapes picture band: {frame:?}"
+                    frame.y >= 0.255 && frame.y + frame.height <= 0.72,
+                    "{name}: text rebate or outer band leaked into the gate: {frame:?}"
                 );
                 assert!(
-                    frame.height >= 0.35 && frame.height <= 0.53,
-                    "{name}: unexpected frame height: {frame:?}"
+                    frame.height >= 0.40 && frame.height <= 0.45,
+                    "{name}: frame is not tightly fitted to the picture gate: {frame:?}"
                 );
             }
-            assert!(detection.frames[0].x < 0.08, "{name}: {detection:?}");
+            assert!(
+                detection.frames[0].x >= 0.015 && detection.frames[0].x < 0.08,
+                "{name}: first gate edge must exclude the outer film border: {detection:?}"
+            );
             assert!(
                 detection.frames[1].x >= 0.29
                     && detection.frames[1].x + detection.frames[1].width <= 0.69,
                 "{name}: {detection:?}"
             );
             assert!(
-                detection.frames[2].x + detection.frames[2].width > 0.90,
-                "{name}: {detection:?}"
+                detection.frames[2].x + detection.frames[2].width > 0.94,
+                "{name}: third gate is truncated: {detection:?}"
             );
+        }
+    }
+
+    #[test]
+    fn real_strip_suggestions_include_camera_scans_and_exclude_single_photos() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let multi_frame = [
+            (
+                "003",
+                root.join("test_picture").join("扫描件").join("003.fff"),
+            ),
+            (
+                "1464043",
+                root.join("test_picture")
+                    .join("正片翻拍")
+                    .join("_1464043.RW2"),
+            ),
+            (
+                "1464069",
+                root.join("test_picture")
+                    .join("正片翻拍")
+                    .join("_1464069.RW2"),
+            ),
+            (
+                "1464071",
+                root.join("test_picture")
+                    .join("正片翻拍")
+                    .join("_1464071.RW2"),
+            ),
+            (
+                "1464073",
+                root.join("test_picture")
+                    .join("正片翻拍")
+                    .join("_1464073.RW2"),
+            ),
+        ];
+        let state = EngineState::new();
+        let mut expected_ids = Vec::new();
+        for (id, path) in multi_frame {
+            if !path.is_file() {
+                continue;
+            }
+            let path = path.to_string_lossy().to_string();
+            let preview = decode_import_preview_result(&path, IMPORT_PREVIEW_LONG_EDGE).unwrap();
+            let thumbnail = decode_base64_image(&preview).unwrap();
+            assert!(
+                crate::strip_split::looks_like_multi_frame_strip(&thumbnail),
+                "{id}: real multi-frame strip was not recognized"
+            );
+            let mut film = test_item(id, "real-roll", &path);
+            film.embedded_thumbnail_base64 = preview;
+            insert_item(&state, film);
+            expected_ids.push(id.to_string());
+        }
+        let single_samples = [
+            ("DSC00416", root.join("test_picture").join("DSC00416.ARW")),
+            (
+                "pano7817",
+                root.join("test_picture")
+                    .join("lr拼接_黑白")
+                    .join("_DSC7817-Pano.dng"),
+            ),
+            (
+                "pano7815",
+                root.join("test_picture")
+                    .join("lr拼接_黑白")
+                    .join("_DSC7815-Pano.dng"),
+            ),
+        ];
+        let mut single_ids = Vec::new();
+        for (id, single) in single_samples {
+            if !single.is_file() {
+                continue;
+            }
+            let path = single.to_string_lossy().to_string();
+            let preview = decode_import_preview_result(&path, IMPORT_PREVIEW_LONG_EDGE).unwrap();
+            let thumbnail = decode_base64_image(&preview).unwrap();
+            assert!(
+                !crate::strip_split::looks_like_multi_frame_strip(&thumbnail),
+                "{id}: single-frame photo must not trigger the strip suggestion"
+            );
+            let mut film = test_item(id, "real-roll", &path);
+            film.embedded_thumbnail_base64 = preview;
+            insert_item(&state, film);
+            single_ids.push(id.to_string());
+        }
+        if expected_ids.is_empty() {
+            return;
+        }
+        expected_ids.sort();
+        let candidates = strip_candidate_ids_for_state(&state, "real-roll");
+        assert_eq!(candidates, expected_ids);
+        assert!(single_ids
+            .iter()
+            .all(|id| !candidates.iter().any(|candidate| candidate == id)));
+        if expected_ids.iter().any(|id| id == "003") {
+            assert!(state.strip_candidate_cache.contains_key("003"));
+        }
+        for id in single_ids {
+            assert!(state.strip_candidate_cache.contains_key(&id));
         }
     }
 }

@@ -1989,41 +1989,55 @@
                     <div id="strip-workbench-strip-list" class="strip-workbench-strips"></div>
                 </aside>
                 <main class="strip-workbench-canvas-column">
+                    <div class="strip-workbench-toolbar">
+                        <button id="btn-strip-detection" type="button">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v5h5"/><path d="M20 20v-5h-5"/><path d="M5.6 15A7 7 0 0 0 19 17"/><path d="M18.4 9A7 7 0 0 0 5 7"/></svg>
+                            <span data-i18n="strip.detect">Detect Frames</span>
+                        </button>
+                        <button id="btn-strip-add-frame" type="button">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                            <span data-i18n="strip.addFrame">Add Frame</span>
+                        </button>
+                        <button id="btn-strip-delete-frame" type="button">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg>
+                            <span data-i18n="strip.deleteFrame">Delete Frame</span>
+                        </button>
+                        <button id="btn-strip-clear-frames" type="button">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M9 11l6 5M15 11l-6 5"/></svg>
+                            <span data-i18n="strip.clearFrames">Clear</span>
+                        </button>
+                        <span id="strip-workbench-zoom" class="strip-workbench-zoom">100%</span>
+                    </div>
                     <div id="strip-workbench-canvas-wrap" class="strip-workbench-canvas-wrap">
                         <canvas id="strip-workbench-canvas" tabindex="0"></canvas>
                         <div id="strip-workbench-empty" class="strip-workbench-empty" data-i18n="strip.noStrip">Select a long strip to begin.</div>
                     </div>
-                    <div class="strip-workbench-toolbar">
-                        <button id="btn-strip-detection" type="button" data-i18n="strip.detect">Detect Frames</button>
-                        <button id="btn-strip-add-frame" type="button" data-i18n="strip.addFrame">Add Frame</button>
-                        <button id="btn-strip-delete-frame" type="button" data-i18n="strip.deleteFrame">Delete Frame</button>
-                        <button id="btn-strip-clear-frames" type="button" data-i18n="strip.clearFrames">Clear</button>
-                        <span id="strip-workbench-zoom" class="strip-workbench-zoom">100%</span>
-                    </div>
                 </main>
                 <aside class="strip-workbench-properties">
-                    <h3 data-i18n="strip.guides">Guides</h3>
-                    <label class="strip-workbench-field">
-                        <span data-i18n="strip.aspect">Frame aspect</span>
-                        <input id="strip-frame-aspect" type="number" min="0.3" max="4" step="0.001" value="1.5">
-                    </label>
-                    <label class="strip-workbench-field">
-                        <span data-i18n="strip.safeInset">Safe inset</span>
-                        <span class="flex items-center gap-2">
-                            <input id="strip-safe-inset" type="range" min="0" max="0.12" step="0.005" value="0.015">
-                            <span id="strip-safe-inset-value" class="strip-workbench-value">0.015</span>
-                        </span>
-                    </label>
-                    <label class="strip-workbench-field">
-                        <span data-i18n="strip.angle">Tilt</span>
-                        <span class="flex items-center gap-2">
-                            <input id="strip-frame-angle" type="range" min="-8" max="8" step="0.1" value="0">
-                            <span id="strip-frame-angle-value" class="strip-workbench-value">0.0°</span>
-                        </span>
-                    </label>
-                    <div class="strip-workbench-field strip-workbench-orientation-panel">
+                    <section class="strip-workbench-card strip-workbench-guides-card">
+                        <h3 data-i18n="strip.guides">Recognition Guides</h3>
+                        <label class="strip-workbench-field" for="strip-frame-aspect">
+                            <span data-i18n="strip.aspect">Frame aspect</span>
+                            <input id="strip-frame-aspect" type="number" min="0.3" max="4" step="0.001" value="1.5">
+                        </label>
+                        <div class="strip-workbench-field">
+                            <div class="strip-workbench-field-head">
+                                <label for="strip-safe-inset" data-i18n="strip.safeInset">Safe inset</label>
+                                <span id="strip-safe-inset-value" class="strip-workbench-value">0.015</span>
+                            </div>
+                            <input id="strip-safe-inset" class="custom-range silver-track" type="range" min="0" max="0.12" step="0.005" value="0.015">
+                        </div>
+                        <div class="strip-workbench-field">
+                            <div class="strip-workbench-field-head">
+                                <label for="strip-frame-angle" data-i18n="strip.angle">Tilt</label>
+                                <span id="strip-frame-angle-value" class="strip-workbench-value">0.0°</span>
+                            </div>
+                            <input id="strip-frame-angle" class="custom-range silver-track" type="range" min="-8" max="8" step="0.1" value="0">
+                        </div>
+                    </section>
+                    <section class="strip-workbench-card strip-workbench-orientation-panel">
                         <div class="strip-workbench-orientation-head">
-                            <span data-i18n="strip.orientation">Output Orientation</span>
+                            <h3 data-i18n="strip.orientation">Output Orientation</h3>
                             <span id="strip-orientation-state" class="strip-workbench-orientation-state"></span>
                         </div>
                         <div class="strip-workbench-preview">
@@ -2037,20 +2051,23 @@
                             <button id="btn-strip-rotate-cw" type="button"><span class="strip-workbench-orientation-icon" aria-hidden="true">↻</span><span data-i18n="strip.rotateCw">Turn Right 90°</span></button>
                         </div>
                         <button id="btn-strip-apply-orientation" type="button" class="strip-workbench-wide-button" data-i18n="strip.applyOrientation">Apply orientation &amp; tilt to all frames</button>
-                    </div>
-                    <label class="strip-workbench-check">
-                        <input id="strip-save-tiff" type="checkbox">
-                        <span data-i18n="strip.saveTiff">Also save each subframe as a 16-bit TIFF</span>
-                    </label>
-                    <label class="strip-workbench-check">
-                        <input id="strip-apply-roll" type="checkbox">
-                        <span data-i18n="strip.applyRoll">Apply to the other strips in this roll</span>
-                    </label>
-                    <div class="strip-workbench-actions">
-                        <button id="btn-strip-restore" type="button" data-i18n="strip.restore">Restore Original</button>
-                        <button id="btn-strip-confirm" type="button" class="primary" data-i18n="strip.confirm">Confirm Split</button>
-                    </div>
-                    <p id="strip-workbench-status" class="strip-workbench-status" aria-live="polite"></p>
+                    </section>
+                    <section class="strip-workbench-card strip-workbench-options-card">
+                        <h3 data-i18n="strip.optionsTitle">Options &amp; Actions</h3>
+                        <label class="strip-workbench-check">
+                            <input id="strip-save-tiff" type="checkbox">
+                            <span data-i18n="strip.saveTiff">Also save each subframe as a 16-bit TIFF</span>
+                        </label>
+                        <label class="strip-workbench-check">
+                            <input id="strip-apply-roll" type="checkbox">
+                            <span data-i18n="strip.applyRoll">Apply to the other strips in this roll</span>
+                        </label>
+                        <div class="strip-workbench-actions">
+                            <button id="btn-strip-restore" type="button" data-i18n="strip.restore">Restore Original</button>
+                            <button id="btn-strip-confirm" type="button" class="primary" data-i18n="strip.confirm">Confirm Split</button>
+                        </div>
+                        <p id="strip-workbench-status" class="strip-workbench-status" aria-live="polite"></p>
+                    </section>
                 </aside>
             </div>
         </section>
