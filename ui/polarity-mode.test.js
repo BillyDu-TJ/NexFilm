@@ -1005,6 +1005,62 @@ function createContext(overrides = {}) {
         assert.equal(context.calls.renderWebGL, 1);
     }
 
+    {
+        const context = createContext();
+        context.currentFilmPolarity = 'positive';
+        context.activeProxyIsFull = true;
+        context.proxyPixels = new Uint16Array(4);
+        context.setPositivePreprocess({ enabled: false });
+        context.developOperationRevision = 7;
+        context.current_geom.rotate_90_count = 1;
+        context.current_geom.crop_rect.x = 0.125;
+        const staleChain = Promise.reject(
+            new Error('STALE_DEVELOPMENT_OPERATION')
+        );
+        staleChain.catch(() => {});
+        context.geometrySyncChain = staleChain;
+        context.geometrySyncPending = 1;
+        const queuedGeometry = [];
+        context.persistGeometryQueued = async (id, geom, generation) => {
+            context.calls.persistGeometry += 1;
+            queuedGeometry.push({
+                id,
+                geom: plain(geom),
+                generation,
+            });
+            await context.geometrySyncChain.catch(() => {});
+            context.geometrySyncPending = 0;
+        };
+        context.invoke = async (command, args) => {
+            context.calls.invoke.push({ command, args });
+            if (command === 'analyze_proxy_density_limits') {
+                return {
+                    d_min: [0.02, 0.02, 0.02],
+                    d_max: [2.6, 2.6, 2.6],
+                    positive_preprocess: {
+                        enabled: true,
+                        wb_gain: [1.03, 1.0, 0.97],
+                        exposure_ev: 0.4,
+                        shadow_lift: 0.6,
+                        highlight_rolloff: 0.5,
+                    },
+                };
+            }
+            return {};
+        };
+
+        const result = await context.runAutoOptimize();
+        assert.equal(result, true);
+        assert.equal(context.calls.persistGeometry, 1);
+        assert.deepEqual(queuedGeometry, [{
+            id: 'frame-1',
+            geom: plain(context.current_geom),
+            generation: 8,
+        }]);
+        assert.equal(context.developOperationRevision, 8);
+        assert.equal(context.calls.renderWebGL, 1);
+    }
+
     console.log('Polarity mode and cross-polarity edit-state tests passed.');
 })().catch(error => {
     console.error(error);

@@ -14882,10 +14882,8 @@ async function runAutoOptimize() {
     btnAutoColor.disabled = true;
     btnAutoColorRoll.disabled = true;
     try {
-        if (current_geom?.calibration_points) {
+        if (current_geom?.calibration_points || geometrySyncPending > 0) {
             await persistGeometryQueued(targetId, geomSnapshot, generation);
-        } else if (geometrySyncPending > 0) {
-            await geometrySyncChain.catch(() => {});
         }
         if (targetId !== activeId || generation !== developOperationRevision) return false;
         if (!activeProxyIsFull) {
