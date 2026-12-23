@@ -53601,7 +53601,7 @@ mod phase_c_positive_preprocess_tests {
                 "d_max": limits.d_max
             });
             if index == 2 {
-                let black_border_rects = [[0.0, 0.010, 1.0, 0.015], [0.0, 0.969, 1.0, 0.016]];
+                let black_border_rects = [[0.60, 0.005, 0.38, 0.020], [0.60, 0.975, 0.38, 0.020]];
                 let dark_road = [0.62, 0.12, 0.30, 0.76];
                 let border_before = regions_srgb_mean_u8(&before, &black_border_rects);
                 let border_after = regions_srgb_mean_u8(&after, &black_border_rects);
@@ -53617,6 +53617,10 @@ mod phase_c_positive_preprocess_tests {
                 assert!(
                     border_after[2] - border_after[0] <= 28.0,
                     "third-frame black border must not turn blue: {border_after:?}"
+                );
+                assert!(
+                    road_after[2] <= 35.0 && road_after[2] - road_after[0] <= 28.0,
+                    "third-frame dark road must stay deep neutral dark: {road_after:?}"
                 );
                 entry["black_border"] = serde_json::json!({
                     "rects": black_border_rects,
