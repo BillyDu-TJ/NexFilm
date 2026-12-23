@@ -104,6 +104,7 @@ fn main() {
             nexfilm_engine::commands::apply_film_base,
             nexfilm_engine::commands::analyze_proxy_density_limits,
             nexfilm_engine::commands::auto_invert_roll,
+            nexfilm_engine::commands::auto_preprocess_positive_roll,
             nexfilm_engine::commands::calibrate_roll_highlight_fraction,
             nexfilm_engine::commands::cancel_auto_invert_roll,
             nexfilm_engine::commands::analyze_roll_density_references,
