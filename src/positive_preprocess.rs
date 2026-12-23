@@ -5,6 +5,7 @@ use image::{ImageBuffer, Rgb};
 pub const POSITIVE_TRANSMISSION_DENSITY_RANGE: f32 = 3.0;
 pub const POSITIVE_WB_MIN_GAIN: f32 = 0.82;
 pub const POSITIVE_WB_MAX_GAIN: f32 = 1.22;
+const DEFAULT_POSITIVE_HIGHLIGHT_LIMIT: f32 = 15.848_932;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LumaPercentiles {
@@ -335,6 +336,21 @@ fn circular_hue_diversity(samples: &[[f32; 3]]) -> f32 {
     (1.0 - resultant).clamp(0.0, 1.0) as f32
 }
 
+#[inline]
+fn positive_linear_for_default_density_map(raw: f32) -> f32 {
+    if raw <= 1.0e-7 {
+        return 0.0;
+    }
+    let clamped = raw.max(1.0e-6);
+    if clamped <= 1.0e-3 {
+        return 1.0e-3;
+    }
+    if clamped >= DEFAULT_POSITIVE_HIGHLIGHT_LIMIT {
+        return DEFAULT_POSITIVE_HIGHLIGHT_LIMIT;
+    }
+    clamped
+}
+
 pub fn analyze_positive_samples(
     samples: &[[f32; 3]],
     display_matrix: [f32; 9],
@@ -352,29 +368,34 @@ pub fn analyze_positive_samples(
                 .then_some((raw, display))
         })
         .collect::<Vec<_>>();
-    let strict = transformed
+    let strict_indices = transformed
         .iter()
-        .copied()
-        .filter(|(_, display)| {
+        .enumerate()
+        .filter_map(|(index, (_, display))| {
             let y = positive_luma(*display);
-            y > 0.0008 && y < 0.98
+            (y > 0.0008 && y < 0.98).then_some(index)
         })
         .collect::<Vec<_>>();
-    let effective = if strict.len() * 100 >= transformed.len().max(1) * 15 {
-        strict
+    let effective_indices = if strict_indices.len() * 100 >= transformed.len().max(1) * 15 {
+        strict_indices
     } else {
         transformed
-            .into_iter()
-            .filter(|(_, display)| positive_luma(*display) > 0.0)
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, display))| (positive_luma(*display) > 0.0).then_some(index))
             .collect::<Vec<_>>()
     };
-    if effective.len() < 64 {
+    if effective_indices.len() < 64 {
         return Err("The selected film area has no usable positive density range.".to_string());
     }
 
-    let mut densities = effective
+    let mut densities = effective_indices
         .iter()
-        .map(|(_, display)| -positive_luma(*display).clamp(1.0e-5, 1.0).log10())
+        .map(|&index| {
+            -positive_luma(transformed[index].1)
+                .clamp(1.0e-5, 1.0)
+                .log10()
+        })
         .filter(|value| value.is_finite())
         .collect::<Vec<_>>();
     densities.sort_unstable_by(|left, right| left.total_cmp(right));
@@ -383,20 +404,17 @@ pub fn analyze_positive_samples(
     let d_min = [0.0; 3];
     let d_max = [3.0; 3];
 
-    let mapped = effective
+    let mapped = effective_indices
         .iter()
-        .map(|(raw, _)| {
-            let input_density = [
-                -raw[0].max(1.0e-6).log10(),
-                -raw[1].max(1.0e-6).log10(),
-                -raw[2].max(1.0e-6).log10(),
-            ];
-            let mut linear = map_positive_density_to_linear(input_density, d_min, d_max, [0.0; 3]);
-            for channel in 0..3 {
-                if raw[channel] <= 1.0e-7 {
-                    linear[channel] = 0.0;
-                }
+        .map(|&index| {
+            let (raw, display) = transformed[index];
+            if raw
+                .iter()
+                .all(|value| *value > 1.0e-3 && *value < DEFAULT_POSITIVE_HIGHLIGHT_LIMIT)
+            {
+                return display;
             }
+            let linear = raw.map(positive_linear_for_default_density_map);
             apply_matrix(linear, display_matrix)
         })
         .collect::<Vec<_>>();
@@ -492,8 +510,10 @@ pub fn analyze_positive_samples(
     })
 }
 
-fn line_stats(
-    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+fn line_stats_with(
+    width: u32,
+    height: u32,
+    pixel: &impl Fn(u32, u32) -> [f32; 3],
     bounds: [u32; 4],
     side: usize,
     offset: u32,
@@ -528,9 +548,8 @@ fn line_stats(
         } else {
             (index, fixed)
         };
-        if x < proxy.width() && y < proxy.height() {
-            let pixel = proxy.get_pixel(x, y);
-            values.push(positive_luma([pixel[0], pixel[1], pixel[2]]));
+        if x < width && y < height {
+            values.push(positive_luma(pixel(x, y)));
         }
         index += stride;
     }
@@ -541,13 +560,11 @@ fn line_stats(
     (percentile(&values, 0.50), percentile(&values, 0.90))
 }
 
-/// Detect the effective picture area on a positive proxy without modifying the
-/// user's crop. Outer lamp-panel white leaks (contiguous edge bands <=12% of
-/// the dimension) and pure-black reversal borders are peeled off, then the
-/// remaining frame receives a 4% safety inset. A cropped frame with no
-/// detectable border falls back to a 6% inset.
-pub fn positive_edge_trim_rect(proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>) -> [f32; 4] {
-    let (width, height) = proxy.dimensions();
+fn positive_edge_trim_rect_with(
+    width: u32,
+    height: u32,
+    pixel: impl Fn(u32, u32) -> [f32; 3],
+) -> [f32; 4] {
     if width < 16 || height < 16 {
         return [0.06, 0.06, 0.88, 0.88];
     }
@@ -578,7 +595,7 @@ pub fn positive_edge_trim_rect(proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>) -> [f32;
                 if !can_shrink {
                     break;
                 }
-                let (_, high) = line_stats(proxy, current, side, 0);
+                let (_, high) = line_stats_with(width, height, &pixel, current, side, 0);
                 if high <= 0.92 {
                     break;
                 }
@@ -614,7 +631,7 @@ pub fn positive_edge_trim_rect(proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>) -> [f32;
                 if !can_shrink {
                     break;
                 }
-                let (median, _) = line_stats(proxy, current, side, 0);
+                let (median, _) = line_stats_with(width, height, &pixel, current, side, 0);
                 if median >= 0.004 {
                     break;
                 }
@@ -654,6 +671,27 @@ pub fn positive_edge_trim_rect(proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>) -> [f32;
     }
 }
 
+/// Detect the effective picture area on a positive proxy without modifying the
+/// user's crop. Outer lamp-panel white leaks (contiguous edge bands <=12% of
+/// the dimension) and pure-black reversal borders are peeled off, then the
+/// remaining frame receives a 4% safety inset. A cropped frame with no
+/// detectable border falls back to a 6% inset.
+pub fn positive_edge_trim_rect(proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>) -> [f32; 4] {
+    let (width, height) = proxy.dimensions();
+    positive_edge_trim_rect_with(width, height, |x, y| {
+        let pixel = proxy.get_pixel(x, y);
+        [pixel[0], pixel[1], pixel[2]]
+    })
+}
+
+pub(crate) fn positive_edge_trim_rect_u16(proxy: &ImageBuffer<Rgb<u16>, Vec<u16>>) -> [f32; 4] {
+    let (width, height) = proxy.dimensions();
+    positive_edge_trim_rect_with(width, height, |x, y| {
+        let pixel = proxy.get_pixel(x, y);
+        pixel.0.map(|value| value as f32 / 65535.0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,6 +703,28 @@ mod tests {
             let b = 0.16 + (x + y) as f32 / 900.0;
             Rgb([r, g, b])
         })
+    }
+
+    #[test]
+    fn default_positive_density_fast_path_matches_reference_mapping() {
+        for raw in [
+            0.0f32, 5.0e-8, 1.0e-7, 5.0e-7, 1.0e-6, 5.0e-4, 1.0e-3, 0.005, 0.18, 1.0, 15.0, 16.0,
+            64.0,
+        ] {
+            let input_density = -raw.max(1.0e-6).log10();
+            let mut expected =
+                map_positive_density_to_linear([input_density; 3], [0.0; 3], [3.0; 3], [0.0; 3]);
+            if raw <= 1.0e-7 {
+                expected = [0.0; 3];
+            }
+            let actual = [positive_linear_for_default_density_map(raw); 3];
+            for channel in 0..3 {
+                assert!(
+                    (actual[channel] - expected[channel]).abs() < 1.0e-5,
+                    "raw={raw}: actual={actual:?} expected={expected:?}"
+                );
+            }
+        }
     }
 
     #[test]

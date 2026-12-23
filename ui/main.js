@@ -13886,12 +13886,17 @@ function updateSpatialSamples(transform, draftTransform = null) {
 
 let geomSyncId = 0;
 let geometrySyncChain = Promise.resolve();
+let geometrySyncPending = 0;
 
 function persistGeometryQueued(id, geom, generation = developOperationRevision) {
     const snapshot = JSON.parse(JSON.stringify(geom));
+    geometrySyncPending += 1;
     const write = geometrySyncChain
         .catch(() => {})
-        .then(() => invoke('update_geometry', { id, geom: snapshot, generation }));
+        .then(() => invoke('update_geometry', { id, geom: snapshot, generation }))
+        .finally(() => {
+            geometrySyncPending = Math.max(0, geometrySyncPending - 1);
+        });
     geometrySyncChain = write;
     return write;
 }
@@ -14877,13 +14882,29 @@ async function runAutoOptimize() {
     btnAutoColor.disabled = true;
     btnAutoColorRoll.disabled = true;
     try {
-        await persistGeometryQueued(targetId, geomSnapshot, generation);
-        await ensureProxyPrepared(targetId);
+        if (current_geom?.calibration_points) {
+            await persistGeometryQueued(targetId, geomSnapshot, generation);
+        } else if (geometrySyncPending > 0) {
+            await geometrySyncChain.catch(() => {});
+        }
         if (targetId !== activeId || generation !== developOperationRevision) return false;
-        const limits = await invoke('analyze_proxy_density_limits', {
+        if (!activeProxyIsFull) {
+            await ensureProxyPrepared(targetId);
+            if (targetId !== activeId || generation !== developOperationRevision) return false;
+        }
+        const analyzeLimits = () => invoke('analyze_proxy_density_limits', {
             id: targetId,
             positiveOptimize: true,
         });
+        let limits;
+        try {
+            limits = await analyzeLimits();
+        } catch (error) {
+            if (!String(error).includes('PROXY_NOT_READY')) throw error;
+            await ensureProxyPrepared(targetId);
+            if (targetId !== activeId || generation !== developOperationRevision) return false;
+            limits = await analyzeLimits();
+        }
         if (targetId !== activeId || generation !== developOperationRevision) return false;
         const dMin = Array.isArray(limits?.d_min) ? limits.d_min.slice(0, 3) : [];
         const dMax = Array.isArray(limits?.d_max) ? limits.d_max.slice(0, 3) : [];
@@ -14903,6 +14924,10 @@ async function runAutoOptimize() {
         updatePolarityUI();
         updateDMinMaxDisplay();
         applyMasterDensityOffsetSliders();
+        if (activeProxyIsFull) {
+            renderWebGL();
+            requestRender();
+        }
         const syncedParams = saveCurrentState();
         await updateBackendParams(targetId, syncedParams, generation);
         if (targetId !== activeId || generation !== developOperationRevision) return false;
@@ -14914,9 +14939,6 @@ async function runAutoOptimize() {
         });
         if (!activeProxyIsFull) {
             await reloadDevelopProxy(geomSnapshot, { showLoading: false });
-        } else {
-            renderWebGL();
-            requestRender();
         }
         requestThumbnailSync();
         showToast(i18nText('develop.positiveOptimizeApplied'), 'success');

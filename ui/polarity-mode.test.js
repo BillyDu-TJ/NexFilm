@@ -155,6 +155,8 @@ function createContext(overrides = {}) {
         autoInvertRollProgress: null,
         isCropMode: false,
         developOperationRevision: 3,
+        geometrySyncPending: 0,
+        geometrySyncChain: Promise.resolve(),
         historyRestoreInProgress: false,
         undoStacks: {},
         redoStacks: {},
@@ -898,6 +900,109 @@ function createContext(overrides = {}) {
         assert.equal(context.calls.requestRender, 2);
         assert.equal(context.findKnownItem('frame-1').film_polarity, 'positive');
         assert.equal(context.findKnownItem('frame-1').inversion_enabled, false);
+    }
+
+    {
+        const context = createContext();
+        context.currentFilmPolarity = 'positive';
+        context.activeProxyIsFull = true;
+        context.proxyPixels = new Uint16Array(4);
+        context.setPositivePreprocess({ enabled: false });
+        let ensureProxyCalls = 0;
+        context.ensureProxyPrepared = () => {
+            ensureProxyCalls += 1;
+            return new Promise(() => {});
+        };
+        const order = [];
+        context.renderWebGL = () => {
+            order.push('render');
+            context.calls.renderWebGL += 1;
+        };
+        context.updateBackendParams = async (...args) => {
+            order.push('persist');
+            context.calls.backendParams.push(args);
+            return {};
+        };
+        context.invoke = async (command, args) => {
+            context.calls.invoke.push({ command, args });
+            if (command === 'analyze_proxy_density_limits') {
+                return {
+                    d_min: [0.02, 0.02, 0.02],
+                    d_max: [2.6, 2.6, 2.6],
+                    positive_preprocess: {
+                        enabled: true,
+                        wb_gain: [1.03, 1.0, 0.97],
+                        exposure_ev: 0.4,
+                        shadow_lift: 0.6,
+                        highlight_rolloff: 0.5,
+                    },
+                };
+            }
+            return {};
+        };
+
+        const result = await context.runAutoOptimize();
+        assert.equal(result, true);
+        assert.equal(
+            ensureProxyCalls,
+            0,
+            'a complete active proxy must not wait on proxy preparation'
+        );
+        assert.equal(
+            context.calls.persistGeometry,
+            0,
+            'preprocess without calibration points must not persist unchanged geometry'
+        );
+        assert.equal(context.calls.renderWebGL, 1);
+        assert.deepEqual(
+            order,
+            ['render', 'persist'],
+            'the full proxy must render before backend parameter persistence'
+        );
+        assert.equal(context.imageStates.has('frame-1'), true);
+    }
+
+    {
+        const context = createContext();
+        context.currentFilmPolarity = 'positive';
+        context.activeProxyIsFull = true;
+        context.proxyPixels = new Uint16Array(4);
+        context.setPositivePreprocess({ enabled: false });
+        let ensureProxyCalls = 0;
+        let analyzeCalls = 0;
+        context.ensureProxyPrepared = async () => {
+            ensureProxyCalls += 1;
+            return true;
+        };
+        context.invoke = async (command, args) => {
+            context.calls.invoke.push({ command, args });
+            if (command === 'analyze_proxy_density_limits') {
+                analyzeCalls += 1;
+                if (analyzeCalls === 1) throw new Error('PROXY_NOT_READY');
+                return {
+                    d_min: [0.02, 0.02, 0.02],
+                    d_max: [2.6, 2.6, 2.6],
+                    positive_preprocess: {
+                        enabled: true,
+                        wb_gain: [1.03, 1.0, 0.97],
+                        exposure_ev: 0.4,
+                        shadow_lift: 0.6,
+                        highlight_rolloff: 0.5,
+                    },
+                };
+            }
+            return {};
+        };
+
+        const result = await context.runAutoOptimize();
+        assert.equal(result, true);
+        assert.equal(
+            ensureProxyCalls,
+            1,
+            'PROXY_NOT_READY must trigger one proxy-preparation fallback'
+        );
+        assert.equal(analyzeCalls, 2, 'analysis must retry once after proxy preparation');
+        assert.equal(context.calls.renderWebGL, 1);
     }
 
     console.log('Polarity mode and cross-polarity edit-state tests passed.');

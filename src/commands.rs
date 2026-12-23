@@ -43,7 +43,8 @@ use crate::lut_catalog::LutStage;
 use crate::persistence::{self, RAW_DECODE_VERSION};
 use crate::pipeline::FilmPipeline;
 use crate::positive_preprocess::{
-    apply_positive_preprocess, positive_edge_trim_rect, PositivePreprocessAnalysis,
+    apply_positive_preprocess, positive_edge_trim_rect, positive_edge_trim_rect_u16,
+    PositivePreprocessAnalysis,
 };
 use crate::scanner_profile::{
     finalize_imported_profile, import_local_profile, record_is_current, ScannerProfileRecord,
@@ -10056,10 +10057,7 @@ async fn import_images_with_guard(
                                 item.params
                                     .reset_density_for_polarity(FilmPolarity::Positive);
                             }
-                            item.rendered_thumbnail_base64 = None;
-                            item.runtime_pipeline_state = None;
-                            item.runtime_density_provenance = None;
-                            item.runtime_pipeline_key = None;
+                            clear_polarity_derived_runtime_state(&mut item);
                             item.params.clone()
                         };
                         if let Err(error) =
@@ -10440,6 +10438,17 @@ async fn import_images_with_guard(
     // ═══════════════════════════════════════════════════════════════════
     Ok(())
 }
+fn clear_polarity_derived_runtime_state(item: &mut FilmItem) {
+    item.rendered_thumbnail_base64 = None;
+    item.runtime_pipeline_state = None;
+    item.runtime_density_provenance = None;
+    item.runtime_frame_base = None;
+    item.runtime_frame_highlight = None;
+    if item.proxy_image.is_none() {
+        item.runtime_pipeline_key = None;
+    }
+}
+
 fn filmstrip_item(item: &FilmItem) -> FilmstripItem {
     let file_missing = std::fs::File::open(&item.file_path).is_err();
     FilmstripItem {
@@ -15883,7 +15892,7 @@ pub async fn analyze_proxy_density_limits(
     if positive_optimize.unwrap_or(false) {
         let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
         return tokio::task::spawn_blocking(move || {
-            let (proxy, quality, geom, pipeline_state) = {
+            let (samples, display_matrix) = {
                 let item = read_lock(&item_arc);
                 if !item.params.film_polarity.is_positive() {
                     return Err(
@@ -15892,28 +15901,32 @@ pub async fn analyze_proxy_density_limits(
                 }
                 let mut effective = item.effective_pipeline_state().clone();
                 clear_retired_legacy_domain(&mut effective);
-                if let Some(relative) = item.relative_transmission_proxy.as_ref() {
-                    (
-                        relative.clone(),
-                        item.relative_transmission_quality.clone(),
-                        item.geom.clone(),
-                        effective,
+                let display_matrix = positive_analysis_display_matrix(&effective);
+                let (samples, _) = if let Some(relative) = item.relative_transmission_proxy.as_ref()
+                {
+                    extract_positive_preprocess_samples(
+                        relative,
+                        item.relative_transmission_quality.as_ref(),
+                        &item.geom,
                     )
                 } else if let Some(prophoto) = item.prophoto_estimate_proxy.as_ref() {
-                    (prophoto.clone(), None, item.geom.clone(), effective)
+                    extract_positive_preprocess_samples(prophoto, None, &item.geom)
                 } else if let Some(legacy) = item.proxy_image.as_ref() {
-                    let converted =
-                        ImageBuffer::from_fn(legacy.width(), legacy.height(), |x, y| {
-                            let pixel = legacy.get_pixel(x, y).0;
-                            Rgb(pixel.map(|value| value as f32 / 65535.0))
-                        });
-                    (converted, None, item.geom.clone(), effective)
+                    extract_positive_preprocess_samples_u16(legacy, &item.geom)
                 } else {
                     return Err("PROXY_NOT_READY".to_string());
-                }
+                };
+                (samples, display_matrix)
             };
-            compute_positive_preprocess_analysis(&proxy, quality.as_ref(), &geom, &pipeline_state)
-                .map(|(limits, _, _, _)| limits)
+            let analysis =
+                crate::positive_preprocess::analyze_positive_samples(&samples, display_matrix)?;
+            Ok(AutoColorLimits {
+                d_min: analysis.d_min,
+                d_max: analysis.d_max,
+                base_density: [0.0; 3],
+                pipeline_state: None,
+                positive_preprocess: Some(analysis.params),
+            })
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -16078,29 +16091,96 @@ fn positive_analysis_display_matrix(pipeline_state: &PipelineState) -> [f32; 9] 
     }
 }
 
-fn collect_positive_rect_samples(
-    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
-    quality: Option<&crate::raw_backend::QualityMask>,
+const POSITIVE_ANALYSIS_SAMPLE_EDGE: u32 = 192;
+
+fn collect_positive_rect_samples_with(
+    width: u32,
+    height: u32,
     rect: [f32; 4],
+    mut sample_pixel: impl FnMut([f32; 2]) -> Option<[f32; 3]>,
 ) -> Vec<[f32; 3]> {
-    let (width, height) = proxy.dimensions();
     if width == 0 || height == 0 {
         return Vec::new();
     }
-    let sample_width = ((rect[2] * width as f32).round() as u32).clamp(2, 512);
-    let sample_height = ((rect[3] * height as f32).round() as u32).clamp(2, 512);
+    let sample_width =
+        ((rect[2] * width as f32).round() as u32).clamp(2, POSITIVE_ANALYSIS_SAMPLE_EDGE);
+    let sample_height =
+        ((rect[3] * height as f32).round() as u32).clamp(2, POSITIVE_ANALYSIS_SAMPLE_EDGE);
     let mut samples = Vec::with_capacity((sample_width * sample_height) as usize);
     for y in 0..sample_height {
         for x in 0..sample_width {
             let local_u = x as f32 / (sample_width - 1) as f32;
             let local_v = y as f32 / (sample_height - 1) as f32;
             let uv = [rect[0] + local_u * rect[2], rect[1] + local_v * rect[3]];
-            if let Some(pixel) = sample_rgb32_nearest_checked(proxy, quality, uv) {
+            if let Some(pixel) = sample_pixel(uv) {
                 samples.push(pixel);
             }
         }
     }
     samples
+}
+
+fn collect_positive_rect_samples(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    rect: [f32; 4],
+) -> Vec<[f32; 3]> {
+    let (width, height) = proxy.dimensions();
+    collect_positive_rect_samples_with(width, height, rect, |uv| {
+        sample_rgb32_nearest_checked(proxy, quality, uv)
+    })
+}
+
+fn collect_positive_rect_samples_u16(
+    proxy: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+    rect: [f32; 4],
+) -> Vec<[f32; 3]> {
+    let (width, height) = proxy.dimensions();
+    collect_positive_rect_samples_with(width, height, rect, |uv| {
+        sample_rgb16_nearest_normalized(proxy, uv)
+    })
+}
+
+fn extract_positive_preprocess_samples(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    geom: &GeometryState,
+) -> (Vec<[f32; 3]>, [f32; 4]) {
+    if geom.calibration_points.is_some() {
+        (
+            collect_film_area_rgb32_with_edge(
+                proxy,
+                quality,
+                geom,
+                false,
+                POSITIVE_ANALYSIS_SAMPLE_EDGE,
+            ),
+            [0.0, 0.0, 1.0, 1.0],
+        )
+    } else {
+        let rect = positive_edge_trim_rect(proxy);
+        (collect_positive_rect_samples(proxy, quality, rect), rect)
+    }
+}
+
+fn extract_positive_preprocess_samples_u16(
+    proxy: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+    geom: &GeometryState,
+) -> (Vec<[f32; 3]>, [f32; 4]) {
+    if geom.calibration_points.is_some() {
+        (
+            collect_film_area_rgb16_samples_with_edge(
+                proxy,
+                geom,
+                false,
+                POSITIVE_ANALYSIS_SAMPLE_EDGE,
+            ),
+            [0.0, 0.0, 1.0, 1.0],
+        )
+    } else {
+        let rect = positive_edge_trim_rect_u16(proxy);
+        (collect_positive_rect_samples_u16(proxy, rect), rect)
+    }
 }
 
 fn compute_positive_preprocess_analysis(
@@ -16118,15 +16198,7 @@ fn compute_positive_preprocess_analysis(
     String,
 > {
     let display_matrix = positive_analysis_display_matrix(pipeline_state);
-    let (samples, effective_rect) = if geom.calibration_points.is_some() {
-        (
-            collect_film_area_rgb32(proxy, quality, geom, false),
-            [0.0, 0.0, 1.0, 1.0],
-        )
-    } else {
-        let rect = positive_edge_trim_rect(proxy);
-        (collect_positive_rect_samples(proxy, quality, rect), rect)
-    };
+    let (samples, effective_rect) = extract_positive_preprocess_samples(proxy, quality, geom);
     let analysis = crate::positive_preprocess::analyze_positive_samples(&samples, display_matrix)?;
     let limits = AutoColorLimits {
         d_min: analysis.d_min,
@@ -19088,31 +19160,7 @@ pub async fn set_frames_film_polarity(
     tokio::task::spawn_blocking(move || {
         let connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open image database: {error}"))?;
-        for item_arc in &worker_items {
-            let mut item = write_lock(item_arc);
-            if item.params.film_polarity == polarity {
-                continue;
-            }
-            item.params.reset_density_for_polarity(polarity);
-            persist_tuning_parameters(&item.id, &item.params)?;
-            connection
-                .execute(
-                    "UPDATE image_states
-                     SET rendered_thumb_base64 = NULL,
-                         thumbnail_base64 = embedded_thumb_base64,
-                         updated_at = ?1
-                     WHERE frame_id = ?2",
-                    rusqlite::params![persistence::now_timestamp(), item.id],
-                )
-                .map_err(|error| format!("Failed to clear polarity thumbnail: {error}"))?;
-            item.rendered_thumbnail_base64 = None;
-            item.runtime_pipeline_state = None;
-            item.runtime_density_provenance = None;
-            item.runtime_pipeline_key = None;
-            item.runtime_frame_base = None;
-            item.runtime_frame_highlight = None;
-        }
-        Ok::<_, String>(())
+        set_frames_film_polarity_with_connection(&connection, &worker_items, polarity)
     })
     .await
     .map_err(|error| format!("Polarity worker failed: {error}"))??;
@@ -19120,6 +19168,34 @@ pub async fn set_frames_film_polarity(
         .iter()
         .map(|item| filmstrip_item(&read_lock(item)))
         .collect())
+}
+
+fn set_frames_film_polarity_with_connection(
+    connection: &rusqlite::Connection,
+    worker_items: &[Arc<RwLock<FilmItem>>],
+    polarity: FilmPolarity,
+) -> Result<(), String> {
+    flush_dust_spots_persist_queue();
+    for item_arc in worker_items {
+        let mut item = write_lock(item_arc);
+        if item.params.film_polarity == polarity {
+            continue;
+        }
+        item.params.reset_density_for_polarity(polarity);
+        persist_tuning_parameters_on_connection(connection, &item.id, &item.params)?;
+        connection
+            .execute(
+                "UPDATE image_states
+                 SET rendered_thumb_base64 = NULL,
+                     thumbnail_base64 = embedded_thumb_base64,
+                     updated_at = ?1
+                 WHERE frame_id = ?2",
+                rusqlite::params![persistence::now_timestamp(), item.id],
+            )
+            .map_err(|error| format!("Failed to clear polarity thumbnail: {error}"))?;
+        clear_polarity_derived_runtime_state(&mut item);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -19201,12 +19277,7 @@ pub async fn set_roll_film_polarity(
                     rusqlite::params![persistence::now_timestamp(), item.id],
                 )
                 .map_err(|error| format!("Failed to clear roll polarity thumbnail: {error}"))?;
-            item.rendered_thumbnail_base64 = None;
-            item.runtime_pipeline_state = None;
-            item.runtime_density_provenance = None;
-            item.runtime_pipeline_key = None;
-            item.runtime_frame_base = None;
-            item.runtime_frame_highlight = None;
+            clear_polarity_derived_runtime_state(&mut item);
         }
         Ok::<_, String>(())
     })
@@ -19810,6 +19881,30 @@ fn sample_rgb32_nearest(image: &ImageBuffer<Rgb<f32>, Vec<f32>>, uv: [f32; 2]) -
 }
 
 #[inline]
+fn sample_rgb16_nearest_normalized(
+    image: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+    uv: [f32; 2],
+) -> Option<[f32; 3]> {
+    if !uv[0].is_finite()
+        || !uv[1].is_finite()
+        || uv[0] < 0.0
+        || uv[0] > 1.0
+        || uv[1] < 0.0
+        || uv[1] > 1.0
+    {
+        return None;
+    }
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let x = (uv[0] * width as f32).floor().min((width - 1) as f32) as u32;
+    let y = (uv[1] * height as f32).floor().min((height - 1) as f32) as u32;
+    let pixel = image.get_pixel(x, y);
+    Some(pixel.0.map(|value| value as f32 / 65535.0))
+}
+
+#[inline]
 fn sample_rgb32_nearest_checked(
     image: &ImageBuffer<Rgb<f32>, Vec<f32>>,
     quality: Option<&crate::raw_backend::QualityMask>,
@@ -19974,19 +20069,23 @@ fn point_in_film_area(point: [f32; 2], points: &[[f32; 2]; 4], margin: f32) -> b
 /// Collect co-sited RGB samples through the same geometry map used by the
 /// renderer. Film-area points only define the analysis region; they must not
 /// warp the image or implicitly correct perspective.
-fn collect_film_area_rgb32(
-    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
-    quality: Option<&crate::raw_backend::QualityMask>,
+fn collect_film_area_samples_with(
+    source_width: u32,
+    source_height: u32,
     geom: &GeometryState,
     reject_saturated: bool,
+    sample_edge: u32,
+    mut sample_pixel: impl FnMut([f32; 2]) -> Option<[f32; 3]>,
 ) -> Vec<[f32; 3]> {
     let points =
         geom.calibration_points
             .unwrap_or([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
     let has_film_area = geom.calibration_points.is_some();
-    collect_mapped_rgb32(
-        proxy,
-        quality,
+    let longest = source_width.max(source_height).max(1);
+    collect_mapped_samples_with(
+        source_width,
+        source_height,
+        sample_edge,
         geom,
         reject_saturated,
         [0.0, 0.0, 1.0, 1.0],
@@ -19994,13 +20093,66 @@ fn collect_film_area_rgb32(
             // Do not let nearest-neighbour samples exactly on the selected edge pick
             // up a one-pixel lamp-panel/sprocket fringe. The margin is sub-pixel on a
             // normal proxy and scales with the source resolution.
-            let region_margin = 1.0 / proxy.width().max(proxy.height()).max(1) as f32;
+            let region_margin = 1.0 / longest as f32;
             !has_film_area || point_in_film_area(uv, &points, region_margin)
         },
+        &mut sample_pixel,
     )
     .into_iter()
     .map(|(_, pixel)| pixel)
     .collect()
+}
+
+fn collect_film_area_rgb32(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    geom: &GeometryState,
+    reject_saturated: bool,
+) -> Vec<[f32; 3]> {
+    let (source_width, source_height) = proxy.dimensions();
+    collect_film_area_samples_with(
+        source_width,
+        source_height,
+        geom,
+        reject_saturated,
+        512,
+        |uv| sample_rgb32_nearest_checked(proxy, quality, uv),
+    )
+}
+
+fn collect_film_area_rgb32_with_edge(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    geom: &GeometryState,
+    reject_saturated: bool,
+    sample_edge: u32,
+) -> Vec<[f32; 3]> {
+    let (source_width, source_height) = proxy.dimensions();
+    collect_film_area_samples_with(
+        source_width,
+        source_height,
+        geom,
+        reject_saturated,
+        sample_edge,
+        |uv| sample_rgb32_nearest_checked(proxy, quality, uv),
+    )
+}
+
+fn collect_film_area_rgb16_samples_with_edge(
+    proxy: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+    geom: &GeometryState,
+    reject_saturated: bool,
+    sample_edge: u32,
+) -> Vec<[f32; 3]> {
+    let (source_width, source_height) = proxy.dimensions();
+    collect_film_area_samples_with(
+        source_width,
+        source_height,
+        geom,
+        reject_saturated,
+        sample_edge,
+        |uv| sample_rgb16_nearest_normalized(proxy, uv),
+    )
 }
 
 /// Collect co-sited RGB samples from the ring that borders the confirmed Film
@@ -20022,23 +20174,23 @@ fn collect_film_area_band_rgb32(
     })
 }
 
-fn collect_mapped_rgb32(
-    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
-    quality: Option<&crate::raw_backend::QualityMask>,
+fn collect_mapped_samples_with(
+    source_width: u32,
+    source_height: u32,
+    sample_edge: u32,
     geom: &GeometryState,
     reject_saturated: bool,
     // Film-area analysis passes the full frame; the region callback receives
     // the perspective/lens-warped UV that the renderer uses for its overlay.
     sample_rect: [f32; 4],
     mut in_region: impl FnMut([f32; 2]) -> bool,
+    sample_pixel: &mut impl FnMut([f32; 2]) -> Option<[f32; 3]>,
 ) -> Vec<([f32; 2], [f32; 3])> {
-    const SAMPLE_EDGE: u32 = 512;
-    let (source_width, source_height) = proxy.dimensions();
     let longest = source_width.max(source_height).max(1);
-    let sample_width = ((source_width as f64 / longest as f64) * SAMPLE_EDGE as f64)
+    let sample_width = ((source_width as f64 / longest as f64) * sample_edge as f64)
         .round()
         .max(2.0) as u32;
-    let sample_height = ((source_height as f64 / longest as f64) * SAMPLE_EDGE as f64)
+    let sample_height = ((source_height as f64 / longest as f64) * sample_edge as f64)
         .round()
         .max(2.0) as u32;
     let mut values = Vec::new();
@@ -20070,7 +20222,7 @@ fn collect_mapped_rgb32(
             }
             let source_uv =
                 map_oriented_uv_to_source(oriented_uv, source_width, source_height, geom);
-            let Some(pixel) = sample_rgb32_nearest_checked(proxy, quality, source_uv) else {
+            let Some(pixel) = sample_pixel(source_uv) else {
                 continue;
             };
             if pixel.iter().any(|value| {
@@ -20082,6 +20234,28 @@ fn collect_mapped_rgb32(
         }
     }
     values
+}
+
+fn collect_mapped_rgb32(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    geom: &GeometryState,
+    reject_saturated: bool,
+    sample_rect: [f32; 4],
+    in_region: impl FnMut([f32; 2]) -> bool,
+) -> Vec<([f32; 2], [f32; 3])> {
+    let (source_width, source_height) = proxy.dimensions();
+    let mut sample_pixel = |uv| sample_rgb32_nearest_checked(proxy, quality, uv);
+    collect_mapped_samples_with(
+        source_width,
+        source_height,
+        512,
+        geom,
+        reject_saturated,
+        sample_rect,
+        in_region,
+        &mut sample_pixel,
+    )
 }
 
 /// Matrix from the normalized positive to linear sRGB: the frame's own camera
@@ -50422,6 +50596,96 @@ mod strip_subframe_regression_tests {
     }
 
     #[test]
+    fn polarity_switch_keeps_proxy_pipeline_key_and_prepare_uses_fast_path() {
+        let root = target_phase_a_dir("polarity-proxy-key");
+        let path = root.join("frame.png");
+        image::DynamicImage::ImageRgb8(ImageBuffer::from_fn(32, 24, |x, y| {
+            Rgb([(x * 7 % 256) as u8, (y * 9 % 256) as u8, 120])
+        }))
+        .save_with_format(&path, image::ImageFormat::Png)
+        .unwrap();
+        let path_text = path.to_string_lossy().to_string();
+
+        let state = EngineState::new();
+        let item_arc = Arc::new(RwLock::new(test_item("frame-1", "roll-1", &path_text)));
+        state.items.insert("frame-1".to_string(), item_arc.clone());
+        *write_lock(&state.rolls) = vec![test_roll("roll-1", &[&path_text], &["frame-1"])];
+
+        prepare_proxy_for_test(&state, "frame-1", 2560).unwrap();
+        let runtime_key = {
+            let mut item = write_lock(&item_arc);
+            assert!(item.runtime_pipeline_key.is_some());
+            item.pipeline_state.processing_report.camera_to_display =
+                Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+            item.proxy_image = Some(ImageBuffer::from_pixel(2560, 4, Rgb([1200, 2400, 3600])));
+            item.rendered_thumbnail_base64 = Some("rendered".to_string());
+            item.runtime_frame_base = Some([0.1, 0.2, 0.3]);
+            item.runtime_frame_highlight = Some(0.25);
+            item.runtime_pipeline_key.clone().unwrap()
+        };
+
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        persistence::init_schema(&connection).unwrap();
+        connection
+            .execute(
+                "INSERT INTO image_states
+                 (frame_id, roll_id, file_path, film_polarity, embedded_thumb_base64,
+                  thumbnail_base64, rendered_thumb_base64)
+                 VALUES (?1, ?2, ?3, 'negative', 'embedded', 'rendered', 'rendered')",
+                rusqlite::params!["frame-1", "roll-1", path_text],
+            )
+            .unwrap();
+        set_frames_film_polarity_with_connection(
+            &connection,
+            std::slice::from_ref(&item_arc),
+            FilmPolarity::Positive,
+        )
+        .unwrap();
+
+        {
+            let item = read_lock(&item_arc);
+            assert_eq!(item.params.film_polarity, FilmPolarity::Positive);
+            assert!(item.proxy_image.is_some());
+            assert_eq!(
+                item.runtime_pipeline_key.as_deref(),
+                Some(runtime_key.as_str())
+            );
+            assert!(item.rendered_thumbnail_base64.is_none());
+            assert!(item.runtime_pipeline_state.is_none());
+            assert!(item.runtime_density_provenance.is_none());
+            assert!(item.runtime_frame_base.is_none());
+            assert!(item.runtime_frame_highlight.is_none());
+            assert!(item
+                .effective_pipeline_state()
+                .processing_report
+                .camera_to_display
+                .is_some());
+        }
+        let thumbnail: String = connection
+            .query_row(
+                "SELECT thumbnail_base64 FROM image_states WHERE frame_id = 'frame-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(thumbnail, "embedded");
+
+        std::fs::write(&path, b"not a decodable image").unwrap();
+        let prepared = prepare_proxy_for_test(&state, "frame-1", 2560).unwrap();
+        assert_eq!(prepared.long_edge, 2560);
+        {
+            let item = read_lock(&item_arc);
+            assert_eq!(item.proxy_image.as_ref().unwrap().dimensions(), (2560, 4));
+            assert_eq!(
+                item.runtime_pipeline_key.as_deref(),
+                Some(runtime_key.as_str())
+            );
+            assert_eq!(prepared.pipeline_state, item.pipeline_state);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn first_split_resets_parent_geometry_base_color_and_dust_for_new_subframes() {
         let mut connection = rusqlite::Connection::open_in_memory().unwrap();
         persistence::init_schema(&connection).unwrap();
@@ -53524,9 +53788,22 @@ mod phase_c_positive_preprocess_tests {
         let mut report_subframes = Vec::new();
         for (index, region) in regions.iter().enumerate() {
             let cropped = crate::source_region::crop_f32(&parent_working, region);
+            let compute_started = std::time::Instant::now();
             let (limits, preprocess, analysis, effective_rect) =
                 compute_positive_preprocess_analysis(&cropped, None, &geometry, &pipeline)
                     .unwrap_or_else(|error| panic!("_1464043 subframe {index}: {error}"));
+            let compute_ms = compute_started.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[Phase C] _1464043 subframe {} single compute_positive_preprocess_analysis: {:.2} ms",
+                index + 1,
+                compute_ms
+            );
+            assert!(
+                compute_ms < 50.0,
+                "_1464043 subframe {} positive preprocessing analysis took {:.2} ms (target < 50 ms)",
+                index + 1,
+                compute_ms
+            );
             assert_eq!(limits.d_min, [0.0; 3]);
             assert_eq!(limits.d_max, [3.0; 3]);
             assert!((-0.5..=1.0).contains(&preprocess.exposure_ev));
