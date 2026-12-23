@@ -78,12 +78,34 @@ assert.match(
     /if \(isCalibrationMode\) exitCalibrationMode\(\);/,
     'switching to Positive must leave the negative film-area blocker',
 );
+assert.match(
+    selectFilmModeSource,
+    /filmPolarity: 'positive'[\s\S]{0,220}?const syncedParams = saveCurrentState\(\);\s*await updateBackendParams\(targetId, syncedParams, developOperationRevision\);\s*if \(activeId !== targetId \|\| requestToken !== currentImageRequestToken\) return;/,
+    'switching from Negative to Positive must persist the synced parameters with stale-request protection',
+);
+assert.ok(
+    (selectFilmModeSource.match(/imageStates\.set\(targetId, \{/g) || []).length >= 2,
+    'both polarity switch branches must refresh the imageStates cache after persistence',
+);
 assert.match(main, /function setActiveFrameInversion\(/);
 assert.match(main, /invoke\('set_frame_inversion'/);
 assert.match(main, /resetLocalDensityDefaults\(polarity\);/);
 assert.match(main, /function densityDefaultsForPolarity\(polarity\)/);
 assert.match(main, /\? \{ dMin: \[0\.0, 0\.0, 0\.0\], dMax: \[3\.0, 3\.0, 3\.0\] \}/);
 assert.match(main, /function applyLibraryPolarity\(/);
+const applyLibraryStart = main.indexOf('async function applyLibraryPolarity(');
+const applyLibraryEnd = main.indexOf(
+    "libraryGrid?.addEventListener('contextmenu'",
+    applyLibraryStart
+);
+const applyLibrarySource = main.slice(applyLibraryStart, applyLibraryEnd);
+assert.ok(applyLibraryStart >= 0 && applyLibraryEnd > applyLibraryStart);
+assert.match(applyLibrarySource, /const requestToken = currentImageRequestToken;/);
+assert.match(
+    applyLibrarySource,
+    /await updateBackendParams\(targetId, syncedParams, developOperationRevision\);\s*if \(activeId !== targetId \|\| requestToken !== currentImageRequestToken\) return;\s*imageStates\.set\(targetId, \{/,
+    'library polarity changes must persist and refresh imageStates',
+);
 assert.match(main, /data-library-context-action/);
 assert.match(main, /invoke\('set_frames_film_polarity'/);
 assert.match(main, /invoke\('set_roll_film_polarity'/);
@@ -100,11 +122,37 @@ assert.doesNotMatch(
 );
 assert.match(main, /linearSrgbToDisplay\(pow\(display_linear/);
 assert.match(main, /function runAutoOptimize\(/);
+const runAutoOptimizeStart = main.indexOf('async function runAutoOptimize(');
+const runAutoOptimizeEnd = main.indexOf(
+    "document.getElementById('btn-reset-crop')",
+    runAutoOptimizeStart
+);
+const runAutoOptimizeSource = main.slice(runAutoOptimizeStart, runAutoOptimizeEnd);
+assert.ok(runAutoOptimizeStart >= 0 && runAutoOptimizeEnd > runAutoOptimizeStart);
+assert.match(
+    runAutoOptimizeSource,
+    /const syncedParams = saveCurrentState\(\);\s*await updateBackendParams\(targetId, syncedParams, generation\);\s*if \(targetId !== activeId \|\| generation !== developOperationRevision\) return false;\s*imageStates\.set\(targetId, \{/,
+    'Preprocess must refresh imageStates after its backend write succeeds',
+);
 assert.match(main, /positiveOptimize: true/);
 assert.match(main, /if \(currentFilmPolarity === 'positive'\)[\s\S]{0,80}?await runAutoOptimize\(\);/);
 assert.match(main, /'develop\.autoOptimize'/);
 assert.match(main, /'develop\.autoPreprocessRoll'/);
 assert.match(main, /function positiveFrameHasProcessedState\(/);
+const processedStateStart = main.indexOf('function positiveFrameHasProcessedState(');
+const processedStateEnd = main.indexOf('// Master D-Min/D-Max', processedStateStart);
+const processedStateSource = main.slice(processedStateStart, processedStateEnd);
+assert.ok(processedStateStart >= 0 && processedStateEnd > processedStateStart);
+assert.match(
+    processedStateSource,
+    /if \(Boolean\(currentPositivePreprocess\?\.enabled\)\) return true;/,
+    'processed positive state must come from the live currentPositivePreprocess',
+);
+assert.doesNotMatch(
+    processedStateSource,
+    /imageStates/,
+    'processed positive state must not depend on the lagging imageStates cache'
+);
 assert.match(
     main,
     /const needsPrimaryAction = currentFilmPolarity === 'positive'[\s\S]{0,100}?!positiveFrameHasProcessedState\(\)/,
@@ -164,6 +212,25 @@ assert.match(
     pasteHandlerSource,
     /if \(currentFilmPolarity === 'positive' \|\| proxyHasAnalyzedBase \|\| currentInversionEnabled\) \{\s*requestThumbnailSync\(\);/,
     'pasting onto a positive frame must refresh its thumbnail',
+);
+const importPolarityStart = main.indexOf("listen('import_polarity_updated'");
+const importPolarityEnd = main.indexOf("listen('import_complete'", importPolarityStart);
+const importPolaritySource = main.slice(importPolarityStart, importPolarityEnd);
+assert.ok(importPolarityStart >= 0 && importPolarityEnd > importPolarityStart);
+assert.match(
+    importPolaritySource,
+    /if \(polarity === 'positive' && isCalibrationMode\) exitCalibrationMode\(\);/,
+    'an import polarity update to Positive must leave negative calibration mode',
+);
+assert.match(
+    importPolaritySource,
+    /imageStates\.delete\(activeId\);\s*histogramReadbackReady = false;/,
+    'an import polarity update must drop stale cache and histogram state',
+);
+assert.match(
+    importPolaritySource,
+    /revealPreviewCanvasIfReady\(activeId\);\s*renderWebGL\(\);\s*requestRender\(\);/,
+    'an active import polarity update must refresh the ready preview canvas',
 );
 assert.match(main, /const resetPositiveFilm = currentFilmPolarity === 'positive';/);
 assert.match(main, /autoInvertAppliedActiveImage = resetPositiveFilm;/);

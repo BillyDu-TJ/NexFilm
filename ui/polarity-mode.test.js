@@ -14,6 +14,10 @@ function assertArrayEqual(actual, expected, message) {
     assert.deepEqual(Array.from(actual), expected, message);
 }
 
+function plain(value) {
+    return JSON.parse(JSON.stringify(value));
+}
+
 function extract(startMarker, endMarker) {
     const start = main.indexOf(startMarker);
     const end = main.indexOf(endMarker, start);
@@ -33,6 +37,8 @@ const polaritySource = [
     extract('function updatePolarityUI(', '// Base analysis belongs'),
     extract('function applyCachedFrameState(', 'function uniqueItemsByPath('),
     extract('async function selectFilmMode(', 'async function setActiveFrameInversion('),
+    extract('async function runAutoOptimize(', "document.getElementById('btn-reset-crop')"),
+    extract('function exitCalibrationMode()', 'btnRecalibrate.addEventListener'),
     extract('async function restoreEditHistory(', "window.addEventListener('keydown'"),
 ].join('\n');
 
@@ -41,6 +47,13 @@ const pasteHandlerMatch = main.match(
 );
 assert.ok(pasteHandlerMatch, 'Paste Settings handler source was not found');
 const pasteHandlerSource = `async function runPasteHandler() {${pasteHandlerMatch[1]}\n}`;
+
+const importPolarityHandlerMatch = main.match(
+    /listen\('import_polarity_updated', \(event\) => \{([\s\S]*?)\n\}\);/
+);
+assert.ok(importPolarityHandlerMatch, 'import_polarity_updated listener was not found');
+const importPolarityHandlerSource =
+    `function handleImportPolarityUpdated(event) {${importPolarityHandlerMatch[1]}\n}`;
 
 function fakeButton(id) {
     return {
@@ -137,6 +150,8 @@ function createContext(overrides = {}) {
         currentBaseColor: null,
         currentProxyDomain: 'legacy_linear_srgb',
         isCalibrationMode: false,
+        calibrationRevision: 0,
+        calibrationDragState: null,
         autoInvertRollProgress: null,
         isCropMode: false,
         developOperationRevision: 3,
@@ -166,8 +181,14 @@ function createContext(overrides = {}) {
         },
         flushDustCommitQueue: async () => {},
         commitDustSpots: async () => {},
-        updateBackendParams: async (...args) => {
-            calls.backendParams.push(args);
+        updateBackendParams: async (targetId, params, generation) => {
+            calls.backendParams.push([targetId, params, generation]);
+            return context.invoke('update_tuning_parameters', {
+                id: targetId,
+                params,
+                rollId: context.findKnownItem(targetId)?.roll_id || 'LOOSE_DEFAULT',
+                generation,
+            });
         },
         setMode(mode) {
             context.currentFilmMode = mode === 'BW' || mode === 'B&W' ? 'BW' : 'Color';
@@ -199,6 +220,7 @@ function createContext(overrides = {}) {
             context.proxyPixels = new Uint16Array(4);
             return true;
         },
+        ensureProxyPrepared: async () => true,
         revealPreviewCanvasIfReady: (id, token) => {
             calls.revealPreviewCanvas.push({ id, token });
             return true;
@@ -229,7 +251,13 @@ function createContext(overrides = {}) {
         hideThumbnailPlaceholder() {},
         showThumbnailPlaceholder() {},
         uprightThumbnailSrc: async src => src,
-        document: { getElementById: () => ({}) },
+        setDevelopInspectorCalibrationLocked() {},
+        document: {
+            getElementById: () => ({
+                classList: { add() {}, remove() {} },
+                style: {},
+            }),
+        },
         NexFilmGeometry: { normalizeGeometryState: value => value },
         rememberItem(item) {
             if (!item?.id) return item;
@@ -654,6 +682,222 @@ function createContext(overrides = {}) {
         assertArrayEqual(context.currentDMin, [0.15, 0.15, 0.15]);
         assertArrayEqual(context.currentDMax, [2.9, 2.9, 2.9]);
         assert.equal(context.exposureValue, 0.4);
+    }
+
+    {
+        const context = createContext();
+        context.currentFilmPolarity = 'negative';
+        context.currentFilmMode = 'BW';
+        context.currentInversionEnabled = false;
+        context.currentDMin = [0.2, 0.2, 0.2];
+        context.currentDMax = [1.8, 1.8, 1.8];
+        context.setPositivePreprocess({
+            enabled: true,
+            wb_gain: [1.04, 1.0, 0.96],
+            exposure_ev: 0.5,
+            shadow_lift: 0.4,
+            highlight_rolloff: 0.5,
+        });
+        context.upsertLibraryItem({
+            id: 'frame-1',
+            roll_id: 'roll-1',
+            film_polarity: 'negative',
+            film_mode: 'BW',
+            embedded_thumbnail_base64: 'embedded-thumb',
+            rendered_thumbnail_base64: 'rendered-thumb',
+        });
+        await context.selectFilmMode('positive');
+
+        assert.equal(context.calls.invoke[0].command, 'set_frames_film_polarity');
+        assert.equal(context.calls.invoke[0].args.polarity, 'positive');
+        assert.equal(context.calls.invoke[0].args.frameIds[0], 'frame-1');
+        const updateIndex = context.calls.invoke.findIndex(
+            call => call.command === 'update_tuning_parameters'
+        );
+        assert.ok(
+            updateIndex > 0,
+            'switching from a BW negative to Positive must persist synced parameters'
+        );
+        const updateCall = context.calls.invoke[updateIndex];
+        assert.equal(updateCall.args.id, 'frame-1');
+        assert.equal(updateCall.args.params.film_mode, 'Color');
+        assert.equal(updateCall.args.params.film_polarity, 'positive');
+        assert.equal(updateCall.args.params.inversion_enabled, false);
+        assert.equal(updateCall.args.params.positive_preprocess.enabled, false);
+        assert.equal(context.calls.backendParams.length, 1);
+        assert.equal(context.currentFilmMode, 'Color');
+        assert.equal(context.getPositivePreprocess().enabled, false);
+        const cached = context.imageStates.get('frame-1');
+        assert.ok(cached, 'selectFilmMode must refresh imageStates');
+        assert.deepEqual(plain(cached.params), plain(updateCall.args.params));
+        assert.deepEqual(plain(cached.geom), plain(context.current_geom));
+        assert.deepEqual(plain(cached.pipeline_state), plain(context.currentPipelineState));
+    }
+
+    {
+        const context = createContext();
+        context.currentFilmPolarity = 'positive';
+        context.currentInversionEnabled = false;
+        context.currentFilmMode = 'Color';
+        context.activeProxyIsFull = true;
+        context.proxyPixels = new Uint16Array(4);
+        context.currentDMin = [0.05, 0.04, 0.03];
+        context.currentDMax = [2.6, 2.6, 2.6];
+        context.setPositivePreprocess({
+            enabled: true,
+            wb_gain: [1.04, 1.0, 0.96],
+            exposure_ev: 0.5,
+            shadow_lift: 0.4,
+            highlight_rolloff: 0.5,
+        });
+        context.updatePolarityUI();
+        assert.equal(context.btnAutoColor.classList.contains('is-primary-invert'), false);
+
+        await context.selectFilmMode('negative');
+        assert.equal(context.currentFilmPolarity, 'negative');
+        await context.selectFilmMode('positive');
+        assert.equal(context.currentFilmPolarity, 'positive');
+        assert.equal(context.getPositivePreprocess().enabled, false);
+        assert.equal(
+            context.btnAutoColor.classList.contains('is-primary-invert'),
+            true,
+            'returning to an unprocessed Positive must highlight Preprocess again'
+        );
+
+        const staleState = context.imageStates.get('frame-1') || {};
+        context.imageStates.set('frame-1', {
+            ...staleState,
+            params: {
+                ...(staleState.params || {}),
+                positive_preprocess: { enabled: true },
+            },
+        });
+        context.updatePolarityUI();
+        assert.equal(
+            context.btnAutoColor.classList.contains('is-primary-invert'),
+            true,
+            'stale imageStates must not hide the live unprocessed state'
+        );
+
+        const beforeBackendCalls = context.calls.backendParams.length;
+        let releaseBackendUpdate;
+        const pendingBackendUpdate = new Promise(resolve => {
+            releaseBackendUpdate = resolve;
+        });
+        context.updateBackendParams = (...args) => {
+            context.calls.backendParams.push(args);
+            return pendingBackendUpdate;
+        };
+        context.invoke = async (command, args) => {
+            context.calls.invoke.push({ command, args });
+            if (command === 'analyze_proxy_density_limits') {
+                return {
+                    d_min: [0.02, 0.02, 0.02],
+                    d_max: [2.6, 2.6, 2.6],
+                    positive_preprocess: {
+                        enabled: true,
+                        wb_gain: [1.03, 1.0, 0.97],
+                        exposure_ev: 0.4,
+                        shadow_lift: 0.6,
+                        highlight_rolloff: 0.5,
+                    },
+                };
+            }
+            return {};
+        };
+        const optimize = context.runAutoOptimize();
+        for (
+            let turn = 0;
+            turn < 100 && context.calls.backendParams.length === beforeBackendCalls;
+            turn++
+        ) {
+            await Promise.resolve();
+        }
+        assert.equal(
+            context.calls.backendParams.length,
+            beforeBackendCalls + 1,
+            'Preprocess must reach backend persistence'
+        );
+        assert.equal(context.getPositivePreprocess().enabled, true);
+        assert.equal(
+            context.btnAutoColor.classList.contains('is-primary-invert'),
+            false,
+            'Preprocess must clear the highlight before backend persistence completes'
+        );
+        releaseBackendUpdate();
+        assert.equal(await optimize, true);
+        const cached = context.imageStates.get('frame-1');
+        assert.ok(cached, 'runAutoOptimize must refresh imageStates');
+        assert.deepEqual(
+            plain(cached.params),
+            plain(context.calls.backendParams[beforeBackendCalls][1])
+        );
+        assert.equal(cached.params.positive_preprocess.enabled, true);
+        assert.deepEqual(plain(cached.geom), plain(context.current_geom));
+        assert.deepEqual(plain(cached.pipeline_state), plain(context.currentPipelineState));
+    }
+
+    {
+        const context = createContext();
+        context.currentFilmPolarity = 'negative';
+        context.currentInversionEnabled = true;
+        context.currentFilmMode = 'Color';
+        context.currentDMin = [0.2, 0.2, 0.2];
+        context.currentDMax = [1.8, 1.8, 1.8];
+        context.isCalibrationMode = true;
+        context.calibrationRevision = 0;
+        context.activeProxyIsFull = true;
+        context.proxyPixels = new Uint16Array(4);
+        context.histogramReadbackReady = true;
+        context.imageStates.set('frame-1', {
+            params: { film_polarity: 'negative' },
+            geom: {},
+            pipeline_state: {},
+        });
+        context.importEventMatchesSession = () => true;
+        context.upsertLibraryItem({
+            id: 'frame-1',
+            film_polarity: 'negative',
+            inversion_enabled: true,
+            embedded_thumbnail_base64: 'embedded-thumb',
+            rendered_thumbnail_base64: 'rendered-thumb',
+        });
+        context.calls.revealPreviewCanvas.length = 0;
+        context.calls.renderWebGL = 0;
+        context.calls.requestRender = 0;
+        vm.runInContext(importPolarityHandlerSource, context, {
+            filename: 'ui/main.js#import_polarity_updated',
+        });
+        context.handleImportPolarityUpdated({
+            payload: {
+                polarity: 'positive',
+                frame_ids: ['frame-1'],
+                roll_id: 'roll-1',
+            },
+        });
+
+        assert.equal(
+            context.isCalibrationMode,
+            false,
+            'import polarity update must leave negative calibration mode'
+        );
+        assert.equal(context.calibrationRevision, 1);
+        assert.equal(context.imageStates.has('frame-1'), false);
+        assert.equal(context.histogramReadbackReady, false);
+        assert.equal(context.currentFilmPolarity, 'positive');
+        assert.equal(context.currentInversionEnabled, false);
+        assert.equal(context.autoInvertAppliedActiveImage, true);
+        assert.equal(context.btnModePositive.classList.contains('is-active'), true);
+        assert.equal(context.btnModeNegative.classList.contains('is-active'), false);
+        assert.equal(context.btnAutoColor.dataset.i18n, 'develop.autoOptimize');
+        assert.equal(context.btnAutoColor.textContent, 'Preprocess');
+        assert.equal(context.btnAutoColor.classList.contains('is-primary-invert'), true);
+        assert.equal(context.calls.revealPreviewCanvas.length, 1);
+        assert.equal(context.calls.revealPreviewCanvas[0].id, 'frame-1');
+        assert.equal(context.calls.renderWebGL, 1);
+        assert.equal(context.calls.requestRender, 2);
+        assert.equal(context.findKnownItem('frame-1').film_polarity, 'positive');
+        assert.equal(context.findKnownItem('frame-1').inversion_enabled, false);
     }
 
     console.log('Polarity mode and cross-polarity edit-state tests passed.');

@@ -40,6 +40,7 @@ const availabilitySource = extract(
                 ['frame-3', 'keep'],
             ]),
             activeId: null,
+            currentImageRequestToken: 1,
             renderLibraryAndFilmstrip: async skipFetch => {
                 renderCalls.push(skipFetch);
             },

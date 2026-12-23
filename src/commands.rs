@@ -223,7 +223,7 @@ mod polarity_import_tests {
             "DSC00416.ARW".to_string(),
             "维罗纳 135 全能4000363.ARW".to_string(),
             "乐凯_异常/000947900001.tif".to_string(),
-            "lr拼接/_DSC7782-Pano.dng".to_string(),
+            "lr拼接_彩负/_DSC7782-Pano.dng".to_string(),
             "lr拼接_黑白/_DSC7807-Pano.dng".to_string(),
             "红外除尘扫描原片/2026-08-11-0001.tif".to_string(),
         ];
@@ -52415,6 +52415,14 @@ mod phase_c_positive_preprocess_tests {
         [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
     }
 
+    fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
+        if edge1 <= edge0 {
+            return if value >= edge1 { 1.0 } else { 0.0 };
+        }
+        let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
     fn reference_srgb_encode(value: f32) -> f32 {
         let linear = value.max(0.0);
         let encoded = if linear <= 0.0031308 {
@@ -52446,16 +52454,16 @@ mod phase_c_positive_preprocess_tests {
         };
         let mut y = luma(color);
         let shadow_lift = params.shadow_lift.clamp(0.0, 1.0);
-        if shadow_lift > 0.0 && y > 1.0e-6 {
-            let t = y.clamp(0.0, 1.0);
-            let anchor_t = ((y - 0.0015) / 0.0045).clamp(0.0, 1.0);
-            let black_anchor = anchor_t * anchor_t * (3.0 - 2.0 * anchor_t);
-            let lift = shadow_lift * 1.45 * y * (1.0 - t).powi(3) / (y + 0.045) * black_anchor;
-            let y_lifted = y + lift;
-            let scaled = color.map(|value| value * (y_lifted / y));
-            let chroma_t = ((y - 0.002) / 0.008).clamp(0.0, 1.0);
-            let chroma = chroma_t * chroma_t * (3.0 - 2.0 * chroma_t);
-            color = scaled.map(|value| y_lifted + (value - y_lifted) * chroma);
+        if shadow_lift > 0.0 && y > 0.0 {
+            let black_anchor = smoothstep(0.0015, 0.006, y);
+            let shadow_gain = 1.0 + shadow_lift * 1.25 * (-y / 0.085).exp() * black_anchor;
+            let y_lifted = y * shadow_gain;
+            let chroma = smoothstep(0.002, 0.01, y);
+            color = [
+                y_lifted + (color[0] * shadow_gain - y_lifted) * chroma,
+                y_lifted + (color[1] * shadow_gain - y_lifted) * chroma,
+                y_lifted + (color[2] * shadow_gain - y_lifted) * chroma,
+            ];
         }
         y = luma(color);
         let rolloff = params.highlight_rolloff.clamp(0.0, 1.0);
@@ -52942,7 +52950,22 @@ mod phase_c_positive_preprocess_tests {
                 .d_max
                 .iter()
                 .all(|value| (2.20..=3.20).contains(value)));
-            assert!(analysis.after.p50 > analysis.before.p50);
+            assert!(
+                analysis.after.p50 > analysis.before.p50,
+                "{name}: preprocess did not lift the median: before={} after={} d_min={:?} d_max={:?} exposure_ev={} shadow_lift={} wb_gain={:?}",
+                analysis.before.p50,
+                analysis.after.p50,
+                limits.d_min,
+                limits.d_max,
+                preprocess.exposure_ev,
+                preprocess.shadow_lift,
+                preprocess.wb_gain
+            );
+            assert!(
+                analysis.after.p50 <= 0.36,
+                "{name}: positive preprocess median is overexposed: {}",
+                analysis.after.p50
+            );
             assert!(analysis.after.p98 <= 1.0 + 1.0e-4);
             let geometric_mean =
                 (preprocess.wb_gain[0] * preprocess.wb_gain[1] * preprocess.wb_gain[2]).cbrt();
@@ -52993,6 +53016,9 @@ mod phase_c_positive_preprocess_tests {
                 save_tiff16(&output_dir.join(format!("{stem}_after.tif")), &after);
                 save_jpeg8(&output_dir.join(format!("{stem}_after.jpg")), &after);
             }
+            if name == "_1464071.RW2" {
+                save_jpeg8(&output_dir.join(format!("{stem}_after.jpg")), &after);
+            }
             report_frames.push(serde_json::json!({
                 "file": name,
                 "source": path.to_string_lossy(),
@@ -53030,7 +53056,8 @@ mod phase_c_positive_preprocess_tests {
                 "outputs": {
                     "before_tiff": "_1464043_before.tif",
                     "after_tiff": "_1464043_after.tif",
-                    "after_jpeg": "_1464043_after.jpg"
+                    "after_jpeg": "_1464043_after.jpg",
+                    "after_jpeg_1464071": "_1464071_after.jpg"
                 }
             }))
             .unwrap(),

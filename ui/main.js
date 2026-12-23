@@ -456,8 +456,7 @@ function resetLocalDensityDefaults(polarity) {
 }
 
 function positiveFrameHasProcessedState() {
-    const params = activeId ? imageStates.get(activeId)?.params : null;
-    if (params?.positive_preprocess?.enabled) return true;
+    if (Boolean(currentPositivePreprocess?.enabled)) return true;
     const defaults = densityDefaultsForPolarity('positive');
     const endpointsChanged = currentDMin.some(
         (value, index) => Math.abs(Number(value) - defaults.dMin[index]) > 1e-4
@@ -4710,14 +4709,12 @@ function initWebGL({ quiet = false } = {}) {
         float rolloff = clamp(u_positive_highlight_rolloff, 0.0, 1.0);
         vec3 color = max(rgb * gain, vec3(0.0)) * exp2(exposure);
         float y = getLuma(color);
-        if (shadowLift > 0.0 && y > 1e-6) {
-            float t = clamp(y, 0.0, 1.0);
-            float blackAnchor = smoothstep(0.0015, 0.006, y);
-            float lift = shadowLift * 1.45 * y * pow(1.0 - t, 3.0) / (y + 0.045) * blackAnchor;
-            float yLifted = y + lift;
-            vec3 scaled = color * (yLifted / y);
+        if (shadowLift > 0.0 && y > 0.0) {
+            float black_anchor = smoothstep(0.0015, 0.006, y);
+            float shadow_gain = 1.0 + shadowLift * 1.25 * exp(-y / 0.085) * black_anchor;
+            float y_lifted = y * shadow_gain;
             float chroma = smoothstep(0.002, 0.01, y);
-            color = mix(vec3(yLifted), scaled, chroma);
+            color = mix(vec3(y_lifted), color * shadow_gain, chroma);
         }
         y = getLuma(color);
         float knee = mix(0.96, 0.68, rolloff);
@@ -10714,6 +10711,7 @@ function openLibraryContextMenu(event, itemId) {
 }
 
 async function applyLibraryPolarity(polarity) {
+    const requestToken = currentImageRequestToken;
     const ids = libraryContextSelection.slice();
     closeLibraryContextMenu();
     if (ids.length === 0) return;
@@ -10754,6 +10752,12 @@ async function applyLibraryPolarity(polarity) {
             const syncedParams = saveCurrentState();
             await updateBackendParams(targetId, syncedParams, developOperationRevision);
             if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+            imageStates.set(targetId, {
+                ...(imageStates.get(targetId) || {}),
+                params: JSON.parse(JSON.stringify(syncedParams)),
+                geom: JSON.parse(JSON.stringify(current_geom)),
+                pipeline_state: JSON.parse(JSON.stringify(currentPipelineState)),
+            });
             updatePolarityUI();
             updateDustModeAvailability();
             histogramReadbackReady = false;
@@ -12176,7 +12180,15 @@ async function selectFilmMode(target) {
                 baseAnalyzed: false,
                 fallbackToEmbedded: true,
             });
-            saveCurrentState();
+            const syncedParams = saveCurrentState();
+            await updateBackendParams(targetId, syncedParams, developOperationRevision);
+            if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+            imageStates.set(targetId, {
+                ...(imageStates.get(targetId) || {}),
+                params: JSON.parse(JSON.stringify(syncedParams)),
+                geom: JSON.parse(JSON.stringify(current_geom)),
+                pipeline_state: JSON.parse(JSON.stringify(currentPipelineState)),
+            });
             updatePolarityUI();
             updateDustModeAvailability();
             histogramReadbackReady = false;
@@ -12240,6 +12252,12 @@ async function selectFilmMode(target) {
         const syncedParams = saveCurrentState();
         await updateBackendParams(targetId, syncedParams, developOperationRevision);
         if (activeId !== targetId || requestToken !== currentImageRequestToken) return;
+        imageStates.set(targetId, {
+            ...(imageStates.get(targetId) || {}),
+            params: JSON.parse(JSON.stringify(syncedParams)),
+            geom: JSON.parse(JSON.stringify(current_geom)),
+            pipeline_state: JSON.parse(JSON.stringify(currentPipelineState)),
+        });
         updatePolarityUI();
         updateDustModeAvailability();
         histogramReadbackReady = false;
@@ -14871,8 +14889,15 @@ async function runAutoOptimize() {
         updatePolarityUI();
         updateDMinMaxDisplay();
         applyMasterDensityOffsetSliders();
-        await updateBackendParams(targetId, saveCurrentState(), generation);
+        const syncedParams = saveCurrentState();
+        await updateBackendParams(targetId, syncedParams, generation);
         if (targetId !== activeId || generation !== developOperationRevision) return false;
+        imageStates.set(targetId, {
+            ...(imageStates.get(targetId) || {}),
+            params: JSON.parse(JSON.stringify(syncedParams)),
+            geom: JSON.parse(JSON.stringify(current_geom)),
+            pipeline_state: JSON.parse(JSON.stringify(currentPipelineState)),
+        });
         if (!activeProxyIsFull) {
             await reloadDevelopProxy(geomSnapshot, { showLoading: false });
         } else {
@@ -17067,17 +17092,22 @@ listen('import_polarity_updated', (event) => {
     allLibraryItems.forEach(applyToItem);
     ids.forEach(id => applyToItem(itemIndex.get(id)));
     if (activeId && ids.has(activeId)) {
+        if (polarity === 'positive' && isCalibrationMode) exitCalibrationMode();
         currentFilmPolarity = polarity;
         currentInversionEnabled = false;
         autoInvertAppliedActiveImage = polarity === 'positive';
         resetLocalDensityDefaults(polarity);
         proxyHasAnalyzedBase = false;
         activeFrameKeepsRollAnchorNegative = false;
+        imageStates.delete(activeId);
+        histogramReadbackReady = false;
         updatePolarityUI();
         updateDustModeAvailability();
-        if (!activeProxyIsFull) {
+        if (!activeProxyIsFull || !proxyPixels) {
             void ensureProxyDisplayed(activeId, { persistThumbnail: false }).catch(() => {});
         } else {
+            revealPreviewCanvasIfReady(activeId);
+            renderWebGL();
             requestRender();
         }
     }
