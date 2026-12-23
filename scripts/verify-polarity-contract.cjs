@@ -111,6 +111,24 @@ assert.match(main, /invoke\('set_frames_film_polarity'/);
 assert.match(main, /invoke\('set_roll_film_polarity'/);
 assert.match(main, /frameId: item\.id/);
 assert.match(main, /u_film_polarity/);
+assert.match(main, /uniform vec3 u_positive_black_floor;/);
+assert.match(main, /exposure_ev: finite\(source\.exposure_ev, -0\.5, 1\.0, 0\.0\)/);
+assert.match(main, /black_floor: blackFloor,/);
+assert.match(main, /Math\.min\(0\.035, Math\.max\(0\.0, numeric\)\)/);
+assert.match(
+    main,
+    /u_positive_black_floor_loc = gl\.getUniformLocation\(shaderProgram, "u_positive_black_floor"\);/
+);
+assert.match(
+    main,
+    /baseUniform3fv\(u_positive_black_floor_loc, positivePreprocess\.black_floor\);/
+);
+assert.match(main, /float black_anchor = smoothstep\(0\.002, 0\.010, y\);/);
+assert.match(
+    main,
+    /float shadow_gain = 1\.0 \+ shadowLift \* 0\.55 \* exp\(-y \/ 0\.075\) \* black_anchor;/
+);
+assert.match(main, /float chroma = smoothstep\(0\.002, 0\.012, y\);/);
 assert.match(main, /vec3 input_density = -log\(max\(raw_rgb/);
 assert.match(main, /POSITIVE_DENSITY_RANGE = 3\.0/);
 assert.match(main, /vec3 transmission = pow\(vec3\(10\.0\), -output_density\);/);
@@ -300,6 +318,11 @@ assert.match(appState, /pub enum FilmPolarity/);
 assert.match(appState, /pub inversion_enabled: bool/);
 assert.match(appState, /pub film_polarity: FilmPolarity/);
 assert.match(appState, /pub frame_ids: Vec<String>/);
+assert.match(appState, /pub black_floor: \[f32; 3\]/);
+assert.match(appState, /#\[serde\(default\)\]\s*pub black_floor: \[f32; 3\]/);
+assert.match(positivePreprocess, /params\s*\.black_floor/);
+assert.match(positivePreprocess, /POSITIVE_WB_MIN_GAIN: f32 = 0\.82/);
+assert.match(positivePreprocess, /POSITIVE_WB_MAX_GAIN: f32 = 1\.22/);
 assert.match(commands, /fn map_positive_density_to_linear\(/);
 assert.match(commands, /map_positive_density_to_linear\(/);
 assert.match(commands, /params\.inversion_enabled = true;/);

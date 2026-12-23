@@ -83,6 +83,18 @@ pub fn apply_positive_preprocess(rgb: [f32; 3], params: &PositivePreprocessParam
     if !params.enabled {
         return rgb;
     }
+    let floor = params.black_floor.map(|value| {
+        if value.is_finite() {
+            value.clamp(0.0, 0.035)
+        } else {
+            0.0
+        }
+    });
+    let clean = [
+        ((rgb[0] - floor[0]).max(0.0)) / (1.0 - floor[0]).max(0.5),
+        ((rgb[1] - floor[1]).max(0.0)) / (1.0 - floor[1]).max(0.5),
+        ((rgb[2] - floor[2]).max(0.0)) / (1.0 - floor[2]).max(0.5),
+    ];
     let gain = params.wb_gain.map(|value| {
         if value.is_finite() {
             value.clamp(POSITIVE_WB_MIN_GAIN, POSITIVE_WB_MAX_GAIN)
@@ -91,15 +103,15 @@ pub fn apply_positive_preprocess(rgb: [f32; 3], params: &PositivePreprocessParam
         }
     });
     let exposure = if params.exposure_ev.is_finite() {
-        params.exposure_ev.clamp(-0.6, 1.8)
+        params.exposure_ev.clamp(-0.5, 1.0)
     } else {
         0.0
     };
     let exposure_gain = 2.0f32.powf(exposure);
     let mut color = [
-        (rgb[0] * gain[0]).max(0.0) * exposure_gain,
-        (rgb[1] * gain[1]).max(0.0) * exposure_gain,
-        (rgb[2] * gain[2]).max(0.0) * exposure_gain,
+        (clean[0] * gain[0]).max(0.0) * exposure_gain,
+        (clean[1] * gain[1]).max(0.0) * exposure_gain,
+        (clean[2] * gain[2]).max(0.0) * exposure_gain,
     ];
 
     let shadow_lift = if params.shadow_lift.is_finite() {
@@ -109,15 +121,10 @@ pub fn apply_positive_preprocess(rgb: [f32; 3], params: &PositivePreprocessParam
     };
     let mut y = positive_luma(color);
     if shadow_lift > 0.0 && y > 0.0 {
-        // D-Max black anchor: mapped film rebate sits just above zero, and a
-        // full-strength lift there would turn it visibly gray. The linear
-        // multiplicative shadow gain keeps f'(y) > 0 across the whole range.
-        let black_anchor = smoothstep(0.0015, 0.006, y);
-        let shadow_gain = 1.0 + shadow_lift * 1.25 * (-y / 0.085).exp() * black_anchor;
+        let black_anchor = smoothstep(0.002, 0.010, y);
+        let shadow_gain = 1.0 + shadow_lift * 0.55 * (-y / 0.075).exp() * black_anchor;
         let y_lifted = y * shadow_gain;
-        // Near-black chroma can be boosted by the luminance ratio; pull it
-        // smoothly toward neutral there so sensor noise does not become colour.
-        let chroma = smoothstep(0.002, 0.01, y);
+        let chroma = smoothstep(0.002, 0.012, y);
         color = [
             y_lifted + (color[0] * shadow_gain - y_lifted) * chroma,
             y_lifted + (color[1] * shadow_gain - y_lifted) * chroma,
@@ -131,13 +138,12 @@ pub fn apply_positive_preprocess(rgb: [f32; 3], params: &PositivePreprocessParam
         0.0
     };
     y = positive_luma(color);
-    let knee = 0.96 + (0.68 - 0.96) * highlight_rolloff;
+    let knee = 0.96 + (0.72 - 0.96) * highlight_rolloff;
     if y > knee {
         let span = (1.0 - knee).max(1.0e-6);
         let excess = y - knee;
         let y_out = knee + span * (excess / (excess + span));
-        let ratio = y_out / y.max(1.0e-6);
-        color = color.map(|value| value * ratio);
+        color = color.map(|value| value * (y_out / y));
     }
     color
 }
@@ -186,6 +192,21 @@ fn normalize_wb_gain(mut gain: [f32; 3]) -> [f32; 3] {
         gain = gain.map(|value| value / mean);
     }
     gain.map(|value| value.clamp(POSITIVE_WB_MIN_GAIN, POSITIVE_WB_MAX_GAIN))
+}
+
+fn normalize_analysis_wb_gain(mut gain: [f32; 3]) -> [f32; 3] {
+    gain = gain.map(|value| {
+        if value.is_finite() {
+            value.clamp(0.85, 1.18)
+        } else {
+            1.0
+        }
+    });
+    let mean = geometric_mean(gain);
+    if mean > 1e-6 {
+        gain = gain.map(|value| (value / mean).clamp(0.85, 1.18));
+    }
+    gain
 }
 
 fn robust_channel_estimate(mut values: Vec<f32>) -> f32 {
@@ -268,13 +289,13 @@ fn neutral_wb_gain(exposure_samples: &[[f32; 3]]) -> (f32, [f32; 3]) {
     let raw_gain = robust.map(|channel| reference / channel.max(1.0e-4));
     let normalized = normalize_wb_gain(raw_gain);
     let coverage = smoothstep(0.02, 0.12, neutral_ratio);
-    let strength = coverage * 0.55;
+    let strength = coverage * 0.45;
     let attenuated = [
         1.0 + (normalized[0] - 1.0) * strength,
         1.0 + (normalized[1] - 1.0) * strength,
         1.0 + (normalized[2] - 1.0) * strength,
     ];
-    (neutral_ratio, normalize_wb_gain(attenuated))
+    (neutral_ratio, normalize_analysis_wb_gain(attenuated))
 }
 
 fn circular_hue_diversity(samples: &[[f32; 3]]) -> f32 {
@@ -357,14 +378,10 @@ pub fn analyze_positive_samples(
         .filter(|value| value.is_finite())
         .collect::<Vec<_>>();
     densities.sort_unstable_by(|left, right| left.total_cmp(right));
-    let density_p01 = percentile(&densities, 0.01);
     let density_p02 = percentile(&densities, 0.02);
     let density_p98 = percentile(&densities, 0.98);
-    let d_min_val = (density_p01 - 0.08).clamp(0.0, 0.45);
-    let mut d_max_val = (density_p98 + 0.15).clamp(2.20, 3.20);
-    d_max_val = d_max_val.max(d_min_val + 1.40).min(3.20);
-    let d_min = [d_min_val; 3];
-    let d_max = [d_max_val; 3];
+    let d_min = [0.0; 3];
+    let d_max = [3.0; 3];
 
     let mapped = effective
         .iter()
@@ -387,21 +404,52 @@ pub fn analyze_positive_samples(
     // The renderer displays the density-mapped linear sRGB image, so `before`
     // must describe that same stage to keep the before/after comparison honest.
     let before = mapped_y;
-    let y_target = if mapped_y.p90 < 0.20 {
-        0.11 + 0.03 * (mapped_y.p90 / 0.20).clamp(0.0, 1.0)
-    } else if mapped_y.p90 < 0.35 {
-        0.14 + 0.02 * ((mapped_y.p90 - 0.20) / 0.15).clamp(0.0, 1.0)
-    } else {
-        0.16
-    };
-    let mut exposure_ev = (y_target / mapped_y.p50.max(0.015)).log2().clamp(-0.6, 1.8);
-    if mapped_y.p98 > 0.0 {
-        let highlight_limit = (1.28 / mapped_y.p98.max(1.0e-5)).log2();
-        exposure_ev = exposure_ev.min(highlight_limit).clamp(-0.6, 1.8);
-    }
 
+    let deep_shadow = mapped
+        .iter()
+        .copied()
+        .filter(|rgb| rgb.iter().all(|value| value.is_finite()) && positive_luma(*rgb) < 0.04)
+        .collect::<Vec<_>>();
+    let black_floor = if deep_shadow.len() >= 32 && deep_shadow.len() * 100 >= mapped.len() {
+        [0, 1, 2].map(|channel| {
+            let mut values = deep_shadow
+                .iter()
+                .map(|rgb| rgb[channel])
+                .collect::<Vec<_>>();
+            values.sort_unstable_by(|left, right| left.total_cmp(right));
+            let raw_floor = percentile(&values, 0.05);
+            (raw_floor * 0.85).clamp(0.0, 0.025)
+        })
+    } else {
+        [0.0; 3]
+    };
+    let clean_floor = black_floor.map(|value| {
+        if value.is_finite() {
+            value.clamp(0.0, 0.035)
+        } else {
+            0.0
+        }
+    });
+    let clean_samples = mapped
+        .iter()
+        .map(|rgb| {
+            [
+                ((rgb[0] - clean_floor[0]).max(0.0)) / (1.0 - clean_floor[0]).max(0.5),
+                ((rgb[1] - clean_floor[1]).max(0.0)) / (1.0 - clean_floor[1]).max(0.5),
+                ((rgb[2] - clean_floor[2]).max(0.0)) / (1.0 - clean_floor[2]).max(0.5),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let clean_y = luma_percentiles(clean_samples.iter().copied());
+    let y_target = (0.06 + 0.25 * clean_y.p90).clamp(0.05, 0.16);
+    let mut exposure_ev = (y_target / clean_y.p50.max(0.012)).log2().clamp(-0.5, 1.0);
+    if clean_y.p98 > 1.0e-4 {
+        exposure_ev = exposure_ev
+            .min((1.15 / clean_y.p98).log2())
+            .clamp(-0.5, 1.0);
+    }
     let exposure_gain = 2.0f32.powf(exposure_ev);
-    let exposure_samples = mapped
+    let exposure_samples = clean_samples
         .iter()
         .map(|rgb| rgb.map(|value| value * exposure_gain))
         .collect::<Vec<_>>();
@@ -414,11 +462,12 @@ pub fn analyze_positive_samples(
     let contrast_strength = ((density_span - 1.2) / 1.8).clamp(0.0, 1.0);
     let shadow_strength = (dark_frac / 0.30).clamp(0.0, 1.0);
     let strength = contrast_strength.max(shadow_strength);
-    let shadow_lift = (0.12 + 0.60 * strength).clamp(0.0, 1.0);
-    let highlight_rolloff = (0.20 + 0.55 * strength).clamp(0.0, 1.0);
+    let shadow_lift = (0.10 + 0.55 * strength).clamp(0.0, 0.75);
+    let highlight_rolloff = (0.18 + 0.52 * strength).clamp(0.0, 0.75);
     let (neutral_ratio, wb_gain) = neutral_wb_gain(&exposure_samples);
     let params = PositivePreprocessParams {
         enabled: true,
+        black_floor,
         wb_gain,
         exposure_ev,
         shadow_lift,
@@ -628,9 +677,11 @@ mod tests {
 
     #[test]
     fn positive_preprocess_keeps_black_anchored_and_monotonic() {
+        let black_floor = [0.001, 0.0035, 0.014];
         for shadow_lift in [0.0f32, 0.50, 0.72, 1.0] {
             let params = PositivePreprocessParams {
                 enabled: true,
+                black_floor,
                 wb_gain: [1.08, 0.98, 0.94],
                 exposure_ev: 0.8,
                 shadow_lift,
@@ -662,17 +713,73 @@ mod tests {
         }
         let neutral_params = PositivePreprocessParams {
             enabled: true,
+            black_floor: [0.0; 3],
             wb_gain: [1.0; 3],
             exposure_ev: 0.0,
             shadow_lift: 0.72,
             highlight_rolloff: 0.0,
         };
         let lifted = apply_positive_preprocess([0.02; 3], &neutral_params);
-        let expected = 0.02 * (1.0 + 0.72 * 1.25 * (-0.02f32 / 0.085).exp());
+        let expected = 0.02 * (1.0 + 0.72 * 0.55 * (-0.02f32 / 0.075).exp());
         assert!(
             (lifted[0] - expected).abs() < 1.0e-6,
             "{lifted:?} != {expected}"
         );
+    }
+
+    #[test]
+    fn positive_preprocess_black_floor_preserves_black_and_is_strictly_monotonic() {
+        for shadow_lift in [0.0f32, 0.5, 0.75, 1.0] {
+            let params = PositivePreprocessParams {
+                enabled: true,
+                black_floor: [0.001, 0.0035, 0.014],
+                wb_gain: [1.06, 0.99, 0.94],
+                exposure_ev: 1.0,
+                shadow_lift,
+                highlight_rolloff: 0.6,
+            };
+            assert_eq!(
+                apply_positive_preprocess([0.0, 0.0, 0.0], &params),
+                [0.0, 0.0, 0.0]
+            );
+            let mut previous = 0.0f32;
+            for step in 1..=200 {
+                let input = step as f32 / 200.0;
+                let output = apply_positive_preprocess([input, input, input], &params);
+                assert!(output
+                    .iter()
+                    .all(|value| value.is_finite() && *value >= 0.0));
+                let y = positive_luma(output);
+                assert!(
+                    y > previous,
+                    "black_floor shadow_lift {shadow_lift} step {step}: {y} <= {previous}"
+                );
+                previous = y;
+            }
+        }
+    }
+
+    #[test]
+    fn positive_preprocess_black_floor_subtracts_per_channel_blue_flare() {
+        let params = PositivePreprocessParams {
+            enabled: true,
+            black_floor: [0.001, 0.0035, 0.014],
+            wb_gain: [1.0; 3],
+            exposure_ev: 0.0,
+            shadow_lift: 0.0,
+            highlight_rolloff: 0.0,
+        };
+        let output = apply_positive_preprocess([0.001, 0.0035, 0.014], &params);
+        assert_eq!(output, [0.0, 0.0, 0.0]);
+        let residual = apply_positive_preprocess([0.002, 0.005, 0.016], &params);
+        let expected = [
+            (0.002 - 0.001) / (1.0 - 0.001),
+            (0.005 - 0.0035) / (1.0 - 0.0035),
+            (0.016 - 0.014) / (1.0 - 0.014),
+        ];
+        for channel in 0..3 {
+            assert!((residual[channel] - expected[channel]).abs() < 1.0e-6);
+        }
     }
 
     #[test]
@@ -774,25 +881,8 @@ mod tests {
             assert!(y > 0.0008 && y < 0.98, "{y}");
         }
         let analysis = analyze_positive_samples(&samples, display_matrix).unwrap();
-        assert!(
-            analysis.d_min.iter().all(|value| *value > 0.0),
-            "{:?}",
-            analysis.d_min
-        );
-        assert!(analysis.d_max.iter().all(|value| *value >= 2.20));
-        let mut densities = displayed
-            .iter()
-            .map(|rgb| -positive_luma(*rgb).clamp(1.0e-5, 1.0).log10())
-            .collect::<Vec<_>>();
-        densities.sort_unstable_by(|left, right| left.total_cmp(right));
-        let expected_d_min = (percentile(&densities, 0.01) - 0.08).clamp(0.0, 0.45);
-        let mut expected_d_max = (percentile(&densities, 0.98) + 0.15).clamp(2.20, 3.20);
-        expected_d_max = expected_d_max.max(expected_d_min + 1.40).min(3.20);
-        assert!(expected_d_min > 0.0);
-        for channel in 0..3 {
-            assert!((analysis.d_min[channel] - expected_d_min).abs() < 1.0e-6);
-            assert!((analysis.d_max[channel] - expected_d_max).abs() < 1.0e-6);
-        }
+        assert_eq!(analysis.d_min, [0.0; 3]);
+        assert_eq!(analysis.d_max, [3.0; 3]);
         let mapped = samples
             .iter()
             .map(|&raw| {
@@ -861,26 +951,85 @@ mod tests {
         let analysis =
             analyze_positive_samples(&samples, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
                 .unwrap();
-        assert!(analysis
-            .d_min
-            .iter()
-            .all(|value| (0.0..=0.45).contains(value)));
-        assert!(analysis
-            .d_max
-            .iter()
-            .all(|value| (2.20..=3.20).contains(value)));
-        assert!(analysis.d_max[0] - analysis.d_min[0] >= 1.40);
-        assert!((-0.6..=1.8).contains(&analysis.params.exposure_ev));
-        assert!((0.0..=1.0).contains(&analysis.params.shadow_lift));
-        assert!((0.0..=1.0).contains(&analysis.params.highlight_rolloff));
+        assert!(analysis.d_min.iter().all(|value| *value == 0.0));
+        assert!(analysis.d_max.iter().all(|value| *value == 3.0));
+        assert!((-0.5..=1.0).contains(&analysis.params.exposure_ev));
+        assert!((0.0..=0.75).contains(&analysis.params.shadow_lift));
+        assert!((0.0..=0.75).contains(&analysis.params.highlight_rolloff));
         assert!(analysis
             .params
             .wb_gain
             .iter()
-            .all(|value| (0.82..=1.22).contains(value)));
+            .all(|value| (0.85..=1.18).contains(value)));
+        assert!(analysis
+            .params
+            .black_floor
+            .iter()
+            .all(|value| (0.0..=0.025).contains(value)));
         let geometric_mean =
             (analysis.params.wb_gain[0] * analysis.params.wb_gain[1] * analysis.params.wb_gain[2])
                 .cbrt();
         assert!((geometric_mean - 1.0).abs() < 0.02, "{geometric_mean}");
+    }
+
+    #[test]
+    fn high_key_frames_without_deep_shadows_keep_zero_black_floor() {
+        let samples = (0..1024)
+            .map(|index| {
+                let t = index as f32 / 1023.0;
+                [0.42 + 0.30 * t, 0.48 + 0.30 * t, 0.55 + 0.28 * t]
+            })
+            .collect::<Vec<_>>();
+        let analysis =
+            analyze_positive_samples(&samples, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+                .unwrap();
+        assert_eq!(analysis.params.black_floor, [0.0; 3]);
+        assert_eq!(analysis.d_min, [0.0; 3]);
+        assert_eq!(analysis.d_max, [3.0; 3]);
+    }
+
+    #[test]
+    fn underexposed_blue_dmax_noise_estimates_channel_black_floor() {
+        let mut samples = Vec::new();
+        for index in 0..80 {
+            let t = index as f32 / 79.0;
+            samples.push([0.00055 + 0.0003 * t, 0.0027 + 0.0005 * t, 0.012 + 0.002 * t]);
+        }
+        for index in 0..944 {
+            let t = index as f32 / 943.0;
+            samples.push([0.035 + 0.22 * t, 0.055 + 0.24 * t, 0.12 + 0.30 * t]);
+        }
+        let analysis =
+            analyze_positive_samples(&samples, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+                .unwrap();
+        let floor = analysis.params.black_floor;
+        assert!(
+            floor[2] > floor[0],
+            "blue D-Max flare floor was not detected: {floor:?}"
+        );
+        assert!(floor[2] > 0.008, "{floor:?}");
+        assert!(floor[0] < floor[2], "{floor:?}");
+        let before = apply_positive_preprocess(
+            [0.0006, 0.0028, 0.0125],
+            &PositivePreprocessParams {
+                enabled: true,
+                highlight_rolloff: 0.0,
+                shadow_lift: 0.0,
+                exposure_ev: 0.0,
+                wb_gain: [1.0; 3],
+                black_floor: [0.0; 3],
+            },
+        );
+        let after = apply_positive_preprocess([0.0006, 0.0028, 0.0125], &analysis.params);
+        let before_blue_excess = before[2] - before[0];
+        let after_blue_excess = after[2] - after[0];
+        assert!(
+            after_blue_excess < before_blue_excess * 0.25,
+            "before={before:?} after={after:?} floor={floor:?}"
+        );
+        assert!(
+            after[2] < 0.0025,
+            "residual blue floor should be near black: {after:?}"
+        );
     }
 }

@@ -917,6 +917,34 @@ fn encode_stretched_preview_jpeg_base64(
     write_jpeg_base64(image::DynamicImage::ImageRgb8(out), quality)
 }
 
+fn encode_linear_srgb_preview_jpeg_base64(
+    img: ImageBuffer<Rgb<u16>, Vec<u16>>,
+    max_edge: u32,
+    quality: u8,
+) -> Option<String> {
+    let resized = resize_preview_image(image::DynamicImage::ImageRgb16(img), max_edge).to_rgb16();
+    let (width, height) = resized.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut out = RgbImage::new(width, height);
+    out.as_mut()
+        .par_chunks_exact_mut(3)
+        .zip(resized.as_raw().par_chunks_exact(3))
+        .for_each(|(dst, src)| {
+            for channel in 0..3 {
+                let v = src[channel] as f32 / 65535.0;
+                let encoded = if v <= 0.0031308 {
+                    12.92 * v
+                } else {
+                    1.055 * v.powf(1.0 / 2.4) - 0.055
+                };
+                dst[channel] = (encoded.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        });
+    write_jpeg_base64(image::DynamicImage::ImageRgb8(out), quality)
+}
+
 fn encode_preview_bytes_base64(bytes: &[u8], max_edge: u32, quality: u8) -> String {
     if let Ok(img) = image::load_from_memory(bytes) {
         if let Some(encoded) = encode_preview_jpeg_base64(img, max_edge, quality) {
@@ -11082,8 +11110,8 @@ fn rotate_rgb16_by_exif_orientation(
 fn encode_subframe_thumbnail_from_u16(
     raw_oriented: ImageBuffer<Rgb<u16>, Vec<u16>>,
 ) -> Option<String> {
-    encode_stretched_preview_jpeg_base64(
-        image::DynamicImage::ImageRgb16(raw_oriented),
+    encode_linear_srgb_preview_jpeg_base64(
+        raw_oriented,
         SUBFRAME_THUMBNAIL_LONG_EDGE,
         SUBFRAME_THUMBNAIL_QUALITY,
     )
@@ -47483,20 +47511,17 @@ mod phase1_polarity_tests {
         });
         let limits =
             compute_positive_auto_density_limits(&proxy, None, &GeometryState::default()).unwrap();
-        assert!(limits
-            .d_min
-            .iter()
-            .all(|value| (0.0..=0.45).contains(value)));
-        assert!(limits
-            .d_max
-            .iter()
-            .all(|value| (2.20..=3.20).contains(value)));
+        assert_eq!(limits.d_min, [0.0; 3]);
+        assert_eq!(limits.d_max, [3.0; 3]);
         assert!(limits.d_min.iter().all(|value| *value == limits.d_min[0]));
         assert!(limits.d_max.iter().all(|value| *value == limits.d_max[0]));
-        assert!(limits
+        let preprocess = limits
             .positive_preprocess
             .as_ref()
-            .is_some_and(|params| params.enabled));
+            .expect("bright sky positive should carry preprocess parameters");
+        assert!(preprocess.enabled);
+        assert_eq!(preprocess.black_floor, [0.0; 3]);
+        assert!((-0.5..=1.0).contains(&preprocess.exposure_ev));
 
         // The brightest sky channel may use the new highlight headroom, but it
         // must stay finite and inside the safety range.
@@ -50027,6 +50052,32 @@ mod phase5a_film_gate_tests {
     }
 
     #[test]
+    fn subframe_thumbnail_dark_linear_u16_uses_srgb_preview_without_auto_stretch() {
+        let linear_u16 = 1311u16;
+        let dark = ImageBuffer::from_pixel(64, 48, Rgb([linear_u16; 3]));
+        let encoded =
+            encode_subframe_thumbnail_from_u16(dark).expect("dark subframe thumbnail must encode");
+        let decoded = decode_base64_image(&encoded)
+            .expect("dark subframe thumbnail must decode")
+            .to_rgb8();
+        assert_eq!(decoded.dimensions(), (64, 48));
+        let center = decoded.get_pixel(32, 24).0;
+        let linear = linear_u16 as f32 / 65535.0;
+        let expected =
+            ((1.055 * linear.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0) * 255.0).round() as i32;
+        for channel in center {
+            assert!(
+                (i32::from(channel) - expected).abs() <= 4,
+                "sRGB preview should stay near {expected}, got {center:?}"
+            );
+            assert!(
+                channel < 180,
+                "dark linear subframe must never be auto-stretched to a bright preview: {center:?}"
+            );
+        }
+    }
+
+    #[test]
     fn sanitized_annotation_export_is_private_and_model_compatible() {
         let root = target_test_root("annotation-export");
         let mut image = image::RgbImage::from_pixel(320, 240, image::Rgb([38, 45, 52]));
@@ -52440,12 +52491,35 @@ mod phase_c_positive_preprocess_tests {
         if !params.enabled {
             return rgb;
         }
-        let gain = params.wb_gain.map(|value| value.clamp(0.82, 1.22));
-        let exposure = params.exposure_ev.clamp(-0.6, 1.8);
+        let floor = params.black_floor.map(|value| {
+            if value.is_finite() {
+                value.clamp(0.0, 0.035)
+            } else {
+                0.0
+            }
+        });
+        let clean = [
+            ((rgb[0] - floor[0]).max(0.0)) / (1.0 - floor[0]).max(0.5),
+            ((rgb[1] - floor[1]).max(0.0)) / (1.0 - floor[1]).max(0.5),
+            ((rgb[2] - floor[2]).max(0.0)) / (1.0 - floor[2]).max(0.5),
+        ];
+        let gain = params.wb_gain.map(|value| {
+            if value.is_finite() {
+                value.clamp(0.82, 1.22)
+            } else {
+                1.0
+            }
+        });
+        let exposure = if params.exposure_ev.is_finite() {
+            params.exposure_ev.clamp(-0.5, 1.0)
+        } else {
+            0.0
+        };
+        let exposure_gain = 2.0f32.powf(exposure);
         let mut color = [
-            (rgb[0] * gain[0]).max(0.0) * 2.0f32.powf(exposure),
-            (rgb[1] * gain[1]).max(0.0) * 2.0f32.powf(exposure),
-            (rgb[2] * gain[2]).max(0.0) * 2.0f32.powf(exposure),
+            (clean[0] * gain[0]).max(0.0) * exposure_gain,
+            (clean[1] * gain[1]).max(0.0) * exposure_gain,
+            (clean[2] * gain[2]).max(0.0) * exposure_gain,
         ];
         let luma = |c: [f32; 3]| {
             c[0] * DENSITY_LUMA_COEFFICIENTS[0]
@@ -52453,12 +52527,16 @@ mod phase_c_positive_preprocess_tests {
                 + c[2] * DENSITY_LUMA_COEFFICIENTS[2]
         };
         let mut y = luma(color);
-        let shadow_lift = params.shadow_lift.clamp(0.0, 1.0);
+        let shadow_lift = if params.shadow_lift.is_finite() {
+            params.shadow_lift.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if shadow_lift > 0.0 && y > 0.0 {
-            let black_anchor = smoothstep(0.0015, 0.006, y);
-            let shadow_gain = 1.0 + shadow_lift * 1.25 * (-y / 0.085).exp() * black_anchor;
+            let black_anchor = smoothstep(0.002, 0.010, y);
+            let shadow_gain = 1.0 + shadow_lift * 0.55 * (-y / 0.075).exp() * black_anchor;
             let y_lifted = y * shadow_gain;
-            let chroma = smoothstep(0.002, 0.01, y);
+            let chroma = smoothstep(0.002, 0.012, y);
             color = [
                 y_lifted + (color[0] * shadow_gain - y_lifted) * chroma,
                 y_lifted + (color[1] * shadow_gain - y_lifted) * chroma,
@@ -52466,13 +52544,17 @@ mod phase_c_positive_preprocess_tests {
             ];
         }
         y = luma(color);
-        let rolloff = params.highlight_rolloff.clamp(0.0, 1.0);
-        let knee = 0.96 + (0.68 - 0.96) * rolloff;
+        let rolloff = if params.highlight_rolloff.is_finite() {
+            params.highlight_rolloff.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let knee = 0.96 + (0.72 - 0.96) * rolloff;
         if y > knee {
             let span = (1.0 - knee).max(1.0e-6);
             let excess = y - knee;
             let y_out = knee + span * (excess / (excess + span));
-            color = color.map(|value| value * (y_out / y.max(1.0e-6)));
+            color = color.map(|value| value * (y_out / y));
         }
         color
     }
@@ -52670,6 +52752,7 @@ mod phase_c_positive_preprocess_tests {
         let state = positive_pipeline_state();
         let preprocess = PositivePreprocessParams {
             enabled: true,
+            black_floor: [0.001, 0.0035, 0.014],
             wb_gain: [1.06, 0.99, 0.94],
             exposure_ev: 0.35,
             shadow_lift: 0.45,
@@ -52814,6 +52897,7 @@ mod phase_c_positive_preprocess_tests {
         };
         let preprocess = PositivePreprocessParams {
             enabled: true,
+            black_floor: [0.002, 0.004, 0.012],
             wb_gain: [1.04, 1.0, 0.96],
             exposure_ev: 0.6,
             shadow_lift: 0.4,
@@ -52911,7 +52995,75 @@ mod phase_c_positive_preprocess_tests {
         black as f32 / total.max(1) as f32
     }
 
+    fn region_srgb_mean_u8(image: &ImageBuffer<Rgb<u16>, Vec<u16>>, rect: [f32; 4]) -> [f32; 3] {
+        let (width, height) = image.dimensions();
+        let x0 = ((rect[0] * width as f32).floor() as i64).clamp(0, width as i64 - 1) as u32;
+        let y0 = ((rect[1] * height as f32).floor() as i64).clamp(0, height as i64 - 1) as u32;
+        let x1 = (((rect[0] + rect[2]) * width as f32).ceil() as i64)
+            .clamp(x0 as i64 + 1, width as i64) as u32;
+        let y1 = (((rect[1] + rect[3]) * height as f32).ceil() as i64)
+            .clamp(y0 as i64 + 1, height as i64) as u32;
+        let mut sums = [0.0f64; 3];
+        let mut count = 0u64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let pixel = image.get_pixel(x, y).0;
+                for channel in 0..3 {
+                    sums[channel] += pixel[channel] as f64 / 257.0;
+                }
+                count += 1;
+            }
+        }
+        let divisor = count.max(1) as f64;
+        sums.map(|sum| (sum / divisor) as f32)
+    }
+
+    fn regions_srgb_mean_u8(
+        image: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+        rects: &[[f32; 4]],
+    ) -> [f32; 3] {
+        let mut weighted = [0.0f64; 3];
+        let mut total_weight = 0.0f64;
+        for &rect in rects {
+            let (width, height) = image.dimensions();
+            let x0 = ((rect[0] * width as f32).floor() as i64).clamp(0, width as i64 - 1) as u32;
+            let y0 = ((rect[1] * height as f32).floor() as i64).clamp(0, height as i64 - 1) as u32;
+            let x1 = (((rect[0] + rect[2]) * width as f32).ceil() as i64)
+                .clamp(x0 as i64 + 1, width as i64) as u32;
+            let y1 = (((rect[1] + rect[3]) * height as f32).ceil() as i64)
+                .clamp(y0 as i64 + 1, height as i64) as u32;
+            let weight = ((x1 - x0) * (y1 - y0)) as f64;
+            let mean = region_srgb_mean_u8(image, rect);
+            for channel in 0..3 {
+                weighted[channel] += mean[channel] as f64 * weight;
+            }
+            total_weight += weight;
+        }
+        let divisor = total_weight.max(1.0);
+        weighted.map(|sum| (sum / divisor) as f32)
+    }
+
+    fn srgb_mean_json(mean: [f32; 3]) -> serde_json::Value {
+        serde_json::json!({
+            "R_u8": mean[0],
+            "G_u8": mean[1],
+            "B_u8": mean[2]
+        })
+    }
+
+    fn percentile_json(
+        percentiles: &crate::positive_preprocess::LumaPercentiles,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "Y_p10": percentiles.p10,
+            "Y_p50": percentiles.p50,
+            "Y_p90": percentiles.p90,
+            "Y_p98": percentiles.p98
+        })
+    }
+
     #[test]
+    #[ignore = "reads real positive scans and writes target/positive_verify acceptance outputs"]
     fn real_positive_frames_run_full_preprocess_and_export_before_after() {
         let Some(fixture_dir) = positive_fixture_dir() else {
             return;
@@ -52922,6 +53074,7 @@ mod phase_c_positive_preprocess_tests {
         std::fs::create_dir_all(&output_dir).unwrap();
         let geometry = GeometryState::default();
         let mut report_frames = Vec::new();
+        let mut parent_1464043 = None;
         for name in ["_1464043.RW2", "_1464071.RW2", "_1464073.RW2"] {
             let path = fixture_dir.join(name);
             assert!(
@@ -52938,18 +53091,29 @@ mod phase_c_positive_preprocess_tests {
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             let mut pipeline = PipelineState::smart_auto();
             pipeline.processing_report.camera_to_display = camera_to_display;
+            if name == "_1464043.RW2" {
+                parent_1464043 = Some((working.clone(), camera_to_display));
+            }
             let (limits, preprocess, analysis, effective_rect) =
                 compute_positive_preprocess_analysis(&working, None, &geometry, &pipeline)
                     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             assert!(preprocess.enabled);
-            assert!(limits
-                .d_min
-                .iter()
-                .all(|value| (0.0..=0.45).contains(value)));
-            assert!(limits
-                .d_max
-                .iter()
-                .all(|value| (2.20..=3.20).contains(value)));
+            assert_eq!(limits.d_min, [0.0; 3], "{name}");
+            assert_eq!(limits.d_max, [3.0; 3], "{name}");
+            assert!((-0.5..=1.0).contains(&preprocess.exposure_ev), "{name}");
+            assert!((0.0..=0.75).contains(&preprocess.shadow_lift), "{name}");
+            assert!(
+                (0.0..=0.75).contains(&preprocess.highlight_rolloff),
+                "{name}"
+            );
+            assert!(
+                preprocess
+                    .black_floor
+                    .iter()
+                    .all(|value| (0.0..=0.025).contains(value)),
+                "{name}: black_floor={:?}",
+                preprocess.black_floor
+            );
             assert!(
                 analysis.after.p50 > analysis.before.p50,
                 "{name}: preprocess did not lift the median: before={} after={} d_min={:?} d_max={:?} exposure_ev={} shadow_lift={} wb_gain={:?}",
@@ -53027,15 +53191,18 @@ mod phase_c_positive_preprocess_tests {
                 "before": {
                     "Y_p10": analysis.before.p10,
                     "Y_p50": analysis.before.p50,
+                    "Y_p90": analysis.before.p90,
                     "Y_p98": analysis.before.p98
                 },
                 "after": {
                     "Y_p10": analysis.after.p10,
                     "Y_p50": analysis.after.p50,
+                    "Y_p90": analysis.after.p90,
                     "Y_p98": analysis.after.p98
                 },
                 "d_min": limits.d_min,
                 "d_max": limits.d_max,
+                "black_floor": preprocess.black_floor,
                 "exposure_ev": preprocess.exposure_ev,
                 "shadow_lift": preprocess.shadow_lift,
                 "highlight_rolloff": preprocess.highlight_rolloff,
@@ -53048,16 +53215,172 @@ mod phase_c_positive_preprocess_tests {
                 "near_black_after": after_black
             }));
         }
+
+        let (parent_working, parent_matrix) =
+            parent_1464043.expect("_1464043 decode should provide the parent working buffer");
+        let source_path = fixture_dir.join("_1464043.RW2");
+        let source_text = source_path.to_string_lossy().to_string();
+        let analysis_image = decode_strip_analysis_image(&source_text).unwrap();
+        let detection = crate::strip_split::detect_strip_frames_with_format(
+            &analysis_image,
+            Some("135"),
+            0.015,
+            0.165,
+            Some(1.5),
+        )
+        .unwrap();
+        assert_eq!(detection.axis, "horizontal");
+        assert_eq!(detection.frames.len(), 3, "{detection:?}");
+        let regions = detection
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(index, frame)| SourceRegion {
+                x: frame.x,
+                y: frame.y,
+                width: frame.width,
+                height: frame.height,
+                angle_degrees: frame.angle_degrees,
+                parent_frame_id: Some("_1464043_parent".to_string()),
+                frame_index: Some(index as u32),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let third = &regions[2];
+        assert!(
+            third.x > 0.60
+                && third.x + third.width > 0.90
+                && third.y >= 0.20
+                && third.y + third.height <= 0.80,
+            "unexpected _1464043 third-frame ROI: {third:?}"
+        );
+        let mut pipeline = PipelineState::smart_auto();
+        pipeline.processing_report.camera_to_display = parent_matrix;
+        let mut report_subframes = Vec::new();
+        for (index, region) in regions.iter().enumerate() {
+            let cropped = crate::source_region::crop_f32(&parent_working, region);
+            let (limits, preprocess, analysis, effective_rect) =
+                compute_positive_preprocess_analysis(&cropped, None, &geometry, &pipeline)
+                    .unwrap_or_else(|error| panic!("_1464043 subframe {index}: {error}"));
+            assert_eq!(limits.d_min, [0.0; 3]);
+            assert_eq!(limits.d_max, [3.0; 3]);
+            assert!((-0.5..=1.0).contains(&preprocess.exposure_ev));
+            assert!((0.0..=0.75).contains(&preprocess.shadow_lift));
+            assert!((0.0..=0.75).contains(&preprocess.highlight_rolloff));
+            let geometric_mean =
+                (preprocess.wb_gain[0] * preprocess.wb_gain[1] * preprocess.wb_gain[2]).cbrt();
+            assert!((geometric_mean - 1.0).abs() < 0.02);
+            assert!(preprocess
+                .wb_gain
+                .iter()
+                .all(|value| (0.85..=1.18).contains(value)));
+            if index == 2 {
+                assert!(
+                    preprocess.black_floor[2] > preprocess.black_floor[0],
+                    "third frame must subtract blue D-Max flare: {:?}",
+                    preprocess.black_floor
+                );
+                assert!(preprocess.exposure_ev <= 1.0);
+                assert!(
+                    analysis.after.p50 <= 0.15,
+                    "third frame after median too bright: {}",
+                    analysis.after.p50
+                );
+            }
+            let mut before_params = TuningParams::for_polarity(FilmPolarity::Positive);
+            before_params.density.gamma = 1.0;
+            let before = render_f32_shader_equivalent_with_camera_rolloff(
+                &cropped,
+                None,
+                &before_params,
+                &geometry,
+                &BaseColor::default(),
+                &pipeline,
+                None,
+                true,
+            );
+            let mut after_params = before_params.clone();
+            update_positive_preprocess_params(&mut after_params, &limits, preprocess.clone());
+            let after = render_f32_shader_equivalent_with_camera_rolloff(
+                &cropped,
+                None,
+                &after_params,
+                &geometry,
+                &BaseColor::default(),
+                &pipeline,
+                None,
+                true,
+            );
+            let mut entry = serde_json::json!({
+                "file": "_1464043.RW2",
+                "subframe_index": index,
+                "frame_number": index + 1,
+                "region": {
+                    "x": region.x,
+                    "y": region.y,
+                    "width": region.width,
+                    "height": region.height,
+                    "angle_degrees": region.angle_degrees
+                },
+                "source_dimensions": [parent_working.width(), parent_working.height()],
+                "dimensions": [cropped.width(), cropped.height()],
+                "effective_rect": effective_rect,
+                "black_floor": preprocess.black_floor,
+                "wb_gain": preprocess.wb_gain,
+                "exposure_ev": preprocess.exposure_ev,
+                "shadow_lift": preprocess.shadow_lift,
+                "highlight_rolloff": preprocess.highlight_rolloff,
+                "before": percentile_json(&analysis.before),
+                "after": percentile_json(&analysis.after),
+                "d_min": limits.d_min,
+                "d_max": limits.d_max
+            });
+            if index == 2 {
+                let black_border_rects = [[0.0, 0.010, 1.0, 0.015], [0.0, 0.969, 1.0, 0.016]];
+                let dark_road = [0.62, 0.12, 0.30, 0.76];
+                let border_before = regions_srgb_mean_u8(&before, &black_border_rects);
+                let border_after = regions_srgb_mean_u8(&after, &black_border_rects);
+                let road_before = region_srgb_mean_u8(&before, dark_road);
+                let road_after = region_srgb_mean_u8(&after, dark_road);
+                eprintln!(
+                    "[Phase C] _1464043 f3 border before={border_before:?} after={border_after:?} road before={road_before:?} after={road_after:?}"
+                );
+                assert!(
+                    border_after[2] <= 35.0,
+                    "third-frame black border must stay deep black: {border_after:?}"
+                );
+                assert!(
+                    border_after[2] - border_after[0] <= 28.0,
+                    "third-frame black border must not turn blue: {border_after:?}"
+                );
+                entry["black_border"] = serde_json::json!({
+                    "rects": black_border_rects,
+                    "before": srgb_mean_json(border_before),
+                    "after": srgb_mean_json(border_after)
+                });
+                entry["dark_road"] = serde_json::json!({
+                    "rect": dark_road,
+                    "before": srgb_mean_json(road_before),
+                    "after": srgb_mean_json(road_after)
+                });
+                save_jpeg8(&output_dir.join("_1464043_f3_before.jpg"), &before);
+                save_jpeg8(&output_dir.join("_1464043_f3_after.jpg"), &after);
+            }
+            report_subframes.push(entry);
+        }
         let report_path = output_dir.join("positive_preprocess_report.json");
         std::fs::write(
             &report_path,
             serde_json::to_vec_pretty(&serde_json::json!({
                 "frames": report_frames,
+                "subframes": report_subframes,
                 "outputs": {
                     "before_tiff": "_1464043_before.tif",
                     "after_tiff": "_1464043_after.tif",
                     "after_jpeg": "_1464043_after.jpg",
-                    "after_jpeg_1464071": "_1464071_after.jpg"
+                    "after_jpeg_1464071": "_1464071_after.jpg",
+                    "subframe_f3_before_jpeg": "_1464043_f3_before.jpg",
+                    "subframe_f3_after_jpeg": "_1464043_f3_after.jpg"
                 }
             }))
             .unwrap(),

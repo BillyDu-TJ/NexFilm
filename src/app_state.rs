@@ -1345,10 +1345,14 @@ impl DensityParams {
 #[serde(default)]
 pub struct PositivePreprocessParams {
     pub enabled: bool,
+    /// Per-channel linear optical black / D-Max flare floor subtracted before
+    /// exposure and white balance, bounded to [0.0, 0.035].
+    #[serde(default)]
+    pub black_floor: [f32; 3],
     /// Conservative linear-light colour-cast neutralisation gain. Geometric
     /// mean is normalised to 1.0 and each channel is bounded to [0.82, 1.22].
     pub wb_gain: [f32; 3],
-    /// Linear exposure calibration in EV stops, bounded to [-0.6, 1.8].
+    /// Single-stage linear exposure calibration in EV stops, bounded to [-0.5, 1.0].
     pub exposure_ev: f32,
     /// D-Max shadow-protection lift strength in [0.0, 1.0].
     pub shadow_lift: f32,
@@ -1360,6 +1364,7 @@ impl Default for PositivePreprocessParams {
     fn default() -> Self {
         Self {
             enabled: false,
+            black_floor: [0.0; 3],
             wb_gain: [1.0; 3],
             exposure_ev: 0.0,
             shadow_lift: 0.0,
@@ -1737,6 +1742,7 @@ mod tuning_params_tests {
 
         params.positive_preprocess = PositivePreprocessParams {
             enabled: true,
+            black_floor: [0.002, 0.004, 0.012],
             wb_gain: [1.05, 0.98, 0.97],
             exposure_ev: 0.4,
             shadow_lift: 0.3,
@@ -1769,6 +1775,24 @@ mod tuning_params_tests {
             params.positive_preprocess,
             PositivePreprocessParams::default()
         );
+    }
+
+    #[test]
+    fn legacy_positive_preprocess_json_defaults_black_floor() {
+        let legacy = serde_json::json!({
+            "enabled": true,
+            "wb_gain": [1.05, 0.98, 0.97],
+            "exposure_ev": 0.4,
+            "shadow_lift": 0.3,
+            "highlight_rolloff": 0.4
+        });
+        let params: PositivePreprocessParams = serde_json::from_value(legacy).unwrap();
+        assert_eq!(params.black_floor, [0.0; 3]);
+        assert!(params.enabled);
+        assert_eq!(params.wb_gain, [1.05, 0.98, 0.97]);
+        assert_eq!(params.exposure_ev, 0.4);
+        assert_eq!(params.shadow_lift, 0.3);
+        assert_eq!(params.highlight_rolloff, 0.4);
     }
 
     #[test]

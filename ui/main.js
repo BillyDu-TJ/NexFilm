@@ -411,6 +411,7 @@ function densityDefaultsForPolarity(polarity) {
 function defaultPositivePreprocess() {
     return {
         enabled: false,
+        black_floor: [0.0, 0.0, 0.0],
         wb_gain: [1.0, 1.0, 1.0],
         exposure_ev: 0.0,
         shadow_lift: 0.0,
@@ -427,6 +428,12 @@ function normalizePositivePreprocess(value) {
             return Number.isFinite(numeric) ? Math.min(1.22, Math.max(0.82, numeric)) : 1.0;
         })
         : fallback.wb_gain;
+    const blackFloor = Array.isArray(source.black_floor) && source.black_floor.length >= 3
+        ? source.black_floor.slice(0, 3).map(channel => {
+            const numeric = Number(channel);
+            return Number.isFinite(numeric) ? Math.min(0.035, Math.max(0.0, numeric)) : 0.0;
+        })
+        : fallback.black_floor;
     const finite = (candidate, minimum, maximum, defaultValue) => {
         const numeric = Number(candidate);
         return Number.isFinite(numeric)
@@ -435,8 +442,9 @@ function normalizePositivePreprocess(value) {
     };
     return {
         enabled: Boolean(source.enabled),
+        black_floor: blackFloor,
         wb_gain: gain,
-        exposure_ev: finite(source.exposure_ev, -0.6, 1.8, 0.0),
+        exposure_ev: finite(source.exposure_ev, -0.5, 1.0, 0.0),
         shadow_lift: finite(source.shadow_lift, 0.0, 1.0, 0.0),
         highlight_rolloff: finite(source.highlight_rolloff, 0.0, 1.0, 0.0)
     };
@@ -4178,6 +4186,7 @@ let u_mode_loc;
 let u_invert_enabled_loc;
 let u_film_polarity_loc;
 let u_positive_preprocess_enabled_loc;
+let u_positive_black_floor_loc;
 let u_positive_wb_gain_loc;
 let u_positive_exposure_ev_loc;
 let u_positive_shadow_lift_loc;
@@ -4540,6 +4549,7 @@ function initWebGL({ quiet = false } = {}) {
     uniform int u_invert_enabled;
     uniform int u_film_polarity;
     uniform int u_positive_preprocess_enabled;
+    uniform vec3 u_positive_black_floor;
     uniform vec3 u_positive_wb_gain;
     uniform float u_positive_exposure_ev;
     uniform float u_positive_shadow_lift;
@@ -4703,26 +4713,28 @@ function initWebGL({ quiet = false } = {}) {
 
     vec3 applyPositivePreprocess(vec3 rgb) {
         if (u_positive_preprocess_enabled == 0) return rgb;
+        vec3 floorValue = clamp(u_positive_black_floor, vec3(0.0), vec3(0.035));
+        vec3 clean = max(rgb - floorValue, vec3(0.0)) / max(vec3(1.0) - floorValue, vec3(0.5));
         vec3 gain = clamp(u_positive_wb_gain, vec3(0.82), vec3(1.22));
-        float exposure = clamp(u_positive_exposure_ev, -0.6, 1.8);
+        float exposure = clamp(u_positive_exposure_ev, -0.5, 1.0);
         float shadowLift = clamp(u_positive_shadow_lift, 0.0, 1.0);
         float rolloff = clamp(u_positive_highlight_rolloff, 0.0, 1.0);
-        vec3 color = max(rgb * gain, vec3(0.0)) * exp2(exposure);
+        vec3 color = max(clean * gain, vec3(0.0)) * exp2(exposure);
         float y = getLuma(color);
         if (shadowLift > 0.0 && y > 0.0) {
-            float black_anchor = smoothstep(0.0015, 0.006, y);
-            float shadow_gain = 1.0 + shadowLift * 1.25 * exp(-y / 0.085) * black_anchor;
+            float black_anchor = smoothstep(0.002, 0.010, y);
+            float shadow_gain = 1.0 + shadowLift * 0.55 * exp(-y / 0.075) * black_anchor;
             float y_lifted = y * shadow_gain;
-            float chroma = smoothstep(0.002, 0.01, y);
+            float chroma = smoothstep(0.002, 0.012, y);
             color = mix(vec3(y_lifted), color * shadow_gain, chroma);
         }
         y = getLuma(color);
-        float knee = mix(0.96, 0.68, rolloff);
+        float knee = mix(0.96, 0.72, rolloff);
         if (y > knee) {
             float span = max(1.0 - knee, 1e-6);
             float excess = y - knee;
             float yOut = knee + span * (excess / (excess + span));
-            color *= yOut / max(y, 1e-6);
+            color *= yOut / y;
         }
         return color;
     }
@@ -5428,6 +5440,7 @@ function initWebGL({ quiet = false } = {}) {
     u_invert_enabled_loc = gl.getUniformLocation(shaderProgram, "u_invert_enabled");
     u_film_polarity_loc = gl.getUniformLocation(shaderProgram, "u_film_polarity");
     u_positive_preprocess_enabled_loc = gl.getUniformLocation(shaderProgram, "u_positive_preprocess_enabled");
+    u_positive_black_floor_loc = gl.getUniformLocation(shaderProgram, "u_positive_black_floor");
     u_positive_wb_gain_loc = gl.getUniformLocation(shaderProgram, "u_positive_wb_gain");
     u_positive_exposure_ev_loc = gl.getUniformLocation(shaderProgram, "u_positive_exposure_ev");
     u_positive_shadow_lift_loc = gl.getUniformLocation(shaderProgram, "u_positive_shadow_lift");
@@ -7454,6 +7467,7 @@ function applyDevelopUniforms({
         positiveFilm && positivePreprocess.enabled ? 1 : 0
     );
     baseUniform3fv(u_positive_wb_gain_loc, positivePreprocess.wb_gain);
+    baseUniform3fv(u_positive_black_floor_loc, positivePreprocess.black_floor);
     baseUniform1f(u_positive_exposure_ev_loc, positivePreprocess.exposure_ev);
     baseUniform1f(u_positive_shadow_lift_loc, positivePreprocess.shadow_lift);
     baseUniform1f(u_positive_highlight_rolloff_loc, positivePreprocess.highlight_rolloff);
