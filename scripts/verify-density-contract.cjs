@@ -4,11 +4,15 @@ const path = require('node:path');
 const {
     applyStatusMToPrintingDensity,
     getNeutralExposureOffsets,
+    solveWhiteBalanceExposureOffsets,
     trimDensityEndpoints,
 } = require('../ui/density-math.js');
 
-function assertClose(actual, expected, epsilon = 1e-12) {
-    assert.ok(Math.abs(actual - expected) < epsilon, `${actual} != ${expected}`);
+function assertClose(actual, expected, epsilon = 1e-12, message = '') {
+    assert.ok(
+        Math.abs(actual - expected) < epsilon,
+        message || `${actual} != ${expected}`
+    );
 }
 
 const sampleDensity = [0.42, 0.58, 0.71];
@@ -20,6 +24,15 @@ assertClose(corrected[2], 0.0131 * 0.42 - 0.0011 * 0.58 + 0.9712 * 0.71);
 const mainSource = fs.readFileSync(path.join(__dirname, '..', 'ui', 'main.js'), 'utf8');
 const commandSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'commands.rs'), 'utf8');
 const appStateSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'app_state.rs'), 'utf8');
+const positiveToLinearSrgbMatch = mainSource.match(
+    /const PROPHOTO_TO_LINEAR_SRGB = new Float32Array\(\[([\s\S]*?)\]\);/
+);
+assert.ok(positiveToLinearSrgbMatch, 'the ProPhoto display matrix was not found');
+const positiveToLinearSrgb = positiveToLinearSrgbMatch[1]
+    .split(',')
+    .map(value => Number.parseFloat(value.trim()));
+assert.equal(positiveToLinearSrgb.length, 9);
+assert.ok(positiveToLinearSrgb.every(Number.isFinite));
 const shaderMatrixMatch = mainSource.match(/const mat3 STATUS_M = mat3\(([\s\S]*?)\);/);
 assert.ok(shaderMatrixMatch, 'WebGL STATUS_M matrix was not found');
 // A colour negative gains density where the scene is bright, so every route
@@ -121,7 +134,7 @@ assert.match(commandSource, /fn inherited_film_base_measurement\(/);
 // freshly decoded one, and the export decode — never in the batch itself.
 assert.match(
     commandSource,
-    /if current_long_edge >= target_long_edge[\s\S]{0,1400}?remeasure_inherited_film_base\(&mut item\)[\s\S]{0,300}?return Ok\(PreparedProxyResult/,
+    /if current_long_edge >= effective_target_long_edge[\s\S]{0,1400}?remeasure_inherited_film_base\(&mut item\)[\s\S]{0,300}?return Ok\(PreparedProxyResult/,
     'An already prepared frame must still re-measure an inherited base',
 );
 assert.match(
@@ -270,6 +283,437 @@ const offsets = getNeutralExposureOffsets(sampleDensity, greenExposure);
 assertClose(corrected[0] + offsets[0], corrected[1] + offsets[1]);
 assertClose(corrected[2] + offsets[2], corrected[1] + offsets[1]);
 
+function valueRange(values) {
+    return Math.max(...values) - Math.min(...values);
+}
+
+function densityLuma(rgb) {
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+}
+
+function multiplyColumnMajorMatrix3(matrix, vector) {
+    return [
+        matrix[0] * vector[0] + matrix[3] * vector[1] + matrix[6] * vector[2],
+        matrix[1] * vector[0] + matrix[4] * vector[1] + matrix[7] * vector[2],
+        matrix[2] * vector[0] + matrix[5] * vector[1] + matrix[8] * vector[2],
+    ];
+}
+
+function negativeNormalized(transmission, config, exposureOffsets) {
+    const baseDensity = config.baseDensity || [0, 0, 0];
+    let density = transmission.map((sample, channel) =>
+        -Math.log10(Math.max(sample, 1e-6)) - (Number(baseDensity[channel]) || 0)
+    );
+    if (config.isLegacy) {
+        const masterExposure = Number(config.masterExposure) || 0;
+        density = applyStatusMToPrintingDensity(density).map(value => value + masterExposure);
+    }
+    return density.map((value, channel) =>
+        (value + exposureOffsets[channel] - config.dMin[channel])
+        / (config.dMax[channel] - config.dMin[channel])
+    );
+}
+
+function transmissionForNegativeNormalized(normalized, config) {
+    return normalized.map((value, channel) => Math.pow(
+        10,
+        -(config.baseDensity[channel]
+            + config.dMin[channel]
+            + value * (config.dMax[channel] - config.dMin[channel]))
+    ));
+}
+
+function positiveForwardOutput(transmission, config, exposureOffsets) {
+    const inputDensity = transmission.map(
+        sample => -Math.log10(Math.max(sample, 1e-6))
+    );
+    const span = [0, 1, 2].map(channel =>
+        Math.max(config.dMax[channel] - config.dMin[channel], 1e-4)
+    );
+    const highlight = [0, 1, 2].map(channel => Math.max(
+        (config.dMax[channel] - inputDensity[channel]) / span[channel],
+        0
+    ));
+    const baseOutputDensity = [0, 1, 2].map(
+        channel => (1 - highlight[channel]) * 3.0
+    );
+    const outputDensity = baseOutputDensity.map((value, channel) => Math.max(
+        -1.2,
+        Math.min(4.5, value - exposureOffsets[channel])
+    ));
+    let output = outputDensity.map(value => Math.pow(10, -value));
+    if (config.positiveToDisplay) {
+        output = multiplyColumnMajorMatrix3(config.positiveToDisplay, output);
+    }
+    if (config.positivePreprocess?.enabled) {
+        const floor = [0, 1, 2].map(channel => Math.min(
+            0.035,
+            Math.max(0, Number(config.positivePreprocess.black_floor?.[channel]) || 0)
+        ));
+        const gain = [0, 1, 2].map(channel => {
+            const raw = Number(config.positivePreprocess.wb_gain?.[channel]);
+            return Number.isFinite(raw) ? Math.min(1.22, Math.max(0.82, raw)) : 1;
+        });
+        output = output.map((value, channel) =>
+            Math.max(value - floor[channel], 0)
+            / Math.max(1 - floor[channel], 0.5)
+            * gain[channel]
+        );
+    }
+    return output;
+}
+
+const rolloffProPhotoSource = mainSource.match(
+    /vec3 rolloffProPhotoDisplay\(vec3 rgb\) \{[\s\S]*?\n    \}/
+)?.[0] || '';
+assert.ok(rolloffProPhotoSource, 'WebGL rolloffProPhotoDisplay was not found');
+assert.match(rolloffProPhotoSource, /rolloffHighlights\(rgb, 0\.88, 1\.0\);/);
+assert.match(
+    mainSource,
+    /bool proPhotoNegativeDisplay = modernPipeline && u_film_polarity == 0 && u_mode == 0 && !cameraNativeDisplay;/,
+    'ProPhoto rolloff must stay limited to modern colour negative display output'
+);
+assert.match(
+    mainSource,
+    /display_linear = cameraNativeDisplay[\s\S]{0,220}?rolloffProPhotoDisplay\(work\)/,
+    'The modern ProPhoto negative display branch must use the same-source rolloff'
+);
+assert.match(
+    mainSource,
+    /rolloffHighlights\(work, 0\.85, 0\.990\)/,
+    'Camera-native display rolloff must remain unchanged'
+);
+
+const modernNegativeCases = [
+    {
+        name: 'normal asymmetric endpoints',
+        dMin: [0.02, 0.05, 0.08],
+        dMax: [1.22, 1.54, 1.95],
+        baseDensity: [0.08, 0.12, 0.18],
+    },
+    {
+        name: 'Lucky abnormal endpoints',
+        dMin: [0.04, 0.03, 0.05],
+        dMax: [0.691, 0.375, 0.495],
+        baseDensity: [0.12, 0.08, 0.15],
+    },
+];
+for (const config of modernNegativeCases) {
+    const neutralNormalized = [0.45, 0.45, 0.45];
+    const neutralTransmission = transmissionForNegativeNormalized(
+        neutralNormalized,
+        config
+    );
+    const neutralOffsets = solveWhiteBalanceExposureOffsets({
+        transmission: neutralTransmission,
+        baseDensity: config.baseDensity,
+        dMin: config.dMin,
+        dMax: config.dMax,
+    });
+    assert.ok(Array.isArray(neutralOffsets), `${config.name}: neutral solve failed`);
+    neutralOffsets.forEach((value, channel) => assertClose(
+        value,
+        0,
+        1e-12,
+        `${config.name}: neutral channel ${channel} drifted by ${value}`
+    ));
+
+    for (const biased of [
+        { label: 'warm', normalized: [0.30, 0.62, 0.50] },
+        { label: 'green', normalized: [0.60, 0.30, 0.58] },
+    ]) {
+        const transmission = transmissionForNegativeNormalized(
+            biased.normalized,
+            config
+        );
+        const solved = solveWhiteBalanceExposureOffsets({
+            transmission,
+            baseDensity: config.baseDensity,
+            dMin: config.dMin,
+            dMax: config.dMax,
+        });
+        assert.ok(Array.isArray(solved), `${config.name} ${biased.label}: solve failed`);
+        const rendered = negativeNormalized(transmission, config, solved);
+        assert.ok(
+            valueRange(rendered) < 1e-6,
+            `${config.name} ${biased.label}: normalized channels stayed split: ${rendered}`
+        );
+        assertClose(
+            densityLuma(rendered),
+            densityLuma(biased.normalized),
+            1e-9,
+            `${config.name} ${biased.label}: neutral solve changed density luma`
+        );
+    }
+
+    const largeBias = config.dMax[0] > 1
+        ? [0.20, 0.75, 0.70]
+        : [0.00, 1.05, 1.00];
+    const largeTransmission = transmissionForNegativeNormalized(largeBias, config);
+    const largeOffsets = solveWhiteBalanceExposureOffsets({
+        transmission: largeTransmission,
+        baseDensity: config.baseDensity,
+        dMin: config.dMin,
+        dMax: config.dMax,
+        maxOffset: 0.5,
+    });
+    assert.ok(Array.isArray(largeOffsets), `${config.name}: large-bias solve failed`);
+    assert.ok(largeOffsets.every(value => Number.isFinite(value) && Math.abs(value) <= 0.5 + 1e-12));
+    assertClose(
+        Math.max(...largeOffsets.map(Math.abs)),
+        0.5,
+        1e-9,
+        `${config.name}: large bias must engage the feasible-offset boundary`
+    );
+    const largeRendered = negativeNormalized(largeTransmission, config, largeOffsets);
+    assert.ok(
+        valueRange(largeRendered) < 1e-6,
+        `${config.name}: feasible interval shift must preserve neutrality: ${largeRendered}`
+    );
+    assert.ok(
+        Math.abs(densityLuma(largeRendered) - densityLuma(largeBias)) > 1e-4,
+        `${config.name}: large bias should shift to the nearest feasible neutral target`
+    );
+}
+
+const legacyNegativeConfig = {
+    dMin: [0.03, 0.05, 0.02],
+    dMax: [1.30, 1.45, 1.70],
+    baseDensity: [0.10, 0.08, 0.12],
+    isLegacy: true,
+    masterExposure: 0.12,
+};
+const legacyTransmission = [0.45, 0.32, 0.24];
+const legacyOffsets = solveWhiteBalanceExposureOffsets({
+    transmission: legacyTransmission,
+    baseDensity: legacyNegativeConfig.baseDensity,
+    dMin: legacyNegativeConfig.dMin,
+    dMax: legacyNegativeConfig.dMax,
+    isLegacy: true,
+    masterExposure: legacyNegativeConfig.masterExposure,
+});
+assert.ok(Array.isArray(legacyOffsets), 'legacy negative solve failed');
+const legacyRendered = negativeNormalized(
+    legacyTransmission,
+    legacyNegativeConfig,
+    legacyOffsets
+);
+assert.ok(
+    valueRange(legacyRendered) < 1e-6,
+    `legacy negative stayed split after STATUS_M and master exposure: ${legacyRendered}`
+);
+const legacyWithoutMaster = solveWhiteBalanceExposureOffsets({
+    transmission: legacyTransmission,
+    baseDensity: legacyNegativeConfig.baseDensity,
+    dMin: legacyNegativeConfig.dMin,
+    dMax: legacyNegativeConfig.dMax,
+    isLegacy: true,
+    masterExposure: 0,
+});
+const legacyRenderedWithoutMasterInSolver = negativeNormalized(
+    legacyTransmission,
+    legacyNegativeConfig,
+    legacyWithoutMaster
+);
+assert.ok(
+    valueRange(legacyRenderedWithoutMasterInSolver) > 1e-4,
+    'legacy solve must include the master exposure carried in shader density'
+);
+const legacyWithoutStatusM = negativeNormalized(
+    legacyTransmission,
+    { ...legacyNegativeConfig, isLegacy: false },
+    legacyOffsets
+);
+assert.ok(
+    valueRange(legacyWithoutStatusM) > 1e-4,
+    'legacy test must distinguish STATUS_M from the modern negative path'
+);
+
+const positivePlainConfig = {
+    dMin: [0.05, 0.08, 0.12],
+    dMax: [2.80, 3.00, 3.20],
+};
+const positivePlainTransmission = [0.35, 0.28, 0.22];
+const positivePlainOffsets = solveWhiteBalanceExposureOffsets({
+    transmission: positivePlainTransmission,
+    dMin: positivePlainConfig.dMin,
+    dMax: positivePlainConfig.dMax,
+    isPositive: true,
+});
+assert.ok(Array.isArray(positivePlainOffsets), 'plain positive solve failed');
+const positivePlainOutput = positiveForwardOutput(
+    positivePlainTransmission,
+    positivePlainConfig,
+    positivePlainOffsets
+);
+assert.ok(
+    positivePlainOutput.every(value => Number.isFinite(value) && value > 0)
+    && valueRange(positivePlainOutput) < 1e-6,
+    `plain positive output was not neutral: ${positivePlainOutput}`
+);
+
+const positivePreprocess = {
+    enabled: true,
+    black_floor: [0.004, 0.008, 0.018],
+    wb_gain: [1.08, 1.00, 0.92],
+};
+const positivePreprocessConfig = {
+    ...positivePlainConfig,
+    positivePreprocess,
+    positiveToDisplay: positiveToLinearSrgb,
+};
+const positivePreprocessTransmission = [0.32, 0.25, 0.18];
+const positivePreprocessOffsets = solveWhiteBalanceExposureOffsets({
+    transmission: positivePreprocessTransmission,
+    dMin: positivePreprocessConfig.dMin,
+    dMax: positivePreprocessConfig.dMax,
+    isPositive: true,
+    positivePreprocess,
+    positiveToDisplay: positiveToLinearSrgb,
+});
+assert.ok(Array.isArray(positivePreprocessOffsets), 'preprocessed positive solve failed');
+const positivePreprocessOutput = positiveForwardOutput(
+    positivePreprocessTransmission,
+    positivePreprocessConfig,
+    positivePreprocessOffsets
+);
+assert.ok(
+    positivePreprocessOutput.every(value => Number.isFinite(value) && value > 0)
+    && valueRange(positivePreprocessOutput) < 1e-6,
+    `preprocessed positive output was not neutral: ${positivePreprocessOutput}`
+);
+assert.ok(
+    positivePreprocessOffsets.every(value => Math.abs(value) < 0.5 - 1e-9),
+    'preprocessed positive fixture should solve without saturating the exposure limit'
+);
+
+assert.equal(solveWhiteBalanceExposureOffsets(), null);
+assert.equal(solveWhiteBalanceExposureOffsets({}), null);
+assert.equal(solveWhiteBalanceExposureOffsets({
+    transmission: [0.2, 0.3],
+    dMin: [0, 0, 0],
+    dMax: [1, 1, 1],
+}), null);
+assert.equal(solveWhiteBalanceExposureOffsets({
+    transmission: [0.2, Number.NaN, 0.4],
+    dMin: [0, 0, 0],
+    dMax: [1, 1, 1],
+}), null);
+assert.equal(solveWhiteBalanceExposureOffsets({
+    transmission: [0.2, 0.3, 0.4],
+    dMin: [0, 0, Number.POSITIVE_INFINITY],
+    dMax: [1, 1, 1],
+}), null);
+assert.equal(solveWhiteBalanceExposureOffsets({
+    transmission: [0.2, 0.3, 0.4],
+    dMin: [0, 0, 0],
+    dMax: [1, 1, 1],
+    maxOffset: 0,
+}), null);
+assert.equal(solveWhiteBalanceExposureOffsets({
+    transmission: [0.2, 0.3, 0.4],
+    dMin: [0.1, 0.1, 0.1],
+    dMax: [1, 0.1000001, 2],
+}), null, 'a collapsed negative channel span must fail safely');
+
+const wbHandler = mainSource.match(
+    /function handlePreviewCanvasClick\(e\) \{[\s\S]*?\n\}/
+)?.[0] || '';
+assert.ok(wbHandler.length > 500, 'the white-balance click handler was not found');
+assert.match(
+    wbHandler,
+    /solveWhiteBalanceExposureOffsets\(\{/
+);
+assert.match(
+    wbHandler,
+    /toTransmission\(proxyPixels\[idx\]\)/
+);
+assert.match(
+    wbHandler,
+    /sumR \+= toTransmission\(proxyPixels\[idx\]\);/
+);
+assert.match(wbHandler, /proxyPixels\[idx \+ 3\] \/ 65535\.0/);
+assert.match(wbHandler, /aNorm < 0\.5/);
+assert.match(wbHandler, /baseDensity: currentBaseDensity/);
+assert.match(wbHandler, /dMin: effectiveDMin/);
+assert.match(wbHandler, /dMax: effectiveDMax/);
+assert.match(wbHandler, /isPositive: currentFilmPolarity === 'positive'/);
+assert.match(wbHandler, /positivePreprocess:/);
+assert.match(wbHandler, /positiveToDisplay:/);
+assert.match(wbHandler, /maxOffset: CHANNEL_CONTROL_SCALE/);
+assert.match(wbHandler, /sliders\.expr\.el\.value =/);
+assert.match(wbHandler, /sliders\.expg\.el\.value =/);
+assert.match(wbHandler, /sliders\.expb\.el\.value =/);
+assert.match(wbHandler, /sliders\.expr\.val\.textContent/);
+assert.match(wbHandler, /sliders\.expg\.val\.textContent/);
+assert.match(wbHandler, /sliders\.expb\.val\.textContent/);
+assert.match(wbHandler, /updateSliderTrack\(sliders\.expr\.el\)/);
+assert.match(wbHandler, /updateSliderTrack\(sliders\.expg\.el\)/);
+assert.match(wbHandler, /updateSliderTrack\(sliders\.expb\.el\)/);
+assert.match(wbHandler, /histogramReadbackReady = false;/);
+assert.match(wbHandler, /setEyedropperActive\(false\)/);
+assert.match(
+    wbHandler,
+    /updateBackendParams\(sampledId, paramsSnapshot, generation\)[\s\S]{0,260}?requestThumbnailSync\(\)/,
+    'the white-balance update must persist and then synchronize the thumbnail'
+);
+assert.match(
+    wbHandler,
+    /Failed to save white balance[\s\S]{0,180}?showToast\(/,
+    'the white-balance update must surface persistence failures'
+);
+
+const eyedropperBody = mainSource.match(
+    /function setEyedropperActive\(active\) \{[\s\S]*?\n\}/
+)?.[0] || '';
+assert.ok(eyedropperBody, 'setEyedropperActive body was not found');
+assert.match(eyedropperBody, /classList\.toggle\('is-active', isEyedropperActive\)/);
+assert.match(eyedropperBody, /setAttribute\('aria-pressed', String\(isEyedropperActive\)\)/);
+assert.match(eyedropperBody, /if \(isDustMode\) setDustMode\(false\);/);
+assert.match(eyedropperBody, /if \(isPerspectiveMode\) setPerspectiveMode\(false\);/);
+assert.match(eyedropperBody, /if \(isCalibrationMode\) exitCalibrationMode\(\);/);
+const eyedropperBranch = eyedropperBody.indexOf('if (isEyedropperActive) {');
+const cropExit = eyedropperBody.indexOf('if (isCropMode) setCropMode(false);', eyedropperBranch);
+assert.ok(
+    eyedropperBranch >= 0 && cropExit > eyedropperBranch && cropExit - eyedropperBranch < 180,
+    'the eyedropper must exit Crop immediately after leaving sprocket picking'
+);
+assert.match(
+    mainSource,
+    /if \(isEyedropperActive\) \{[\s\S]{0,180}?if \(isCropMode\) setCropMode\(false\);/,
+    'the eyedropper must exit Crop so the overlay cannot swallow the click'
+);
+
+const availabilityBody = mainSource.match(
+    /function updateWbEyedropperAvailability\(\) \{[\s\S]*?\n\}/
+)?.[0] || '';
+assert.ok(availabilityBody, 'updateWbEyedropperAvailability body was not found');
+assert.match(availabilityBody, /!activeId/);
+assert.match(availabilityBody, /currentFilmMode === 'BW'/);
+assert.match(
+    availabilityBody,
+    /currentFilmPolarity !== 'positive'[\s\S]{0,120}?currentInversionEnabled && proxyHasAnalyzedBase/
+);
+assert.match(availabilityBody, /setEyedropperActive\(false\)/);
+for (const [label, pattern] of [
+    ['enableUI', /function enableUI\(\) \{[\s\S]*?\n\}/],
+    ['disableUI', /function disableUI\(\) \{[\s\S]*?\n\}/],
+    ['setMode', /function setMode\(mode\) \{[\s\S]*?\n\}/],
+    ['updatePolarityUI', /function updatePolarityUI\(\) \{[\s\S]*?\n\}/],
+]) {
+    const body = mainSource.match(pattern)?.[0] || '';
+    assert.match(
+        body,
+        /updateWbEyedropperAvailability\(\);/,
+        `${label} must refresh white-balance eyedropper availability`
+    );
+}
+assert.match(
+    mainSource,
+    /document\.addEventListener\('keydown', event => \{[\s\S]{0,160}?event\.key === 'Escape'[\s\S]{0,100}?isEyedropperActive[\s\S]{0,100}?setEyedropperActive\(false\)/,
+    'Escape must cancel the white-balance eyedropper'
+);
+
 // A Roll batch owns its own token: looking at another frame while it runs must
 // leave the work alone, and only the progress card's cancel button or a newer
 // batch may stop it.
@@ -294,7 +738,7 @@ assert.match(
 );
 assert.match(
     mainSource,
-    /async function syncActiveFrameAfterRollInvert\(rollId\)[\s\S]{0,1800}?updateUIFromParams\(activeState\.params, current_geom\)[\s\S]{0,800}?reloadDevelopProxy\(current_geom/,
+    /async function syncActiveFrameAfterRollInvert\(rollId\)[\s\S]{0,1800}?updateUIFromParams\(activeState\.params, current_geom\)[\s\S]{0,1200}?reloadDevelopProxy\(current_geom/,
     'The active frame must refresh its parameters and proxy after a Roll invert',
 );
 const rollThumbnailRefreshBody = mainSource.slice(

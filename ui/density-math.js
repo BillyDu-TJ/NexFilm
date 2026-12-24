@@ -9,6 +9,8 @@
         Object.freeze([0.0131, -0.0011, 0.9712]),
     ]);
     const lumaCoefficients = Object.freeze([0.2126, 0.7152, 0.0722]);
+    const identityMatrix3 = Object.freeze([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    const POSITIVE_DENSITY_RANGE = 3.0;
 
     function applyStatusMToPrintingDensity(density) {
         return statusMToPrintingDensity.map(row =>
@@ -30,6 +32,202 @@
             (sum, coefficient, channel) => sum + coefficient * rgb[channel],
             0
         );
+    }
+
+    function isFiniteTriple(values) {
+        return values != null
+            && typeof values.length === 'number'
+            && values.length >= 3
+            && [0, 1, 2].every(channel => Number.isFinite(values[channel]));
+    }
+
+    function clampTriple(values, minimum, maximum, fallback) {
+        return [0, 1, 2].map(channel => {
+            const value = Number(values?.[channel]);
+            return Number.isFinite(value)
+                ? Math.min(maximum, Math.max(minimum, value))
+                : fallback;
+        });
+    }
+
+    function multiplyColumnMajorMatrix3(matrix, vector) {
+        return [
+            matrix[0] * vector[0] + matrix[3] * vector[1] + matrix[6] * vector[2],
+            matrix[1] * vector[0] + matrix[4] * vector[1] + matrix[7] * vector[2],
+            matrix[2] * vector[0] + matrix[5] * vector[1] + matrix[8] * vector[2],
+        ];
+    }
+
+    function invertColumnMajorMatrix3(matrix) {
+        const a = matrix[0];
+        const b = matrix[3];
+        const c = matrix[6];
+        const d = matrix[1];
+        const e = matrix[4];
+        const f = matrix[7];
+        const g = matrix[2];
+        const h = matrix[5];
+        const i = matrix[8];
+        const determinant = a * (e * i - f * h)
+            - b * (d * i - f * g)
+            + c * (d * h - e * g);
+        if (!Number.isFinite(determinant) || Math.abs(determinant) <= 1e-12) {
+            return null;
+        }
+        return [
+            (e * i - f * h) / determinant,
+            (f * g - d * i) / determinant,
+            (d * h - e * g) / determinant,
+            (c * h - b * i) / determinant,
+            (a * i - c * g) / determinant,
+            (b * g - a * h) / determinant,
+            (b * f - c * e) / determinant,
+            (c * d - a * f) / determinant,
+            (a * e - b * d) / determinant,
+        ];
+    }
+
+    function solveWhiteBalanceExposureOffsets(options = {}) {
+        if (!options || typeof options !== 'object') return null;
+        const {
+            transmission,
+            baseDensity = [0, 0, 0],
+            dMin,
+            dMax,
+            isLegacy = false,
+            isPositive = false,
+            masterExposure = 0,
+            positivePreprocess = null,
+            positiveToDisplay = null,
+            maxOffset = 0.5,
+        } = options;
+        if (!isFiniteTriple(transmission)
+            || !isFiniteTriple(dMin)
+            || !isFiniteTriple(dMax)
+            || !(Number.isFinite(maxOffset) && maxOffset > 0)) {
+            return null;
+        }
+
+        const sampledTransmission = [0, 1, 2].map(channel => transmission[channel]);
+        const minimumDensity = [0, 1, 2].map(channel => dMin[channel]);
+        const maximumDensity = [0, 1, 2].map(channel => dMax[channel]);
+
+        if (!isPositive) {
+            const span = [0, 1, 2].map(
+                channel => maximumDensity[channel] - minimumDensity[channel]
+            );
+            if (span.some(value => Math.abs(value) <= 1e-6)) return null;
+
+            const delta = [0, 1, 2].map(channel => {
+                const base = Number(baseDensity?.[channel]) || 0;
+                return -Math.log10(Math.max(sampledTransmission[channel], 1e-6)) - base;
+            });
+            const numericMasterExposure = Number(masterExposure);
+            const master = Number.isFinite(numericMasterExposure) ? numericMasterExposure : 0;
+            const density0 = isLegacy
+                ? applyStatusMToPrintingDensity(delta).map(value => value + master)
+                : delta;
+            const normalized0 = [0, 1, 2].map(
+                channel => (density0[channel] - minimumDensity[channel]) / span[channel]
+            );
+            let normalizedTarget = densityLuma(normalized0);
+            let feasibleLow = -Infinity;
+            let feasibleHigh = Infinity;
+            for (let channel = 0; channel < 3; channel++) {
+                const halfWidth = maxOffset / Math.abs(span[channel]);
+                feasibleLow = Math.max(feasibleLow, normalized0[channel] - halfWidth);
+                feasibleHigh = Math.min(feasibleHigh, normalized0[channel] + halfWidth);
+            }
+            if (feasibleLow <= feasibleHigh) {
+                normalizedTarget = Math.max(
+                    feasibleLow,
+                    Math.min(feasibleHigh, normalizedTarget)
+                );
+            }
+            return [0, 1, 2].map(channel => Math.max(
+                -maxOffset,
+                Math.min(
+                    maxOffset,
+                    minimumDensity[channel]
+                        + normalizedTarget * span[channel]
+                        - density0[channel]
+                )
+            ));
+        }
+
+        const inputDensity = [0, 1, 2].map(
+            channel => -Math.log10(Math.max(sampledTransmission[channel], 1e-6))
+        );
+        const span = [0, 1, 2].map(
+            channel => Math.max(maximumDensity[channel] - minimumDensity[channel], 1e-4)
+        );
+        const highlight = [0, 1, 2].map(channel => Math.max(
+            (maximumDensity[channel] - inputDensity[channel]) / span[channel],
+            0
+        ));
+        const baseOutputDensity = [0, 1, 2].map(
+            channel => (1 - highlight[channel]) * POSITIVE_DENSITY_RANGE
+        );
+        const baseTransmission = [0, 1, 2].map(
+            channel => Math.pow(10, -baseOutputDensity[channel])
+        );
+
+        let targetOutputDensity = null;
+        if (positivePreprocess?.enabled) {
+            const floor = clampTriple(positivePreprocess.black_floor, 0, 0.035, 0);
+            const gain = clampTriple(positivePreprocess.wb_gain, 0.82, 1.22, 1);
+            const hasMatrix = positiveToDisplay != null
+                && typeof positiveToDisplay.length === 'number'
+                && positiveToDisplay.length >= 9;
+            const matrix = hasMatrix
+                ? Array.from({ length: 9 }, (_, index) => Number(positiveToDisplay[index]))
+                : identityMatrix3;
+            const work0 = multiplyColumnMajorMatrix3(matrix, baseTransmission);
+            const color0 = [0, 1, 2].map(channel => {
+                const floorScale = Math.max(1 - floor[channel], 0.5);
+                return Math.max(work0[channel] - floor[channel], 0)
+                    / floorScale
+                    * gain[channel];
+            });
+            const luma = Math.max(densityLuma(color0), 1e-4);
+            const workTarget = [0, 1, 2].map(channel => {
+                const floorScale = Math.max(1 - floor[channel], 0.5);
+                return floor[channel] + luma * floorScale / gain[channel];
+            });
+            const inverse = invertColumnMajorMatrix3(matrix);
+            const normalizedTarget = inverse
+                ? multiplyColumnMajorMatrix3(inverse, workTarget)
+                : null;
+            if (normalizedTarget
+                && normalizedTarget.every(value => Number.isFinite(value) && value > 1e-6)) {
+                targetOutputDensity = normalizedTarget.map(value => -Math.log10(value));
+            }
+        }
+
+        if (!targetOutputDensity) {
+            const targetDensity = -Math.log10(
+                Math.max(densityLuma(baseTransmission), 1e-6)
+            );
+            targetOutputDensity = [targetDensity, targetDensity, targetDensity];
+        }
+
+        let exposureOffsets = [0, 1, 2].map(
+            channel => baseOutputDensity[channel] - targetOutputDensity[channel]
+        );
+        const feasibleLow = Math.max(
+            ...exposureOffsets.map(value => value - maxOffset)
+        );
+        const feasibleHigh = Math.min(
+            ...exposureOffsets.map(value => value + maxOffset)
+        );
+        if (feasibleLow <= feasibleHigh) {
+            const shift = Math.max(feasibleLow, Math.min(feasibleHigh, 0));
+            exposureOffsets = exposureOffsets.map(value => value - shift);
+        }
+        return exposureOffsets.map(value => Math.max(
+            -maxOffset,
+            Math.min(maxOffset, value)
+        ));
     }
 
     // The display endpoints are per channel, and a sampled Roll measures its own
@@ -63,6 +261,7 @@
     return {
         applyStatusMToPrintingDensity,
         getNeutralExposureOffsets,
+        solveWhiteBalanceExposureOffsets,
         trimDensityEndpoints,
     };
 }));
