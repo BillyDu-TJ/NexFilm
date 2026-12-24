@@ -11,6 +11,10 @@
     const lumaCoefficients = Object.freeze([0.2126, 0.7152, 0.0722]);
     const identityMatrix3 = Object.freeze([1, 0, 0, 0, 1, 0, 0, 0, 1]);
     const POSITIVE_DENSITY_RANGE = 3.0;
+    // The positive shader clamps output density to [-1.2, 4.5] and then
+    // clamps the resulting transmission to 16 before display processing.
+    const POSITIVE_NORM_MIN = Math.pow(10, -4.5);
+    const POSITIVE_NORM_MAX = Math.min(16, Math.pow(10, 1.2));
 
     function applyStatusMToPrintingDensity(density) {
         return statusMToPrintingDensity.map(row =>
@@ -172,44 +176,115 @@
             channel => Math.pow(10, -baseOutputDensity[channel])
         );
 
-        let targetOutputDensity = null;
+        let preprocessedExposureOffsets = null;
         if (positivePreprocess?.enabled) {
             const floor = clampTriple(positivePreprocess.black_floor, 0, 0.035, 0);
             const gain = clampTriple(positivePreprocess.wb_gain, 0.82, 1.22, 1);
+            const floorScale = [0, 1, 2].map(
+                channel => Math.max(1 - floor[channel], 0.5)
+            );
             const hasMatrix = positiveToDisplay != null
                 && typeof positiveToDisplay.length === 'number'
                 && positiveToDisplay.length >= 9;
             const matrix = hasMatrix
                 ? Array.from({ length: 9 }, (_, index) => Number(positiveToDisplay[index]))
                 : identityMatrix3;
-            const work0 = multiplyColumnMajorMatrix3(matrix, baseTransmission);
-            const color0 = [0, 1, 2].map(channel => {
-                const floorScale = Math.max(1 - floor[channel], 0.5);
-                return Math.max(work0[channel] - floor[channel], 0)
-                    / floorScale
-                    * gain[channel];
-            });
-            const luma = Math.max(densityLuma(color0), 1e-4);
-            const workTarget = [0, 1, 2].map(channel => {
-                const floorScale = Math.max(1 - floor[channel], 0.5);
-                return floor[channel] + luma * floorScale / gain[channel];
-            });
             const inverse = invertColumnMajorMatrix3(matrix);
-            const normalizedTarget = inverse
-                ? multiplyColumnMajorMatrix3(inverse, workTarget)
-                : null;
-            if (normalizedTarget
-                && normalizedTarget.every(value => Number.isFinite(value) && value > 1e-6)) {
-                targetOutputDensity = normalizedTarget.map(value => -Math.log10(value));
+            if (inverse && inverse.every(Number.isFinite)) {
+                const work0 = multiplyColumnMajorMatrix3(matrix, baseTransmission);
+                const color0 = [0, 1, 2].map(channel =>
+                    Math.max(work0[channel] - floor[channel], 0)
+                    / floorScale[channel]
+                    * gain[channel]
+                );
+                const preferredLuma = densityLuma(color0);
+                const preferredTargetLuma = Number.isFinite(preferredLuma)
+                    ? Math.max(preferredLuma, 1e-4)
+                    : 1e-4;
+
+                // In the preprocessed branch the display target is linear in
+                // the common output luma L:
+                //   normTarget(L) = M^-1 * floor + L * M^-1 * (floorScale / gain)
+                // Exposure bounds and shader clamps therefore each constrain
+                // L to a closed interval. Intersect them before choosing the
+                // target so a common exposure shift never breaks neutrality
+                // after per-channel floor/gain handling.
+                const affineOffset = multiplyColumnMajorMatrix3(inverse, floor);
+                const affineSlope = multiplyColumnMajorMatrix3(
+                    inverse,
+                    floorScale.map((value, channel) => value / gain[channel])
+                );
+                let feasibleLow = 1e-4;
+                let feasibleHigh = Infinity;
+                let feasible = true;
+                for (let channel = 0; channel < 3; channel++) {
+                    const exposureMinNorm = Math.pow(
+                        10,
+                        -maxOffset - baseOutputDensity[channel]
+                    );
+                    const exposureMaxNorm = Math.pow(
+                        10,
+                        maxOffset - baseOutputDensity[channel]
+                    );
+                    const lowerNorm = Math.max(POSITIVE_NORM_MIN, exposureMinNorm);
+                    const upperNorm = Math.min(POSITIVE_NORM_MAX, exposureMaxNorm);
+                    if (!Number.isFinite(lowerNorm)
+                        || !Number.isFinite(upperNorm)
+                        || lowerNorm > upperNorm + 1e-12
+                        || !Number.isFinite(affineOffset[channel])
+                        || !Number.isFinite(affineSlope[channel])) {
+                        feasible = false;
+                        break;
+                    }
+
+                    if (Math.abs(affineSlope[channel]) <= 1e-15) {
+                        if (affineOffset[channel] < lowerNorm - 1e-12
+                            || affineOffset[channel] > upperNorm + 1e-12) {
+                            feasible = false;
+                            break;
+                        }
+                        continue;
+                    }
+
+                    const first = (lowerNorm - affineOffset[channel])
+                        / affineSlope[channel];
+                    const second = (upperNorm - affineOffset[channel])
+                        / affineSlope[channel];
+                    feasibleLow = Math.max(feasibleLow, Math.min(first, second));
+                    feasibleHigh = Math.min(feasibleHigh, Math.max(first, second));
+                }
+
+                if (feasible && feasibleLow <= feasibleHigh + 1e-12) {
+                    const targetLuma = Math.max(
+                        feasibleLow,
+                        Math.min(feasibleHigh, preferredTargetLuma)
+                    );
+                    const normalizedTarget = affineOffset.map(
+                        (value, channel) => value + targetLuma * affineSlope[channel]
+                    );
+                    if (normalizedTarget.every(
+                        value => Number.isFinite(value) && value > 0
+                    )) {
+                        preprocessedExposureOffsets = normalizedTarget.map(
+                            (value, channel) =>
+                                baseOutputDensity[channel] + Math.log10(value)
+                        );
+                    }
+                }
             }
         }
 
-        if (!targetOutputDensity) {
-            const targetDensity = -Math.log10(
-                Math.max(densityLuma(baseTransmission), 1e-6)
-            );
-            targetOutputDensity = [targetDensity, targetDensity, targetDensity];
+        if (preprocessedExposureOffsets) {
+            return preprocessedExposureOffsets.map(value => Math.max(
+                -maxOffset,
+                Math.min(maxOffset, value)
+            ));
         }
+
+        const targetDensity = -Math.log10(
+            Math.max(densityLuma(baseTransmission), 1e-6)
+        );
+        const targetOutputDensity = [targetDensity, targetDensity, targetDensity];
 
         let exposureOffsets = [0, 1, 2].map(
             channel => baseOutputDensity[channel] - targetOutputDensity[channel]

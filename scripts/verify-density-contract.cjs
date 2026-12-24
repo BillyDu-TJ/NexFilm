@@ -587,6 +587,46 @@ assert.ok(
     'preprocessed positive fixture should solve without saturating the exposure limit'
 );
 
+const positiveBoundaryConfig = {
+    dMin: [0.10, 0.18, 0.10],
+    dMax: [1.32, 2.73, 1.27],
+    positivePreprocess: {
+        enabled: true,
+        black_floor: [0.0, 0.01, 0.01],
+        wb_gain: [0.90, 1.14, 1.14],
+    },
+    positiveToDisplay: positiveToLinearSrgb,
+};
+const positiveBoundaryTransmission = [0.36, 0.82, 0.75];
+const positiveBoundaryOffsets = solveWhiteBalanceExposureOffsets({
+    transmission: positiveBoundaryTransmission,
+    dMin: positiveBoundaryConfig.dMin,
+    dMax: positiveBoundaryConfig.dMax,
+    isPositive: true,
+    positivePreprocess: positiveBoundaryConfig.positivePreprocess,
+    positiveToDisplay: positiveBoundaryConfig.positiveToDisplay,
+    maxOffset: 0.5,
+});
+assert.ok(Array.isArray(positiveBoundaryOffsets), 'boundary-constrained positive solve failed');
+assert.ok(
+    positiveBoundaryOffsets.every(value => Number.isFinite(value) && Math.abs(value) <= 0.5 + 1e-12),
+    `preprocessed positive offsets must stay inside the slider range: ${positiveBoundaryOffsets}`
+);
+assert.ok(
+    Math.max(...positiveBoundaryOffsets.map(value => Math.abs(value))) >= 0.5 - 1e-9,
+    'the boundary fixture must exercise a saturated exposure channel'
+);
+const positiveBoundaryOutput = positiveForwardOutput(
+    positiveBoundaryTransmission,
+    positiveBoundaryConfig,
+    positiveBoundaryOffsets
+);
+assert.ok(
+    positiveBoundaryOutput.every(value => Number.isFinite(value) && value > 0)
+    && valueRange(positiveBoundaryOutput) < 1e-6,
+    `boundary-constrained preprocessing must choose a feasible neutral target: ${positiveBoundaryOutput}`
+);
+
 assert.equal(solveWhiteBalanceExposureOffsets(), null);
 assert.equal(solveWhiteBalanceExposureOffsets({}), null);
 assert.equal(solveWhiteBalanceExposureOffsets({
@@ -661,6 +701,11 @@ assert.match(
     wbHandler,
     /Failed to save white balance[\s\S]{0,180}?showToast\(/,
     'the white-balance update must surface persistence failures'
+);
+assert.match(
+    wbHandler,
+    /updateBackendParams\(sampledId, paramsSnapshot, generation\)[\s\S]{0,260}?if \(sampledId === activeId && generation === developOperationRevision\) \{[\s\S]{0,180}?requestThumbnailSync\(\);[\s\S]{0,120}?showToast\("White Balance updated\.", "success"\);/,
+    'the white-balance success toast must wait for the current-generation save to succeed'
 );
 
 const eyedropperBody = mainSource.match(

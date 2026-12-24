@@ -16275,6 +16275,7 @@ function handlePreviewCanvasClick(e) {
         .then(() => {
             if (sampledId === activeId && generation === developOperationRevision) {
                 requestThumbnailSync();
+                showToast("White Balance updated.", "success");
             }
         })
         .catch(error => {
@@ -16282,7 +16283,6 @@ function handlePreviewCanvasClick(e) {
             console.error('Failed to save white balance', error);
             showToast('Could not save white balance: ' + error, 'error');
         });
-    showToast("White Balance updated.", "success");
 }
 
 // Contact sheet preview and high-quality export.
