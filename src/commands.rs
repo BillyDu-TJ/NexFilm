@@ -33,10 +33,11 @@ use crate::color_science::{
 use crate::core_math::{
     apply_detail_pixel, apply_lens_distortion_uv, apply_linear_highlight_adjustment_rgb,
     apply_perspective_uv, apply_post_gamma_adjustments_with_luma, density_luma, detail_gradient,
-    finite_soft_clip_highlights_rgb, neutral_density_bounds, normalize_density_channel,
-    normalize_density_channel_unclamped_high, rolloff_highlight_shoulder_rgb, sprocket_white_mask,
-    trim_density_endpoints, DetailSettings, ToneCurveSet, DENSITY_LUMA_COEFFICIENTS,
-    DETAIL_LOCAL_DOWNSCALE, DETAIL_REFERENCE_LONG_EDGE,
+    finite_soft_clip_highlights_rgb, is_valid_display_matrix, is_valid_unmix_matrix,
+    neutral_density_bounds, normalize_density_channel, normalize_density_channel_unclamped_high,
+    rolloff_highlight_shoulder_rgb, sprocket_white_mask, trim_density_endpoints, DetailSettings,
+    ToneCurveSet, DENSITY_LUMA_COEFFICIENTS, DETAIL_LOCAL_DOWNSCALE, DETAIL_REFERENCE_LONG_EDGE,
+    IDENTITY_MATRIX_3X3,
 };
 use crate::dng_opcode;
 use crate::lut_catalog::LutStage;
@@ -330,7 +331,7 @@ mod user_bugfix_v13_phase_a_tests {
     }
 
     #[test]
-    fn auto_base_clamps_each_channel_to_its_own_p1_on_non_co_sited_minimum() {
+    fn auto_base_keeps_the_co_sited_luma_tail_without_channel_chimera() {
         // The luma-lowest tail has a very dense blue channel, while the
         // frame's real blue floor comes from the majority content pixels.
         let mut image = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(64, 64);
@@ -347,33 +348,13 @@ mod user_bugfix_v13_phase_a_tests {
         let geom = full_frame_geometry();
         let (base, confidence) = compute_auto_base_f32(&image, &geom).unwrap();
         assert!(confidence > 0.0);
-        let expected_blue_p1 = -(0.85f32).log10();
-        assert!(
-            base[2] <= expected_blue_p1 + 1.0e-4,
-            "base[B] {:.4} must not exceed channel p1 {:.4} (base {base:?})",
-            base[2],
-            expected_blue_p1
-        );
-        assert!(
-            (base[2] - expected_blue_p1).abs() < 1.0e-3,
-            "blue base should sit on the p1 floor: {base:?}"
-        );
-
-        let mut total = 0usize;
-        let mut truncated = 0usize;
-        for pixel in image.pixels() {
-            let blue_density = -pixel[2].log10();
-            let relative = blue_density - base[2];
-            total += 1;
-            if relative < 0.0 {
-                truncated += 1;
-            }
+        let expected = [-(0.85f32).log10(), -(0.85f32).log10(), -(0.10f32).log10()];
+        for channel in 0..3 {
+            assert!(
+                (base[channel] - expected[channel]).abs() < 1.0e-3,
+                "base must come from one pixel group, channel {channel}: {base:?} vs {expected:?}"
+            );
         }
-        let rate = truncated as f64 / total as f64;
-        assert!(
-            rate <= 0.05,
-            "blue truncation rate {rate:.3} must stay <= 5%"
-        );
     }
 
     #[test]
@@ -492,79 +473,6 @@ mod user_bugfix_v13_phase_a_tests {
         sum.map(|value| value / tail as f32)
     }
 
-    fn blue_truncation_rate(
-        proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
-        base_density: [f32; 3],
-    ) -> f64 {
-        let mut total = 0usize;
-        let mut truncated = 0usize;
-        for pixel in proxy.pixels() {
-            if pixel.0[2] <= 0.0 || !pixel.0[2].is_finite() {
-                continue;
-            }
-            total += 1;
-            if -pixel.0[2].log10() - base_density[2] < 0.0 {
-                truncated += 1;
-            }
-        }
-        truncated as f64 / total.max(1) as f64
-    }
-
-    #[test]
-    fn real_lucky_abnormal_scans_keep_blue_base_physical_and_blue_dmax_supported() {
-        let Some(root) = locate_real_test_picture_root() else {
-            eprintln!("Skipping real v1.3 Phase A regression: test_picture is unavailable");
-            return;
-        };
-        let geom = full_frame_geometry();
-        for name in ["000947900001.tif", "000947900022.tif", "000947900026.tif"] {
-            let path = root.join("乐凯_异常").join(name);
-            assert!(path.is_file(), "missing real fixture: {}", path.display());
-            let proxy = decode_real_prophoto_proxy(&path, PROXY_LONG_EDGE as u32);
-            let old_base = old_luma_tail_base(&proxy, &geom);
-            let old_rate = blue_truncation_rate(&proxy, old_base);
-            let (base, confidence) =
-                compute_auto_base_f32(&proxy, &geom).expect("auto film base on real scan");
-            let new_rate = blue_truncation_rate(&proxy, base);
-            let old_limits =
-                compute_content_limits_f32_with_bounds(&proxy, None, &geom, old_base, None)
-                    .unwrap();
-            let limits =
-                compute_content_limits_f32_with_bounds(&proxy, None, &geom, base, None).unwrap();
-            println!(
-                "[Phase A real] {name} size={:?} confidence={confidence:.3} old_base={old_base:?} base={base:?} old_blue_neg={old_rate:.4} new_blue_neg={new_rate:.4} old_d_max={:?} d_max={:?}",
-                proxy.dimensions(),
-                old_limits.d_max,
-                limits.d_max
-            );
-            assert!(
-                old_rate > 0.10 && new_rate < old_rate * 0.5,
-                "{name}: blue truncation must drop sharply, old {old_rate:.4} new {new_rate:.4}"
-            );
-            assert!(
-                new_rate <= 0.05,
-                "{name}: post-fix blue truncation {new_rate:.4} must be <= 5%"
-            );
-            assert!(
-                base[2] <= old_base[2] + 1.0e-6,
-                "{name}: the physical clamp must never raise the blue base"
-            );
-            if name == "000947900026.tif" {
-                assert!(
-                    limits.d_max[2] > old_limits.d_max[2] + 0.05,
-                    "{name}: the p98.5 guard must lift d_max[B] well above the old co-sited {}; got {}",
-                    old_limits.d_max[2],
-                    limits.d_max[2]
-                );
-                assert!(
-                    limits.d_max[2] >= 0.25,
-                    "{name}: d_max[B] {} must not collapse near 0.17",
-                    limits.d_max[2]
-                );
-            }
-        }
-    }
-
     #[test]
     fn real_scanner_scan_keeps_its_base_and_dmax_practically_unchanged() {
         let Some(root) = locate_real_test_picture_root() else {
@@ -606,6 +514,727 @@ mod user_bugfix_v13_phase_a_tests {
                 limits.d_max
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod phase2_source_native_tests {
+    use super::*;
+    use crate::app_state::{FilmMode, FilmPolarity, RenderMapping, RenderMode};
+    use crate::core_math::IDENTITY_MATRIX_3X3;
+    use std::path::{Path, PathBuf};
+
+    const NIKON_CAMERA_TO_SRGB: [f32; 9] = [
+        1.732, -0.656, -0.076, -0.152, 1.502, -0.350, 0.008, -0.408, 1.400,
+    ];
+    const TEST_UNMIX: [f32; 9] = [1.0, 0.0, 0.0, 0.15, 0.85, 0.0, 0.05, 0.05, 0.90];
+
+    fn full_frame_geometry() -> GeometryState {
+        let mut geom = GeometryState::default();
+        geom.calibration_points = Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        geom.calibration_confirmed = true;
+        geom
+    }
+
+    fn real_test_picture_root() -> Option<PathBuf> {
+        if let Ok(explicit) = std::env::var("NEXFILM_TEST_PICTURE_DIR") {
+            let path = PathBuf::from(explicit);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let portable = manifest_dir.join("test_picture");
+        if portable.is_dir() {
+            return Some(portable);
+        }
+        manifest_dir
+            .parent()
+            .and_then(|worktrees| worktrees.parent())
+            .map(|code_dir| code_dir.join("NegativeConverter").join("test_picture"))
+            .filter(|path| path.is_dir())
+    }
+
+    fn negative_color_params() -> TuningParams {
+        let mut params = TuningParams::for_polarity(FilmPolarity::Negative);
+        params.film_mode = FilmMode::Color;
+        params.inversion_enabled = true;
+        params.density.d_min = [0.0; 3];
+        params.density.d_max = [1.0; 3];
+        params
+    }
+
+    fn parse_header_matrix(bytes: &[u8], offset: usize) -> [f32; 9] {
+        std::array::from_fn(|index| {
+            let start = offset + index * 4;
+            f32::from_le_bytes(bytes[start..start + 4].try_into().unwrap())
+        })
+    }
+
+    fn old_luma_tail_base(
+        proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        geom: &GeometryState,
+    ) -> [f32; 3] {
+        let mut values: Vec<[f32; 3]> = collect_film_area_rgb32(proxy, None, geom, true)
+            .into_iter()
+            .filter(|sample| {
+                !sample
+                    .iter()
+                    .any(|value| *value >= FILM_BASE_SAMPLE_MAX_TRANSMISSION)
+            })
+            .collect();
+        values.sort_unstable_by(|a, b| {
+            density_luma([-a[0].log10(), -a[1].log10(), -a[2].log10()]).total_cmp(&density_luma([
+                -b[0].log10(),
+                -b[1].log10(),
+                -b[2].log10(),
+            ]))
+        });
+        let tail = ((values.len() as f32 * 0.02).ceil() as usize).clamp(1, values.len());
+        let mut sum = [0.0f32; 3];
+        for sample in values.iter().take(tail) {
+            for channel in 0..3 {
+                sum[channel] += -sample[channel].log10();
+            }
+        }
+        sum.map(|value| value / tail as f32)
+    }
+
+    #[test]
+    fn proxy_header_source_native_identity_with_unmix_uses_100_byte_header() {
+        let proxy = ImageBuffer::from_pixel(2, 1, Rgb([1234, 2345, 3456]));
+        let mut state = PipelineState::smart_auto();
+        state.contract = ProcessingContract::RollBaseProPhotoV11;
+        state.processing_report.base_source = "detected_film_base".to_string();
+        state.processing_report.working_to_display = Some(IDENTITY_MATRIX_3X3);
+        state.processing_report.negative_unmix_matrix = Some(TEST_UNMIX);
+        let params = negative_color_params();
+        let bytes = build_response_buffer_from_proxy_with_state_and_params(
+            &proxy,
+            &BaseColor::default(),
+            &state,
+            &params,
+            &GeometryState::default(),
+            None,
+            true,
+        );
+        let flags = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        assert_ne!(flags & 2, 0);
+        assert_eq!(flags & 8, 0);
+        assert_ne!(flags & 16, 0, "SourceNative identity must set bit 16");
+        assert_ne!(flags & 32, 0, "valid color-negative unmix must set bit 32");
+        assert_eq!(bytes.len(), 100 + 2 * 8);
+        assert_eq!(parse_header_matrix(&bytes, 28), IDENTITY_MATRIX_3X3);
+        assert_eq!(parse_header_matrix(&bytes, 64), TEST_UNMIX);
+        assert_eq!(
+            &bytes[100..108],
+            &[0xd2, 0x04, 0x29, 0x09, 0x80, 0x0d, 0xff, 0xff]
+        );
+    }
+
+    #[test]
+    fn proxy_header_camera_and_unmix_offsets_follow_the_contract() {
+        let proxy = ImageBuffer::from_pixel(2, 1, Rgb([111, 222, 333]));
+        let mut state = PipelineState::smart_auto();
+        state.contract = ProcessingContract::RollBaseProPhotoV11;
+        state.processing_report.base_source = "detected_film_base".to_string();
+        state.processing_report.camera_to_display = Some(NIKON_CAMERA_TO_SRGB);
+        state.processing_report.working_to_display = Some(IDENTITY_MATRIX_3X3);
+        state.processing_report.negative_unmix_matrix = Some(TEST_UNMIX);
+        let params = negative_color_params();
+        let bytes = build_response_buffer_from_proxy_with_state_and_params(
+            &proxy,
+            &BaseColor::default(),
+            &state,
+            &params,
+            &GeometryState::default(),
+            None,
+            true,
+        );
+        let flags = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        assert_eq!(flags & (8 | 16 | 32), 8 | 32);
+        assert_eq!(bytes.len(), 100 + 2 * 8);
+        assert_eq!(parse_header_matrix(&bytes, 28), NIKON_CAMERA_TO_SRGB);
+        assert_eq!(parse_header_matrix(&bytes, 64), TEST_UNMIX);
+
+        // An unmix-only header places the matrix at offset 28 and yields a
+        // 64-byte header (28 fixed + 36 matrix).
+        let mut unmix_only = state.clone();
+        unmix_only.processing_report.camera_to_display = None;
+        unmix_only.processing_report.working_to_display = None;
+        let bytes = build_response_buffer_from_proxy_with_state_and_params(
+            &proxy,
+            &BaseColor::default(),
+            &unmix_only,
+            &params,
+            &GeometryState::default(),
+            None,
+            true,
+        );
+        let flags = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        assert_eq!(flags & (8 | 16 | 32), 32);
+        assert_eq!(bytes.len(), 64 + 2 * 8);
+        assert_eq!(parse_header_matrix(&bytes, 28), TEST_UNMIX);
+
+        // Positive and BW must never advertise the negative-unmix matrix even
+        // when a stale matrix is still present in the persisted record.
+        for (polarity, mode) in [
+            (FilmPolarity::Positive, FilmMode::Color),
+            (FilmPolarity::Negative, FilmMode::BW),
+        ] {
+            let mut other = negative_color_params();
+            other.film_polarity = polarity;
+            other.film_mode = mode.clone();
+            let bytes = build_response_buffer_from_proxy_with_state_and_params(
+                &proxy,
+                &BaseColor::default(),
+                &state,
+                &other,
+                &GeometryState::default(),
+                None,
+                true,
+            );
+            let flags = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+            assert_eq!(flags & 32, 0, "{polarity:?}/{mode:?} must suppress unmix");
+            assert_eq!(bytes.len(), 64 + 2 * 8);
+        }
+    }
+
+    fn render_unmix_fixture(
+        state: &PipelineState,
+        params: &TuningParams,
+    ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+        let base_color = base_color_from_density([0.4; 3]);
+        render_shader_equivalent_core_with_camera_rolloff(
+            8,
+            4,
+            |uv| {
+                let x = uv[0];
+                let y = uv[1];
+                Some([
+                    0.12 + 0.55 * x + 0.10 * y,
+                    0.08 + 0.20 * x + 0.50 * y,
+                    0.03 + 0.45 * x + 0.25 * y,
+                ])
+            },
+            params,
+            &GeometryState::default(),
+            &base_color,
+            state,
+            None,
+            true,
+        )
+    }
+
+    fn source_native_negative_state() -> PipelineState {
+        let mut state = PipelineState::smart_auto();
+        state.contract = ProcessingContract::RollBaseProPhotoV11;
+        state.processing_report.base_source = "detected_film_base".to_string();
+        state.processing_report.analysis_data_domain = "linear_prophoto_estimate".to_string();
+        state.processing_report.working_to_display = Some(IDENTITY_MATRIX_3X3);
+        state.render_mapping = RenderMapping {
+            mode: RenderMode::RollAnchored,
+            density_low: [0.0; 3],
+            density_high: [1.0; 3],
+            exposure: 0.0,
+            gamma: 1.0,
+            channel_offsets: [0.0; 3],
+        };
+        state
+    }
+
+    #[test]
+    fn source_native_unmix_is_active_only_for_modern_color_negative_frames() {
+        let mut params = negative_color_params();
+        params.density.d_min = [0.0; 3];
+        params.density.d_max = [1.0; 3];
+        let mut state = source_native_negative_state();
+        state.processing_report.negative_unmix_matrix = Some(TEST_UNMIX);
+        let with_unmix = render_unmix_fixture(&state, &params);
+        state.processing_report.negative_unmix_matrix = None;
+        let without_unmix = render_unmix_fixture(&state, &params);
+        assert_ne!(with_unmix.as_raw(), without_unmix.as_raw());
+
+        // Positive frame isolation.
+        let mut positive_params = params.clone();
+        positive_params.film_polarity = FilmPolarity::Positive;
+        positive_params.density.d_min = [0.0; 3];
+        positive_params.density.d_max = [3.0; 3];
+        let mut positive = source_native_negative_state();
+        positive.processing_report.negative_unmix_matrix = Some(TEST_UNMIX);
+        let positive_with = render_unmix_fixture(&positive, &positive_params);
+        positive.processing_report.negative_unmix_matrix = None;
+        assert_eq!(
+            positive_with.as_raw(),
+            render_unmix_fixture(&positive, &positive_params).as_raw()
+        );
+
+        // BW isolation.
+        let mut bw_params = params.clone();
+        bw_params.film_mode = FilmMode::BW;
+        let mut bw = source_native_negative_state();
+        bw.processing_report.negative_unmix_matrix = Some(TEST_UNMIX);
+        let bw_with = render_unmix_fixture(&bw, &bw_params);
+        bw.processing_report.negative_unmix_matrix = None;
+        assert_eq!(
+            bw_with.as_raw(),
+            render_unmix_fixture(&bw, &bw_params).as_raw()
+        );
+
+        // CameraNative isolation.
+        let mut camera = source_native_negative_state();
+        camera.processing_report.camera_to_display = Some(NIKON_CAMERA_TO_SRGB);
+        camera.processing_report.working_to_display = None;
+        camera.processing_report.negative_unmix_matrix = Some(TEST_UNMIX);
+        let camera_with = render_unmix_fixture(&camera, &params);
+        camera.processing_report.negative_unmix_matrix = None;
+        assert_eq!(
+            camera_with.as_raw(),
+            render_unmix_fixture(&camera, &params).as_raw()
+        );
+
+        // LegacyV1 and CaptureCorrected isolation.
+        for contract in [
+            ProcessingContract::LegacyV1,
+            ProcessingContract::CaptureCorrectedV11,
+        ] {
+            let mut isolated = source_native_negative_state();
+            isolated.contract = contract;
+            isolated.processing_report.negative_unmix_matrix = Some(TEST_UNMIX);
+            let isolated_with = render_unmix_fixture(&isolated, &params);
+            isolated.processing_report.negative_unmix_matrix = None;
+            assert_eq!(
+                isolated_with.as_raw(),
+                render_unmix_fixture(&isolated, &params).as_raw(),
+                "{contract:?} must keep unmix isolated"
+            );
+        }
+    }
+
+    fn render_abnormal_source_native(
+        proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        geom: &GeometryState,
+        working_to_display: [f32; 9],
+        unmix: [f32; 9],
+    ) -> (ImageBuffer<Rgb<u16>, Vec<u16>>, AutoColorLimits) {
+        let base = estimate_film_base_f32_with_unmix(proxy, geom, true);
+        assert_eq!(base.state, FilmBaseState::ContentFallback);
+        let base_density = [0.0; 3];
+        let mut limits = compute_content_limits_f32_with_bounds_for_source(
+            proxy,
+            None,
+            geom,
+            base_density,
+            None,
+            true,
+        )
+        .unwrap();
+        let _ = prepare_content_render_limits_with_unmix(
+            &mut limits,
+            &DensityAnchors::default(),
+            base_density,
+            true,
+        );
+        let mut params = negative_color_params();
+        params.density.d_min = limits.d_min;
+        params.density.d_max = limits.d_max;
+        let mut state = source_native_negative_state();
+        state.processing_report.working_to_display = Some(working_to_display);
+        state.processing_report.negative_unmix_matrix = Some(unmix);
+        state.render_mapping.mode = RenderMode::PreserveTone;
+        state.render_mapping.density_low = limits.d_min;
+        state.render_mapping.density_high = limits.d_max;
+        let base_color = base_color_from_density(base_density);
+        let rendered =
+            render_f32_shader_equivalent(proxy, None, &params, geom, &base_color, &state, None);
+        (rendered, limits)
+    }
+
+    fn render_abnormal_legacy_prophoto(
+        path: &str,
+        geom: &GeometryState,
+    ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+        let proxy = decode_direct_rgb_prophoto_estimate_with_region(
+            path,
+            PROXY_LONG_EDGE as u32,
+            DecodeMode::DevelopProxy,
+            None,
+        )
+        .unwrap();
+        let old_base = old_luma_tail_base(&proxy, geom);
+        let old_limits =
+            compute_content_limits_f32_with_bounds(&proxy, None, geom, old_base, None).unwrap();
+        let mut params = negative_color_params();
+        params.density.d_min = [0.0; 3];
+        params.density.d_max = old_limits.d_max;
+        let mut state = PipelineState::smart_auto();
+        state.contract = ProcessingContract::RollBaseProPhotoV11;
+        state.processing_report.base_source = "film_edge_band".to_string();
+        state.processing_report.analysis_data_domain = "linear_prophoto_estimate".to_string();
+        let base_color = base_color_from_density(old_base);
+        render_f32_shader_equivalent(&proxy, None, &params, geom, &base_color, &state, None)
+    }
+
+    fn render_normal_source_native(
+        proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        geom: &GeometryState,
+        working_to_display: Option<[f32; 9]>,
+    ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+        let base_est = estimate_film_base_f32_with_unmix(proxy, geom, false);
+        let base_density = if base_est.is_trusted() {
+            base_est.density
+        } else {
+            [0.0; 3]
+        };
+        let prefer_achromatic = working_to_display.is_some();
+        let mut limits = compute_content_limits_f32_with_bounds_for_source(
+            proxy,
+            None,
+            geom,
+            base_density,
+            None,
+            prefer_achromatic,
+        )
+        .unwrap();
+        let spans = [
+            limits.d_max[0] - limits.d_min[0],
+            limits.d_max[1] - limits.d_min[1],
+            limits.d_max[2] - limits.d_min[2],
+        ];
+        let nonuniform = spans.iter().copied().fold(f32::INFINITY, f32::min) > 0.0
+            && spans.iter().copied().fold(0.0f32, f32::max)
+                > spans.iter().copied().fold(f32::INFINITY, f32::min) * 1.6;
+        let _ = prepare_content_render_limits_with_unmix(
+            &mut limits,
+            &DensityAnchors::default(),
+            base_density,
+            prefer_achromatic && nonuniform,
+        );
+        let mut params = negative_color_params();
+        params.density.d_min = limits.d_min;
+        params.density.d_max = limits.d_max;
+        let mut state = source_native_negative_state();
+        state.processing_report.base_source = base_est.source.to_string();
+        state.processing_report.working_to_display = working_to_display;
+        state.processing_report.negative_unmix_matrix = None;
+        state.render_mapping.mode = RenderMode::PreserveTone;
+        let base_color = base_color_from_density(base_density);
+        render_f32_shader_equivalent(proxy, None, &params, geom, &base_color, &state, None)
+    }
+
+    fn render_normal_legacy_prophoto(
+        path: &str,
+        geom: &GeometryState,
+    ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+        let proxy = decode_direct_rgb_prophoto_estimate_with_region(
+            path,
+            PROXY_LONG_EDGE as u32,
+            DecodeMode::DevelopProxy,
+            None,
+        )
+        .unwrap();
+        let base_est = estimate_film_base_f32(&proxy, geom);
+        let base_density = if base_est.is_trusted() {
+            base_est.density
+        } else {
+            [0.0; 3]
+        };
+        let mut limits =
+            compute_content_limits_f32_with_bounds(&proxy, None, geom, base_density, None).unwrap();
+        let _ =
+            prepare_content_render_limits(&mut limits, &DensityAnchors::default(), base_density);
+        let mut params = negative_color_params();
+        params.density.d_min = limits.d_min;
+        params.density.d_max = limits.d_max;
+        let mut state = PipelineState::smart_auto();
+        state.contract = ProcessingContract::RollBaseProPhotoV11;
+        state.processing_report.base_source = base_est.source.to_string();
+        state.processing_report.analysis_data_domain = "linear_prophoto_estimate".to_string();
+        let base_color = base_color_from_density(base_density);
+        render_f32_shader_equivalent(&proxy, None, &params, geom, &base_color, &state, None)
+    }
+
+    fn mean_channel_ratios(image: &ImageBuffer<Rgb<u16>, Vec<u16>>) -> [f64; 3] {
+        let mut sums = [0.0f64; 3];
+        for pixel in image.pixels() {
+            for channel in 0..3 {
+                sums[channel] += pixel.0[channel] as f64 / 65535.0;
+            }
+        }
+        let total = image.pixels().len().max(1) as f64;
+        let means = sums.map(|value| value / total);
+        let luma = (means[0] * 0.2126 + means[1] * 0.7152 + means[2] * 0.0722).max(1.0e-6);
+        means.map(|value| value / luma)
+    }
+
+    fn channel_clip_rate(image: &ImageBuffer<Rgb<u16>, Vec<u16>>, channel: usize) -> f64 {
+        let clipped = image
+            .pixels()
+            .filter(|pixel| pixel.0[channel] == u16::MAX)
+            .count();
+        clipped as f64 / image.pixels().len().max(1) as f64
+    }
+
+    fn dark_chroma(image: &ImageBuffer<Rgb<u16>, Vec<u16>>) -> f64 {
+        let mut pixels: Vec<[f32; 3]> = image
+            .pixels()
+            .map(|pixel| {
+                [
+                    pixel.0[0] as f32 / 65535.0,
+                    pixel.0[1] as f32 / 65535.0,
+                    pixel.0[2] as f32 / 65535.0,
+                ]
+            })
+            .collect();
+        pixels.sort_unstable_by(|left, right| density_luma(*left).total_cmp(&density_luma(*right)));
+        let tail = ((pixels.len() as f64 * 0.05).ceil() as usize).clamp(1, pixels.len());
+        let chroma = pixels[..tail]
+            .iter()
+            .map(|pixel| {
+                pixel[0].max(pixel[1]).max(pixel[2]) - pixel[0].min(pixel[1]).min(pixel[2])
+            })
+            .sum::<f32>();
+        chroma as f64 / tail as f64
+    }
+
+    fn save_side_by_side(
+        name: &str,
+        before: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+        after: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+    ) {
+        let output = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("lucky-root-fix");
+        std::fs::create_dir_all(&output).unwrap();
+        let (width, height) = after.dimensions();
+        let mut panel = RgbImage::from_pixel(width * 2 + 4, height, Rgb([24, 24, 24]));
+        for y in 0..height {
+            for x in 0..width {
+                let left = before.get_pixel(x, y).0;
+                panel.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (left[0] >> 8) as u8,
+                        (left[1] >> 8) as u8,
+                        (left[2] >> 8) as u8,
+                    ]),
+                );
+                let right = after.get_pixel(x, y).0;
+                panel.put_pixel(
+                    x + width + 4,
+                    y,
+                    Rgb([
+                        (right[0] >> 8) as u8,
+                        (right[1] >> 8) as u8,
+                        (right[2] >> 8) as u8,
+                    ]),
+                );
+            }
+        }
+        panel
+            .save(output.join(format!("{name}-before-after.png")))
+            .unwrap();
+    }
+
+    #[test]
+    fn real_lucky_six_scans_use_source_native_unmix_and_produce_comparison_images() {
+        let Some(root) = real_test_picture_root() else {
+            eprintln!("Skipping real Lucky phase 2 regression: test_picture is unavailable");
+            return;
+        };
+        let geom = full_frame_geometry();
+        let params = negative_color_params();
+        for name in [
+            "000947900001.tif",
+            "000947900003.tif",
+            "000947900004.tif",
+            "000947900022.tif",
+            "000947900026.tif",
+            "000947900034.tif",
+        ] {
+            let path = root.join("乐凯_异常").join(name);
+            assert!(path.is_file(), "missing real fixture: {}", path.display());
+            let path_text = path.to_string_lossy().to_string();
+            let decoded = decode_modern_input(
+                &path_text,
+                DecodeMode::DevelopProxy,
+                None,
+                PROXY_LONG_EDGE as u32,
+                true,
+            )
+            .unwrap();
+            assert_eq!(decoded.working_basis, WorkingBasis::SourceNative);
+            assert_eq!(decoded.working_to_display, Some(IDENTITY_MATRIX_3X3));
+            let unmix = estimate_negative_unmix_for_analysis(
+                &decoded.image,
+                None,
+                &geom,
+                &PipelineState::smart_auto(),
+                &path_text,
+                params.film_polarity,
+                &params.film_mode,
+            )
+            .unwrap_or_else(|| panic!("{name}: expected physical unmix matrix"));
+            assert!(is_valid_unmix_matrix(unmix), "{name}: {unmix:?}");
+            let (after, limits) = render_abnormal_source_native(
+                &decoded.image,
+                &geom,
+                decoded.working_to_display.unwrap(),
+                unmix,
+            );
+            let before = render_abnormal_legacy_prophoto(&path_text, &geom);
+            save_side_by_side(name.trim_end_matches(".tif"), &before, &after);
+            let before_red_clip = channel_clip_rate(&before, 0);
+            let after_red_clip = channel_clip_rate(&after, 0);
+            let before_dark = dark_chroma(&before);
+            let after_dark = dark_chroma(&after);
+            println!(
+                "[Lucky v1.3] {name}: unmix={unmix:?} limits={:?}/{:?} red_clip={before_red_clip:.4}->{after_red_clip:.4} dark_chroma={before_dark:.4}->{after_dark:.4}",
+                limits.d_min, limits.d_max
+            );
+            assert!(
+                after_red_clip <= 0.20,
+                "{name}: excessive red clipping after root fix: {after_red_clip:.4}"
+            );
+            assert!(
+                after_dark <= before_dark + 0.02,
+                "{name}: dark neutralization regressed: {before_dark:.4}->{after_dark:.4}"
+            );
+        }
+        assert!(Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("lucky-root-fix")
+            .join("000947900001-before-after.png")
+            .is_file());
+    }
+
+    #[test]
+    fn normal_scans_stay_healthy_without_unmix() {
+        let Some(root) = real_test_picture_root() else {
+            return;
+        };
+        let geom = full_frame_geometry();
+        let params = negative_color_params();
+        for relative in [
+            "扫描件/raw0005.tif",
+            "扫描件/raw0006.tif",
+            "红外除尘扫描原片/2026-08-11-0001.tif",
+        ] {
+            let path = root.join(relative);
+            assert!(path.is_file(), "missing real fixture: {}", path.display());
+            let path_text = path.to_string_lossy().to_string();
+            let decoded = decode_modern_input(
+                &path_text,
+                DecodeMode::DevelopProxy,
+                None,
+                PROXY_LONG_EDGE as u32,
+                true,
+            )
+            .unwrap();
+            assert_eq!(decoded.working_basis, WorkingBasis::SourceNative);
+            let unmix = estimate_negative_unmix_for_analysis(
+                &decoded.image,
+                None,
+                &geom,
+                &PipelineState::smart_auto(),
+                &path_text,
+                params.film_polarity,
+                &params.film_mode,
+            );
+            assert!(
+                unmix.is_none(),
+                "{relative}: healthy negative must not trigger unmix: {unmix:?}"
+            );
+            let after =
+                render_normal_source_native(&decoded.image, &geom, decoded.working_to_display);
+            let before = render_normal_legacy_prophoto(&path_text, &geom);
+            let before_ratios = mean_channel_ratios(&before);
+            let after_ratios = mean_channel_ratios(&after);
+            println!(
+                "[Normal scan v1.3] {relative}: mean ratio {before_ratios:?} -> {after_ratios:?}"
+            );
+            for channel in 0..3 {
+                assert!(
+                    (before_ratios[channel] - after_ratios[channel]).abs() <= 0.08,
+                    "{relative}: channel {channel} rendered mean ratio shifted from {before_ratios:?} to {after_ratios:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pano_scan_uses_source_native_without_unmix_and_writes_comparison() {
+        let Some(root) = real_test_picture_root() else {
+            return;
+        };
+        let path = root.join("_DSC7587-3-Pano.tif");
+        assert!(path.is_file(), "missing real fixture: {}", path.display());
+        let path_text = path.to_string_lossy().to_string();
+        let decoded = decode_modern_input(
+            &path_text,
+            DecodeMode::DevelopProxy,
+            None,
+            PROXY_LONG_EDGE as u32,
+            true,
+        )
+        .unwrap();
+        assert_eq!(decoded.working_basis, WorkingBasis::SourceNative);
+        let geom = full_frame_geometry();
+        let params = negative_color_params();
+        let unmix = estimate_negative_unmix_for_analysis(
+            &decoded.image,
+            None,
+            &geom,
+            &PipelineState::smart_auto(),
+            &path_text,
+            params.film_polarity,
+            &params.film_mode,
+        );
+        assert!(unmix.is_none(), "healthy panorama must not trigger unmix");
+        let before = render_abnormal_legacy_prophoto(&path_text, &geom);
+        let output = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("lucky-root-fix");
+        std::fs::create_dir_all(&output).unwrap();
+        // Save a real panorama side-by-side using the production decoder on
+        // the right and the legacy ProPhoto helper on the left.
+        let base_est = estimate_film_base_f32(&decoded.image, &geom);
+        let base_density = if base_est.is_trusted() {
+            base_est.density
+        } else {
+            [0.0; 3]
+        };
+        let mut limits = compute_content_limits_f32_with_bounds_for_source(
+            &decoded.image,
+            None,
+            &geom,
+            base_density,
+            None,
+            true,
+        )
+        .unwrap();
+        let (_, _) =
+            prepare_content_render_limits(&mut limits, &DensityAnchors::default(), base_density);
+        let mut params = negative_color_params();
+        params.density.d_min = limits.d_min;
+        params.density.d_max = limits.d_max;
+        let mut state = source_native_negative_state();
+        state.processing_report.base_source = base_est.source.to_string();
+        state.processing_report.working_to_display = decoded.working_to_display;
+        state.processing_report.negative_unmix_matrix = None;
+        let base_color = base_color_from_density(base_density);
+        let rendered = render_f32_shader_equivalent(
+            &decoded.image,
+            None,
+            &params,
+            &geom,
+            &base_color,
+            &state,
+            None,
+        );
+        save_side_by_side("_DSC7587-3-Pano", &before, &rendered);
+        assert!(output.join("_DSC7587-3-Pano-before-after.png").is_file());
     }
 }
 
@@ -3362,6 +3991,87 @@ fn decode_scanner_fff_prophoto_estimate(
     ))
 }
 
+fn decode_scanner_fff_source_native_estimate(
+    path: &str,
+    target_long_edge: u32,
+    profile: Option<&crate::scanner_profile::ScannerInputProfile>,
+    region: Option<&SourceRegion>,
+) -> Result<(ImageBuffer<Rgb<f32>, Vec<f32>>, [f32; 9]), String> {
+    let encoded = if let Some(region) = region {
+        let roi_attempt = read_classic_tiff_directory(path, 0).and_then(|directory| {
+            decode_uncompressed_tiff_directory_region_reduced(
+                path,
+                directory,
+                region,
+                target_long_edge,
+            )
+        });
+        match roi_attempt {
+            Ok(image) => image,
+            Err(_) => {
+                let parent = decode_uncompressed_tiff_reduced(path, u32::MAX)
+                    .or_else(|_| decode_scanner_fff_tiff_page(path, 0))?;
+                let (width, height) = parent.dimensions();
+                crate::source_region::crop_u16_from_roi(
+                    &parent,
+                    0,
+                    0,
+                    width,
+                    height,
+                    region,
+                    Some(target_long_edge),
+                )
+            }
+        }
+    } else {
+        decode_uncompressed_tiff_reduced(path, target_long_edge)
+            .or_else(|_| decode_scanner_fff_tiff_page(path, 0))?
+    };
+    let input = scanner_fff_container_input(path).unwrap_or(ScannerFffInput::DOCUMENTED_DEFAULT);
+    let working_space = if profile.is_some() {
+        ColorSpaceId::SRgb
+    } else {
+        ColorSpaceId::ProPhotoRgb
+    };
+    let matrix = linear_conversion_matrix(input.input_color_space(), working_space);
+    let mut estimate = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(encoded.width(), encoded.height());
+    estimate
+        .as_mut()
+        .par_chunks_exact_mut(3)
+        .zip(encoded.as_raw().par_chunks_exact(3))
+        .for_each(|(target, pixel)| {
+            let linear = apply_linear_matrix(
+                [
+                    (f32::from(pixel[0]) / 65535.0).powf(input.gamma),
+                    (f32::from(pixel[1]) / 65535.0).powf(input.gamma),
+                    (f32::from(pixel[2]) / 65535.0).powf(input.gamma),
+                ],
+                matrix,
+            );
+            target.copy_from_slice(&linear);
+        });
+    let working_to_display = if let Some(profile) = profile {
+        profile.apply_linear_rgb_image(&mut estimate)?;
+        estimate.as_mut().par_chunks_exact_mut(3).for_each(|pixel| {
+            pixel.copy_from_slice(&clamp_positive_transmission_for_density([
+                pixel[0], pixel[1], pixel[2],
+            ]));
+        });
+        IDENTITY_MATRIX_3X3
+    } else {
+        estimate.as_mut().par_chunks_exact_mut(3).for_each(|pixel| {
+            pixel.copy_from_slice(&clamp_positive_transmission_for_density([
+                pixel[0], pixel[1], pixel[2],
+            ]));
+        });
+        linear_conversion_matrix(ColorSpaceId::ProPhotoRgb, ColorSpaceId::SRgb)
+    };
+    Ok((
+        fit_linear_transmission_long_edge(estimate, target_long_edge),
+        working_to_display,
+    ))
+}
+
 fn normalize_path(path: &str) -> String {
     path.replace('\\', "/").to_lowercase()
 }
@@ -4026,10 +4736,31 @@ fn build_response_buffer_from_proxy(
     )
 }
 
+#[cfg(test)]
 fn build_response_buffer_from_proxy_with_state(
     proxy: &ImageBuffer<Rgb<u16>, Vec<u16>>,
     base_color: &BaseColor,
     pipeline_state: &PipelineState,
+    geom: &GeometryState,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    is_full_proxy: bool,
+) -> Vec<u8> {
+    build_response_buffer_from_proxy_with_state_and_params(
+        proxy,
+        base_color,
+        pipeline_state,
+        &TuningParams::default(),
+        geom,
+        quality,
+        is_full_proxy,
+    )
+}
+
+fn build_response_buffer_from_proxy_with_state_and_params(
+    proxy: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+    base_color: &BaseColor,
+    pipeline_state: &PipelineState,
+    params: &TuningParams,
     geom: &GeometryState,
     quality: Option<&crate::raw_backend::QualityMask>,
     is_full_proxy: bool,
@@ -4069,8 +4800,27 @@ fn build_response_buffer_from_proxy_with_state(
         .then_some(pipeline_state.processing_report.camera_to_display)
         .flatten()
         .and_then(camera_display_matrix);
-    let flags = flags | if camera_to_display.is_some() { 8 } else { 0 };
-    let header = 28 + if camera_to_display.is_some() { 36 } else { 0 };
+    let working_to_display = ((flags & 2 != 0) && camera_to_display.is_none())
+        .then_some(pipeline_state.processing_report.working_to_display)
+        .flatten()
+        .filter(|matrix| is_valid_display_matrix(*matrix));
+    let negative_unmix = ((flags & 2 != 0)
+        && !params.film_polarity.is_positive()
+        && params.film_mode == FilmMode::Color)
+        .then_some(pipeline_state.processing_report.negative_unmix_matrix)
+        .flatten()
+        .filter(|matrix| is_valid_unmix_matrix(*matrix));
+    let flags = flags
+        | if camera_to_display.is_some() { 8 } else { 0 }
+        | if working_to_display.is_some() { 16 } else { 0 }
+        | if negative_unmix.is_some() { 32 } else { 0 };
+    let display_header = if camera_to_display.is_some() || working_to_display.is_some() {
+        36
+    } else {
+        0
+    };
+    let unmix_header = if negative_unmix.is_some() { 36 } else { 0 };
+    let header = 28 + display_header + unmix_header;
     let mut out = vec![0u8; (width * height * 8) as usize + header];
     out[0..4].copy_from_slice(&width.to_le_bytes());
     out[4..8].copy_from_slice(&height.to_le_bytes());
@@ -4083,6 +4833,18 @@ fn build_response_buffer_from_proxy_with_state(
     if let Some(matrix) = camera_to_display {
         for (index, value) in matrix.iter().enumerate() {
             let start = 28 + index * 4;
+            out[start..start + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    } else if let Some(matrix) = working_to_display {
+        for (index, value) in matrix.iter().enumerate() {
+            let start = 28 + index * 4;
+            out[start..start + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    if let Some(matrix) = negative_unmix {
+        let unmix_offset = 28 + display_header;
+        for (index, value) in matrix.iter().enumerate() {
+            let start = unmix_offset + index * 4;
             out[start..start + 4].copy_from_slice(&value.to_le_bytes());
         }
     }
@@ -4226,6 +4988,125 @@ fn compute_frame_base_density_f32(
     Ok((density, confidence))
 }
 
+fn collect_negative_unmix_samples_with(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    geom: &GeometryState,
+    inside_calibration_only: bool,
+) -> Vec<[f32; 3]> {
+    const SAMPLE_EDGE: u32 = 256;
+    let (source_width, source_height) = proxy.dimensions();
+    if source_width == 0 || source_height == 0 {
+        return Vec::new();
+    }
+    let longest = source_width.max(source_height);
+    let sample_width = ((source_width as f64 / longest as f64) * SAMPLE_EDGE as f64)
+        .round()
+        .max(2.0) as u32;
+    let sample_height = ((source_height as f64 / longest as f64) * SAMPLE_EDGE as f64)
+        .round()
+        .max(2.0) as u32;
+    let points =
+        geom.calibration_points
+            .unwrap_or([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+    let mut samples = Vec::with_capacity((sample_width * sample_height) as usize);
+    for y in 0..sample_height {
+        for x in 0..sample_width {
+            let base_uv = [
+                x as f32 / (sample_width - 1) as f32,
+                y as f32 / (sample_height - 1) as f32,
+            ];
+            let crop_uv = [
+                geom.crop_rect.x + base_uv[0] * geom.crop_rect.width,
+                geom.crop_rect.y + base_uv[1] * geom.crop_rect.height,
+            ];
+            let Some(perspective_uv) = apply_perspective_uv(
+                crop_uv,
+                geom.perspective_vertical,
+                geom.perspective_horizontal,
+                geom.perspective_aspect,
+                geom.perspective_scale,
+            ) else {
+                continue;
+            };
+            let Some(oriented_uv) = apply_lens_distortion_uv(perspective_uv, geom.lens_distortion)
+            else {
+                continue;
+            };
+            if inside_calibration_only && !point_in_film_area(oriented_uv, &points, 0.0) {
+                continue;
+            }
+            let source_uv =
+                map_oriented_uv_to_source(oriented_uv, source_width, source_height, geom);
+            let Some(pixel) = sample_rgb32_nearest_checked(proxy, quality, source_uv) else {
+                continue;
+            };
+            if pixel
+                .iter()
+                .all(|value| value.is_finite() && *value > 1.0e-4 && *value < 0.98)
+            {
+                samples.push(pixel);
+            }
+        }
+    }
+    samples
+}
+
+fn collect_negative_unmix_samples(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    geom: &GeometryState,
+) -> Vec<[f32; 3]> {
+    let inside = collect_negative_unmix_samples_with(proxy, quality, geom, true);
+    if inside.len() >= 200 || geom.calibration_points.is_none() {
+        return inside;
+    }
+    collect_negative_unmix_samples_with(proxy, quality, geom, false)
+}
+
+fn negative_unmix_analysis_eligible(
+    pipeline_state: &PipelineState,
+    file_path: &str,
+    film_polarity: FilmPolarity,
+    film_mode: &FilmMode,
+) -> bool {
+    pipeline_state.contract != ProcessingContract::LegacyV1
+        && pipeline_state.contract != ProcessingContract::CaptureCorrectedV11
+        && smart_auto_working_basis(file_path) == WorkingBasis::SourceNative
+        && !film_polarity.is_positive()
+        && *film_mode == FilmMode::Color
+}
+
+fn estimate_negative_unmix_for_analysis(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    geom: &GeometryState,
+    pipeline_state: &PipelineState,
+    file_path: &str,
+    film_polarity: FilmPolarity,
+    film_mode: &FilmMode,
+) -> Option<[f32; 9]> {
+    if !negative_unmix_analysis_eligible(pipeline_state, file_path, film_polarity, film_mode) {
+        return None;
+    }
+    let samples = collect_negative_unmix_samples(proxy, quality, geom);
+    crate::core_math::estimate_negative_crosstalk_unmix(&samples)
+        .filter(|matrix| is_valid_unmix_matrix(*matrix))
+}
+
+fn apply_negative_unmix_to_buffer(
+    source: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    matrix: [f32; 9],
+) -> ImageBuffer<Rgb<f32>, Vec<f32>> {
+    let mut output = source.clone();
+    output.as_mut().par_chunks_exact_mut(3).for_each(|pixel| {
+        let unmixed =
+            crate::pipeline::apply_negative_unmix([pixel[0], pixel[1], pixel[2]], Some(matrix));
+        pixel.copy_from_slice(&unmixed);
+    });
+    output
+}
+
 fn compute_auto_base_f32(
     proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
     geom: &GeometryState,
@@ -4272,23 +5153,7 @@ fn compute_auto_base_f32(
             sum[channel] += -sample[channel].log10();
         }
     }
-    // The base is the most transmissive part of the film, so a candidate that
-    // is denser than a channel's own in-frame low percentile would subtract
-    // real shadow density and clip those pixels to zero. Clamp each channel to
-    // its p1 over the same valid samples; on a normal scan the luma tail is
-    // already below every channel's p1, so this is a no-op there.
-    let density = std::array::from_fn(|channel| {
-        let mut channel_density: Vec<f32> = values
-            .iter()
-            .map(|sample| -sample[channel].log10())
-            .collect();
-        let index =
-            ((channel_density.len() as f64 * 0.01).floor() as usize).min(channel_density.len() - 1);
-        let low_p1 = *channel_density
-            .select_nth_unstable_by(index, |left, right| left.total_cmp(right))
-            .1;
-        (sum[channel] / tail as f32).min(low_p1)
-    });
+    let density = sum.map(|value| value / tail as f32);
     let confidence =
         (values.len() as f32 / (proxy.width() * proxy.height()).max(1) as f32).clamp(0.0, 1.0);
     Ok((density, confidence))
@@ -4499,9 +5364,34 @@ fn film_base_band_has_spatial_support(
 /// A candidate that fails the quality gate is reported as invalid, and the
 /// caller keeps the channel-specific content mapping instead of neutralising
 /// on it.
+fn film_area_achromatic_low_density(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    geom: &GeometryState,
+) -> Option<[f32; 3]> {
+    let densities: Vec<[f32; 3]> = collect_film_area_rgb32(proxy, None, geom, true)
+        .into_iter()
+        .filter(|sample| {
+            sample
+                .iter()
+                .all(|value| value.is_finite() && *value > 1.0e-4 && *value < 0.995)
+        })
+        .map(|sample| sample.map(|value| -value.log10()))
+        .collect();
+    crate::core_math::co_sited_achromatic_density_extremes(&densities).map(|(low, _)| low)
+}
+
+#[cfg(test)]
 fn estimate_film_base_f32(
     proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
     geom: &GeometryState,
+) -> FilmBaseEstimate {
+    estimate_film_base_f32_with_unmix(proxy, geom, false)
+}
+
+fn estimate_film_base_f32_with_unmix(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    geom: &GeometryState,
+    negative_unmix_applied: bool,
 ) -> FilmBaseEstimate {
     let invalid = |fallback_reason: &'static str| FilmBaseEstimate {
         density: [0.0; 3],
@@ -4599,6 +5489,13 @@ fn estimate_film_base_f32(
         }
 
         if tail_usable {
+            let achromatic_low = film_area_achromatic_low_density(proxy, geom);
+            let tail_diverges = achromatic_low.is_some_and(|achromatic| {
+                (0..3).any(|channel| (tail_density[channel] - achromatic[channel]).abs() > 0.04)
+            });
+            if negative_unmix_applied || tail_diverges {
+                return content_fallback(tail_confidence);
+            }
             return FilmBaseEstimate {
                 density: tail_density,
                 confidence: tail_confidence,
@@ -5112,6 +6009,7 @@ fn linear_srgb_u16_to_prophoto_f32(
     converted
 }
 
+#[cfg(test)]
 fn compute_content_limits_f32(
     proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
     quality: Option<&crate::raw_backend::QualityMask>,
@@ -5121,12 +6019,31 @@ fn compute_content_limits_f32(
     compute_content_limits_f32_with_bounds(proxy, quality, geom, base_density, None)
 }
 
+#[cfg(test)]
 fn compute_content_limits_f32_with_bounds(
     proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
     quality: Option<&crate::raw_backend::QualityMask>,
     geom: &GeometryState,
     base_density: [f32; 3],
     physical_span: Option<[f32; 3]>,
+) -> Result<AutoColorLimits, String> {
+    compute_content_limits_f32_with_bounds_for_source(
+        proxy,
+        quality,
+        geom,
+        base_density,
+        physical_span,
+        false,
+    )
+}
+
+fn compute_content_limits_f32_with_bounds_for_source(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    quality: Option<&crate::raw_backend::QualityMask>,
+    geom: &GeometryState,
+    base_density: [f32; 3],
+    physical_span: Option<[f32; 3]>,
+    prefer_achromatic: bool,
 ) -> Result<AutoColorLimits, String> {
     let samples = content_density_samples(proxy, quality, geom, base_density, physical_span);
     if samples.len() < 8 {
@@ -5143,8 +6060,14 @@ fn compute_content_limits_f32_with_bounds(
             .select_nth_unstable_by(index, |left, right| left.total_cmp(right))
             .1
     });
-    let (low, mut high) = co_sited_density_extremes(samples)
-        .ok_or_else(|| "The selected film area has no usable density range.".to_string())?;
+    let achromatic = prefer_achromatic
+        .then(|| crate::core_math::co_sited_achromatic_density_extremes(&samples))
+        .flatten();
+    let (low, mut high) = match achromatic {
+        Some(bounds) => bounds,
+        None => co_sited_density_extremes(samples)
+            .ok_or_else(|| "The selected film area has no usable density range.".to_string())?,
+    };
     for channel in 0..3 {
         if channel_high_p985[channel].is_finite()
             && channel_high_p985[channel] > low[channel] + 1e-6
@@ -5982,10 +6905,20 @@ fn content_fallback_window(limits: &mut AutoColorLimits) -> bool {
 }
 
 /// Resolve the display window for a frame-wise (content-window) route.
+#[cfg(test)]
 fn prepare_content_render_limits(
     limits: &mut AutoColorLimits,
     anchors: &DensityAnchors,
     base_density: [f32; 3],
+) -> ([f32; 3], bool) {
+    prepare_content_render_limits_with_unmix(limits, anchors, base_density, false)
+}
+
+fn prepare_content_render_limits_with_unmix(
+    limits: &mut AutoColorLimits,
+    anchors: &DensityAnchors,
+    base_density: [f32; 3],
+    negative_unmix_applied: bool,
 ) -> ([f32; 3], bool) {
     const MIN_DISPLAY_DENSITY_SPAN: f32 = 0.8;
     let calibrated_span = roll_physical_density_span(anchors, base_density);
@@ -6028,6 +6961,10 @@ fn prepare_content_render_limits(
 
     let short_content = if has_trusted_render_base(anchors, base_density) {
         anchor_trusted_content_window(limits)
+    } else if negative_unmix_applied {
+        let observed_span = density_luma(limits.d_max) - density_luma(limits.d_min);
+        preserve_content_span(limits, MINIMUM_USABLE_CONTENT_SPAN);
+        observed_span < MIN_DISPLAY_DENSITY_SPAN
     } else {
         content_fallback_window(limits)
     };
@@ -6225,10 +7162,20 @@ const COMPLETE_ROLL_FRAME_BASE_UNMEASURED_REASON: &str = "complete_roll_frame_ba
 /// only this frame's base offset and diagnostic white-point fraction are
 /// derived again from the current Film Area. The highlight is calibration data,
 /// not a per-frame display endpoint.
+#[cfg(test)]
 fn measure_complete_roll_frame_parameters(
     proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
     state: &PipelineState,
     geom: &GeometryState,
+) -> Option<CompleteRollFrameMeasurement> {
+    measure_complete_roll_frame_parameters_with_unmix(proxy, state, geom, false)
+}
+
+fn measure_complete_roll_frame_parameters_with_unmix(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    state: &PipelineState,
+    geom: &GeometryState,
+    negative_unmix_applied: bool,
 ) -> Option<CompleteRollFrameMeasurement> {
     if state.contract != ProcessingContract::RollAnchoredProPhotoV11 {
         return None;
@@ -6237,7 +7184,7 @@ fn measure_complete_roll_frame_parameters(
     if !anchor_base.iter().all(|value| *value > 0.0) {
         return None;
     }
-    let estimate = estimate_film_base_f32(proxy, geom);
+    let estimate = estimate_film_base_f32_with_unmix(proxy, geom, negative_unmix_applied);
     let highlight = estimate.is_trusted().then(|| {
         roll_physical_density_span(&state.density_anchors, anchor_base)
             .and_then(|span| detect_frame_highlight_fraction(proxy, estimate.density, span))
@@ -6263,10 +7210,20 @@ struct CompleteRollFrameBaseDecision {
     fallback_reason: Option<&'static str>,
 }
 
+#[cfg(test)]
 fn complete_roll_frame_base_decision(
     proxy: Option<&ImageBuffer<Rgb<f32>, Vec<f32>>>,
     state: &PipelineState,
     geom: &GeometryState,
+) -> Option<CompleteRollFrameBaseDecision> {
+    complete_roll_frame_base_decision_with_unmix(proxy, state, geom, false)
+}
+
+fn complete_roll_frame_base_decision_with_unmix(
+    proxy: Option<&ImageBuffer<Rgb<f32>, Vec<f32>>>,
+    state: &PipelineState,
+    geom: &GeometryState,
+    negative_unmix_applied: bool,
 ) -> Option<CompleteRollFrameBaseDecision> {
     let anchor_base = pipeline_base_density(state, &BaseColor::default());
     if !anchor_base.iter().all(|value| *value > 0.0) {
@@ -6283,7 +7240,12 @@ fn complete_roll_frame_base_decision(
     let Some(proxy) = proxy else {
         return Some(fallback());
     };
-    let measurement = measure_complete_roll_frame_parameters(proxy, state, geom)?;
+    let measurement = measure_complete_roll_frame_parameters_with_unmix(
+        proxy,
+        state,
+        geom,
+        negative_unmix_applied,
+    )?;
     if !measurement.estimate.is_trusted() {
         return Some(fallback());
     }
@@ -7410,10 +8372,18 @@ fn preserve_decoded_proxy_report(
     report: &mut PipelineProcessingReport,
     decoded_input_domain: &InputDomainRecord,
     decoded_camera_to_display: Option<[f32; 9]>,
+    decoded_working_to_display: Option<[f32; 9]>,
+    decoded_negative_unmix_matrix: Option<[f32; 9]>,
     decoded_fallback_reasons: impl IntoIterator<Item = String>,
 ) {
     if report.camera_to_display.is_none() {
         report.camera_to_display = decoded_camera_to_display;
+    }
+    if report.working_to_display.is_none() {
+        report.working_to_display = decoded_working_to_display;
+    }
+    if report.negative_unmix_matrix.is_none() {
+        report.negative_unmix_matrix = decoded_negative_unmix_matrix;
     }
     if report.input_domain.source == InputDomainSource::Unknown
         && decoded_input_domain.source != InputDomainSource::Unknown
@@ -8338,6 +9308,76 @@ fn decode_direct_rgb_prophoto_estimate_with_region(
     Ok(estimate)
 }
 
+fn decode_direct_rgb_source_native_with_region(
+    path: &str,
+    target_long_edge: u32,
+    mode: DecodeMode,
+    region: Option<&SourceRegion>,
+) -> Result<(ImageBuffer<Rgb<f32>, Vec<f32>>, [f32; 9]), String> {
+    if is_scanner_fff_tiff(path) {
+        return Err("scanner_fff_uses_scanner_linear_path".to_string());
+    }
+    let icc = embedded_icc_bytes(path);
+    let linear_transfer = icc
+        .as_deref()
+        .is_some_and(crate::color_science::icc_declares_linear_transfer);
+    let mut image = decode_direct_rgb_encoded_f32(path, target_long_edge, mode, region)?;
+    let known_profile = icc.as_deref().and_then(|profile| {
+        icc_color_space(profile).or_else(|| {
+            IccRgbTransform::from_icc_to(profile, ColorSpaceId::ProPhotoRgb)
+                .is_err()
+                .then(|| identify_icc_profile(profile))
+                .flatten()
+        })
+    });
+    let working_to_display = if let Some(profile) = known_profile {
+        if linear_transfer {
+            image.as_mut().par_chunks_exact_mut(3).for_each(|pixel| {
+                pixel.copy_from_slice(&clamp_positive_transmission_for_density([
+                    pixel[0], pixel[1], pixel[2],
+                ]));
+            });
+        } else {
+            image.as_mut().par_chunks_exact_mut(3).for_each(|pixel| {
+                let linear = convert_encoded_to_linear_rgb_with_matrix(
+                    [pixel[0], pixel[1], pixel[2]],
+                    profile,
+                    IDENTITY_MATRIX_3X3,
+                );
+                pixel.copy_from_slice(&clamp_positive_transmission_for_density(linear));
+            });
+        }
+        linear_conversion_matrix(profile, ColorSpaceId::SRgb)
+    } else if let Some(transform) = direct_rgb_icc_transform(path, ColorSpaceId::ProPhotoRgb) {
+        transform.apply_encoded_rgb(image.as_mut())?;
+        image.as_mut().par_chunks_exact_mut(3).for_each(|pixel| {
+            pixel.copy_from_slice(&clamp_positive_transmission_for_density([
+                pixel[0], pixel[1], pixel[2],
+            ]));
+        });
+        linear_conversion_matrix(ColorSpaceId::ProPhotoRgb, ColorSpaceId::SRgb)
+    } else {
+        if !linear_transfer {
+            image.as_mut().par_chunks_exact_mut(3).for_each(|pixel| {
+                let linear = convert_encoded_to_linear_rgb_with_matrix(
+                    [pixel[0], pixel[1], pixel[2]],
+                    ColorSpaceId::SRgb,
+                    IDENTITY_MATRIX_3X3,
+                );
+                pixel.copy_from_slice(&clamp_positive_transmission_for_density(linear));
+            });
+        } else {
+            image.as_mut().par_chunks_exact_mut(3).for_each(|pixel| {
+                pixel.copy_from_slice(&clamp_positive_transmission_for_density([
+                    pixel[0], pixel[1], pixel[2],
+                ]));
+            });
+        }
+        IDENTITY_MATRIX_3X3
+    };
+    Ok((image, working_to_display))
+}
+
 /// Backwards-compatible name for the TIFF-only callers and tests. The direct
 /// decoder itself is shared with JPEG/PNG and every production Smart Auto path.
 #[cfg(test)]
@@ -9031,7 +10071,7 @@ fn smart_auto_working_basis(path: &str) -> crate::app_state::WorkingBasis {
     if camera_raw {
         crate::app_state::WorkingBasis::CameraNative
     } else {
-        crate::app_state::WorkingBasis::ProPhotoEstimate
+        crate::app_state::WorkingBasis::SourceNative
     }
 }
 
@@ -9129,6 +10169,7 @@ fn decode_prophoto_basis_estimate(
     Ok(converted)
 }
 
+#[cfg(test)]
 fn decode_scanner_profiled_estimate_image_buffer(
     path: &str,
     mode: DecodeMode,
@@ -9144,6 +10185,7 @@ struct ModernDecodedInput {
     working_basis: WorkingBasis,
     input_domain: InputDomainRecord,
     camera_to_display: Option<[f32; 9]>,
+    working_to_display: Option<[f32; 9]>,
 }
 
 fn decode_direct_rgb_linear_srgb_f32(
@@ -9169,6 +10211,22 @@ fn decode_direct_rgb_linear_srgb_f32(
         });
     }
     Ok(linear)
+}
+
+fn apply_bound_scanner_profile_to_linear_srgb(
+    profile: &crate::scanner_profile::ScannerInputProfile,
+    mut linear_srgb: ImageBuffer<Rgb<f32>, Vec<f32>>,
+) -> Result<ImageBuffer<Rgb<f32>, Vec<f32>>, String> {
+    profile.apply_linear_rgb_image(&mut linear_srgb)?;
+    linear_srgb
+        .as_mut()
+        .par_chunks_exact_mut(3)
+        .for_each(|pixel| {
+            pixel.copy_from_slice(&clamp_positive_transmission_for_density([
+                pixel[0], pixel[1], pixel[2],
+            ]));
+        });
+    Ok(linear_srgb)
 }
 
 fn apply_bound_scanner_profile_to_prophoto(
@@ -9223,11 +10281,14 @@ fn decode_modern_input_with_region(
     let dng_kind = is_dng_extension(path).then(|| dng_sample_kind(path));
 
     if is_scanner_fff_tiff(path) {
+        let (image, working_to_display) =
+            decode_scanner_fff_source_native_estimate(path, target_long_edge, profile, region)?;
         return Ok(ModernDecodedInput {
-            image: decode_scanner_fff_prophoto_estimate(path, target_long_edge, profile, region)?,
+            image,
             working_basis,
             input_domain,
             camera_to_display: None,
+            working_to_display: Some(working_to_display),
         });
     }
 
@@ -9252,6 +10313,10 @@ fn decode_modern_input_with_region(
             working_basis,
             input_domain,
             camera_to_display: None,
+            working_to_display: Some(linear_conversion_matrix(
+                ColorSpaceId::ProPhotoRgb,
+                ColorSpaceId::SRgb,
+            )),
         });
     }
 
@@ -9283,34 +10348,35 @@ fn decode_modern_input_with_region(
             working_basis,
             input_domain,
             camera_to_display,
+            working_to_display: None,
         });
     }
 
     if let Some(profile) = profile {
         let linear_srgb = decode_direct_rgb_linear_srgb_f32(path, target_long_edge, mode, region)?;
         return Ok(ModernDecodedInput {
-            image: apply_bound_scanner_profile_to_prophoto(profile, linear_srgb)?,
+            image: apply_bound_scanner_profile_to_linear_srgb(profile, linear_srgb)?,
             working_basis,
             input_domain,
             camera_to_display: None,
+            working_to_display: Some(IDENTITY_MATRIX_3X3),
         });
     }
 
+    let (image, working_to_display) =
+        decode_direct_rgb_source_native_with_region(path, target_long_edge, mode, region)?;
     Ok(ModernDecodedInput {
-        image: decode_direct_rgb_prophoto_estimate_with_region(
-            path,
-            target_long_edge,
-            mode,
-            region,
-        )?,
+        image,
         working_basis,
         input_domain,
         camera_to_display: None,
+        working_to_display: Some(working_to_display),
     })
 }
 
 /// The Smart Auto working buffer of any input, with the camera -> sRGB matrix
 /// its positive is displayed through (`None` for the ProPhoto estimate).
+#[cfg(test)]
 fn decode_scanner_profiled_estimate_with_matrix(
     path: &str,
     mode: DecodeMode,
@@ -9354,15 +10420,60 @@ fn decode_scanner_profiled_estimate_with_matrix_for_region(
     region: Option<&SourceRegion>,
 ) -> Result<(ImageBuffer<Rgb<f32>, Vec<f32>>, Option<[f32; 9]>), String> {
     let profile = profile.filter(|_| !is_dng_extension(path));
-    let decoded = decode_modern_input_with_region(
-        path,
-        mode,
-        profile,
-        target_long_edge,
-        suppress_chroma_noise,
-        region,
-    )?;
-    Ok((decoded.image, decoded.camera_to_display))
+    if is_scanner_fff_tiff(path) {
+        return decode_scanner_fff_prophoto_estimate(path, target_long_edge, profile, region)
+            .map(|image| (image, None));
+    }
+    if is_dng_extension(path) && dng_sample_kind(path) == DngSampleKind::LinearRaw {
+        let image = if let Some(region) = region {
+            let parent = decode_linear_raw_dng_prophoto_estimate(path, u32::MAX)?;
+            let (width, height) = parent.dimensions();
+            crate::source_region::crop_f32_from_roi(
+                &parent,
+                0,
+                0,
+                width,
+                height,
+                region,
+                Some(target_long_edge),
+            )
+        } else {
+            decode_linear_raw_dng_prophoto_estimate(path, target_long_edge)?
+        };
+        return Ok((image, None));
+    }
+    if is_raw_extension(path) {
+        let (mut estimate, camera_to_display) = decode_smart_auto_estimate_with_policy(
+            path,
+            mode,
+            crate::raw_backend::WhiteBalancePolicy::NormalizedAsShot,
+        )?;
+        if let Some(region) = region {
+            let (width, height) = estimate.dimensions();
+            estimate = crate::source_region::crop_f32_from_roi(
+                &estimate,
+                0,
+                0,
+                width,
+                height,
+                region,
+                Some(target_long_edge),
+            );
+        } else {
+            estimate = fit_linear_transmission_long_edge(estimate, target_long_edge);
+        }
+        if suppress_chroma_noise {
+            suppress_raw_density_chroma_noise(&mut estimate);
+        }
+        return Ok((estimate, camera_to_display));
+    }
+    if let Some(profile) = profile {
+        let linear_srgb = decode_direct_rgb_linear_srgb_f32(path, target_long_edge, mode, region)?;
+        return apply_bound_scanner_profile_to_prophoto(profile, linear_srgb)
+            .map(|image| (image, None));
+    }
+    decode_direct_rgb_prophoto_estimate_with_region(path, target_long_edge, mode, region)
+        .map(|image| (image, None))
 }
 
 fn reference_density_extreme(
@@ -10030,10 +11141,14 @@ fn state_from_resolution_with_frame_base(
     report.input_domain = persisted.processing_report.input_domain.clone();
     // So does the basis of the working buffer the positive is displayed from.
     report.camera_to_display = persisted.processing_report.camera_to_display;
+    report.working_to_display = persisted.processing_report.working_to_display;
+    report.negative_unmix_matrix = persisted.processing_report.negative_unmix_matrix;
     preserve_decoded_proxy_report(
         &mut report,
         &persisted.processing_report.input_domain,
         persisted.processing_report.camera_to_display,
+        persisted.processing_report.working_to_display,
+        persisted.processing_report.negative_unmix_matrix,
         persisted.processing_report.fallback_reasons.iter().cloned(),
     );
     let expected_domain = match resolution.resolved_path {
@@ -14540,6 +15655,8 @@ pub async fn switch_active_image(
         &mut item.pipeline_state.processing_report,
         &decoded_report.input_domain,
         decoded_report.camera_to_display,
+        decoded_report.working_to_display,
+        decoded_report.negative_unmix_matrix,
         decoded_report.fallback_reasons,
     );
     clear_retired_legacy_domain(&mut item.pipeline_state);
@@ -14591,6 +15708,8 @@ pub(crate) struct PreparedProxy {
     input_domain: InputDomainRecord,
     /// Camera -> sRGB matrix of a camera-native working buffer.
     camera_to_display: Option<[f32; 9]>,
+    /// Source-space -> sRGB matrix of a SourceNative working buffer.
+    working_to_display: Option<[f32; 9]>,
     working_basis: WorkingBasis,
 }
 
@@ -14709,6 +15828,7 @@ fn crop_prepared_parent_to_region(
         fallback_reason: parent.fallback_reason.clone(),
         input_domain: parent.input_domain.clone(),
         camera_to_display: parent.camera_to_display,
+        working_to_display: parent.working_to_display,
         working_basis: parent.working_basis,
     }
 }
@@ -15230,6 +16350,7 @@ async fn prepare_proxy_core(
                             fallback_reason: None,
                             input_domain: resolved_input_domain.clone(),
                             camera_to_display: None,
+                            working_to_display: None,
                             working_basis: WorkingBasis::ProPhotoEstimate,
                         });
                     }
@@ -15237,34 +16358,23 @@ async fn prepare_proxy_core(
                         eprintln!(
                             "[RAW Pipeline] Capture Corrected unavailable; falling back to Smart Auto / ProPhoto Estimate for this invocation: {error}"
                         );
-                        let (mut estimate, camera_to_display) =
-                            decode_scanner_profiled_estimate_with_matrix_for_region(
-                                &decode_path,
-                                decode_mode,
-                                scanner_profile.as_ref(),
-                                decode_target_long_edge,
-                                true,
-                                source_region_decoder,
-                            )?;
-                        let (width, height) = estimate.dimensions();
-                        let ratio =
-                            (decode_target_long_edge as f32 / width.max(height) as f32).min(1.0);
-                        if ratio < 0.999 {
-                            estimate = image::imageops::resize(
-                                &estimate,
-                                (width as f32 * ratio).max(1.0) as u32,
-                                (height as f32 * ratio).max(1.0) as u32,
-                                FilterType::CatmullRom,
-                            );
-                        }
+                        let decoded = decode_modern_input_with_region(
+                            &decode_path,
+                            decode_mode,
+                            scanner_profile.as_ref(),
+                            decode_target_long_edge,
+                            true,
+                            source_region_decoder,
+                        )?;
                         return Ok(PreparedProxy {
-                            transport: prophoto_estimate_to_transport_proxy(&estimate),
-                            prophoto_estimate: Some(estimate),
+                            transport: prophoto_estimate_to_transport_proxy(&decoded.image),
+                            prophoto_estimate: Some(decoded.image),
                             capture_corrected: None,
                             fallback_reason: Some(error),
                             input_domain: resolved_input_domain.clone(),
-                            camera_to_display,
-                            working_basis: smart_auto_working_basis(&decode_path),
+                            camera_to_display: decoded.camera_to_display,
+                            working_to_display: decoded.working_to_display,
+                            working_basis: decoded.working_basis,
                         });
                     }
                 }
@@ -15324,6 +16434,7 @@ async fn prepare_proxy_core(
                     fallback_reason: None,
                     input_domain: resolved_input_domain.clone(),
                     camera_to_display: None,
+                    working_to_display: None,
                     working_basis: WorkingBasis::ProPhotoEstimate,
                 });
             }
@@ -15348,6 +16459,7 @@ async fn prepare_proxy_core(
                     fallback_reason: None,
                     input_domain: decoded.input_domain,
                     camera_to_display: decoded.camera_to_display,
+                    working_to_display: decoded.working_to_display,
                     working_basis: decoded.working_basis,
                 });
             }
@@ -15380,6 +16492,7 @@ async fn prepare_proxy_core(
                     fallback_reason: None,
                     input_domain: resolved_input_domain.clone(),
                     camera_to_display,
+                    working_to_display: None,
                     working_basis: WorkingBasis::ProPhotoEstimate,
                 });
             }
@@ -15435,6 +16548,7 @@ async fn prepare_proxy_core(
                 fallback_reason: None,
                 input_domain: resolved_input_domain.clone(),
                 camera_to_display: None,
+                working_to_display: None,
                 working_basis: WorkingBasis::ProPhotoEstimate,
             })
         })
@@ -15536,6 +16650,33 @@ async fn prepare_proxy_core(
     );
     let preserve_analyzed_upgrade = preserve_analyzed_upgrade
         && cached_resolution_key.as_deref() == Some(final_resolution_key.as_str());
+    let (film_polarity, film_mode) = {
+        let item = read_lock(&item_arc);
+        (item.params.film_polarity, item.params.film_mode.clone())
+    };
+    let prepared_unmix = if contract != ProcessingContract::LegacyV1
+        && contract != ProcessingContract::CaptureCorrectedV11
+        && prepared.working_basis == WorkingBasis::SourceNative
+        && !film_polarity.is_positive()
+        && film_mode == FilmMode::Color
+    {
+        prepared.prophoto_estimate.as_ref().and_then(|estimate| {
+            let samples = collect_negative_unmix_samples(estimate, None, &analysis_geometry);
+            crate::core_math::estimate_negative_crosstalk_unmix(&samples)
+                .filter(|matrix| is_valid_unmix_matrix(*matrix))
+        })
+    } else {
+        None
+    };
+    let unmixed_estimate = prepared_unmix.and_then(|matrix| {
+        prepared
+            .prophoto_estimate
+            .as_ref()
+            .map(|estimate| apply_negative_unmix_to_buffer(estimate, matrix))
+    });
+    let analysis_estimate = unmixed_estimate
+        .as_ref()
+        .or(prepared.prophoto_estimate.as_ref());
     // The roll anchors describe the film, not the scanner exposure of this
     // frame. Measure the frame's own film base so mask removal stays exact, and
     // how much of the film span its scene actually reaches so the print is not
@@ -15558,8 +16699,13 @@ async fn prepare_proxy_core(
         let analysis_state =
             state_from_resolution_with_frame_base(&persisted_state, &final_resolution, None, None);
         let anchor_base = pipeline_base_density(&analysis_state, &BaseColor::default());
-        let roll_measurement = prepared.prophoto_estimate.as_ref().and_then(|estimate| {
-            measure_complete_roll_frame_parameters(estimate, &analysis_state, &analysis_geometry)
+        let roll_measurement = analysis_estimate.and_then(|estimate| {
+            measure_complete_roll_frame_parameters_with_unmix(
+                estimate,
+                &analysis_state,
+                &analysis_geometry,
+                prepared_unmix.is_some(),
+            )
         });
         let (detected_base, detected_highlight) = if let Some(measurement) = roll_measurement {
             (
@@ -15570,9 +16716,7 @@ async fn prepare_proxy_core(
                 measurement.highlight,
             )
         } else {
-            let detected_base = prepared
-                .prophoto_estimate
-                .as_ref()
+            let detected_base = analysis_estimate
                 .filter(|_| {
                     matches!(
                         final_resolution.resolved_path,
@@ -15593,9 +16737,7 @@ async fn prepare_proxy_core(
                     anchor_base,
                 ))
                 .and_then(|(base, span)| {
-                    prepared
-                        .prophoto_estimate
-                        .as_ref()
+                    analysis_estimate
                         .and_then(|estimate| detect_frame_highlight_fraction(estimate, base, span))
                 });
             (detected_base, detected_highlight)
@@ -15611,6 +16753,9 @@ async fn prepare_proxy_core(
             ),
         )
     };
+    if !preserve_analyzed_upgrade {
+        final_state.processing_report.negative_unmix_matrix = prepared_unmix;
+    }
     apply_decode_provenance_to_state(
         &mut final_state,
         contract,
@@ -15619,6 +16764,7 @@ async fn prepare_proxy_core(
         &prepared.input_domain,
         prepared.working_basis,
         prepared.camera_to_display,
+        prepared.working_to_display,
         scanner_profile_bound,
         scanner_profile_resolved,
         prepared.fallback_reason.as_deref(),
@@ -15627,7 +16773,7 @@ async fn prepare_proxy_core(
     let loaded_long_edge = prepared.transport.width().max(prepared.transport.height());
     let (retained_long_edge, pipeline_state) = {
         let mut item = write_lock(&item_arc);
-        let reconciled = reconcile_prepared_proxy_state(
+        let mut reconciled = reconcile_prepared_proxy_state(
             &item,
             &initial_persisted_state,
             &analysis_geometry,
@@ -15644,10 +16790,17 @@ async fn prepare_proxy_core(
             &prepared.input_domain,
             prepared.working_basis,
             prepared.camera_to_display,
+            prepared.working_to_display,
             scanner_profile_bound,
             scanner_profile_resolved,
             prepared.fallback_reason.as_deref(),
         );
+        if !preserve_analyzed_upgrade {
+            reconciled
+                .final_state
+                .processing_report
+                .negative_unmix_matrix = prepared_unmix;
+        }
         // Legacy and loose Smart Auto compatibility keep the historical
         // linear-sRGB u16 source; anchored Smart Auto and Capture Corrected
         // additionally retain their domain-typed f32 analysis source.
@@ -15702,6 +16855,12 @@ async fn prepare_proxy_core(
         );
         item.pipeline_state.processing_report.camera_to_display =
             reconciled.final_state.processing_report.camera_to_display;
+        item.pipeline_state.processing_report.working_to_display =
+            reconciled.final_state.processing_report.working_to_display;
+        item.pipeline_state.processing_report.negative_unmix_matrix = reconciled
+            .final_state
+            .processing_report
+            .negative_unmix_matrix;
         let final_resolution_key = reconciled.resolution_key;
         item.runtime_pipeline_state = Some(reconciled.final_state);
         item.runtime_density_provenance = Some(reconciled.density_provenance);
@@ -15743,6 +16902,7 @@ fn apply_decode_provenance_to_state(
     input_domain: &InputDomainRecord,
     working_basis: WorkingBasis,
     camera_to_display: Option<[f32; 9]>,
+    working_to_display: Option<[f32; 9]>,
     scanner_profile_bound: bool,
     scanner_profile_resolved: bool,
     fallback_reason: Option<&str>,
@@ -15766,6 +16926,7 @@ fn apply_decode_provenance_to_state(
     // The positive of a camera-native working buffer is displayed through the
     // matrix of the decode that produced it, everywhere it is rendered.
     state.processing_report.camera_to_display = camera_to_display;
+    state.processing_report.working_to_display = working_to_display;
     if resolved_path != ProcessingContract::LegacyV1
         && tiff_smart_auto_input_is_estimated(file_path)
     {
@@ -15806,6 +16967,7 @@ fn reconcile_prepared_proxy_state(
     input_domain: &InputDomainRecord,
     working_basis: WorkingBasis,
     camera_to_display: Option<[f32; 9]>,
+    working_to_display: Option<[f32; 9]>,
     scanner_profile_bound: bool,
     scanner_profile_resolved: bool,
     fallback_reason: Option<&str>,
@@ -15862,6 +17024,7 @@ fn reconcile_prepared_proxy_state(
         input_domain,
         working_basis,
         camera_to_display,
+        working_to_display,
         scanner_profile_bound,
         scanner_profile_resolved,
         fallback_reason,
@@ -15952,7 +17115,7 @@ pub async fn analyze_proxy_base_color(
                     effective.contract == ProcessingContract::CaptureCorrectedV11;
                 let roll_anchored =
                     effective.contract == ProcessingContract::RollAnchoredProPhotoV11;
-                let input = if capture_corrected {
+                let raw_input = if capture_corrected {
                     item.relative_transmission_proxy.as_ref()
                 } else {
                     item.prophoto_estimate_proxy.as_ref()
@@ -15961,6 +17124,18 @@ pub async fn analyze_proxy_base_color(
                 let quality = capture_corrected
                     .then_some(item.relative_transmission_quality.as_ref())
                     .flatten();
+                let negative_unmix_matrix = estimate_negative_unmix_for_analysis(
+                    raw_input,
+                    quality,
+                    &item.geom,
+                    &effective,
+                    &item.file_path,
+                    item.params.film_polarity,
+                    &item.params.film_mode,
+                );
+                let unmixed_input = negative_unmix_matrix
+                    .map(|matrix| apply_negative_unmix_to_buffer(raw_input, matrix));
+                let input = unmixed_input.as_ref().unwrap_or(raw_input);
                 let mut pending_base_fallback: Option<&'static str> = None;
                 let mut pending_base_state = FilmBaseState::Trusted;
                 let mut complete_roll_fallback_reason: Option<&'static str> = None;
@@ -15989,9 +17164,13 @@ pub async fn analyze_proxy_base_color(
                         "detected_film_base".to_string(),
                     )
                 } else if roll_anchored {
-                    let decision =
-                        complete_roll_frame_base_decision(Some(input), &effective, &item.geom)
-                            .ok_or_else(|| "complete_roll_analysis_unavailable".to_string())?;
+                    let decision = complete_roll_frame_base_decision_with_unmix(
+                        Some(input),
+                        &effective,
+                        &item.geom,
+                        negative_unmix_matrix.is_some(),
+                    )
+                    .ok_or_else(|| "complete_roll_analysis_unavailable".to_string())?;
                     roll_frame_base = decision.frame_base;
                     roll_frame_highlight = decision.highlight;
                     complete_roll_fallback_reason = decision.fallback_reason;
@@ -16007,7 +17186,11 @@ pub async fn analyze_proxy_base_color(
                     // the gate leaves the frame on the channel-specific content
                     // mapping and is reported by name instead of silently
                     // neutralising on a scene sample.
-                    let estimate = estimate_film_base_f32(input, &item.geom);
+                    let estimate = estimate_film_base_f32_with_unmix(
+                        input,
+                        &item.geom,
+                        negative_unmix_matrix.is_some(),
+                    );
                     pending_base_fallback = estimate.fallback_reason;
                     pending_base_state = estimate.state;
                     if estimate.is_trusted() {
@@ -16027,8 +17210,19 @@ pub async fn analyze_proxy_base_color(
                         // confirmed Film Area content minimum.
                         pending_base_state = FilmBaseState::Trusted;
                         pending_base_fallback = None;
+                        let prefer_achromatic = negative_unmix_matrix.is_some()
+                            || smart_auto_working_basis(&item.file_path)
+                                == WorkingBasis::SourceNative;
                         (
-                            compute_content_limits_f32(input, quality, &item.geom, [0.0; 3])?.d_min,
+                            compute_content_limits_f32_with_bounds_for_source(
+                                input,
+                                quality,
+                                &item.geom,
+                                [0.0; 3],
+                                None,
+                                prefer_achromatic,
+                            )?
+                            .d_min,
                             0.8,
                             "detected_film_base".to_string(),
                         )
@@ -16050,6 +17244,7 @@ pub async fn analyze_proxy_base_color(
                 ] {
                     report.base_source = estimated_source.to_string();
                     report.base_confidence = format!("{estimated_confidence:.3}");
+                    report.negative_unmix_matrix = negative_unmix_matrix;
                     report.analysis_data_domain = if capture_corrected {
                         "relative_transmission_rgb".to_string()
                     } else if smart_auto_compatibility {
@@ -16290,6 +17485,7 @@ fn inherited_film_base_render_mapping(
 /// The base a frame that inherited one from another frame should run on, now
 /// that its own pixels are decoded. `None` keeps the copied figure: a frame
 /// without a confirmed Film Area has nowhere trustworthy to measure.
+#[cfg(test)]
 fn inherited_film_base_measurement(
     state: &PipelineState,
     geom: &GeometryState,
@@ -16321,10 +17517,25 @@ fn measure_frame_film_base(item: &FilmItem) -> Option<FilmBaseEstimate> {
             fallback_reason: None,
         });
     }
-    item.prophoto_estimate_proxy
-        .as_ref()
-        .map(|proxy| estimate_film_base_f32(proxy, &item.geom))
-        .filter(FilmBaseEstimate::is_trusted)
+    let state = item.effective_pipeline_state();
+    let proxy = item.prophoto_estimate_proxy.as_ref()?;
+    let unmix = negative_unmix_analysis_eligible(
+        &state,
+        &item.file_path,
+        item.params.film_polarity,
+        &item.params.film_mode,
+    )
+    .then_some(state.processing_report.negative_unmix_matrix)
+    .flatten()
+    .filter(|matrix| is_valid_unmix_matrix(*matrix));
+    let unmixed = unmix.map(|matrix| apply_negative_unmix_to_buffer(proxy, matrix));
+    let measured = unmixed.as_ref().unwrap_or(proxy);
+    Some(estimate_film_base_f32_with_unmix(
+        measured,
+        &item.geom,
+        unmix.is_some(),
+    ))
+    .filter(FilmBaseEstimate::is_trusted)
 }
 
 /// Replace a base this frame inherited with its own measurement, the first time
@@ -16456,8 +17667,10 @@ pub async fn analyze_proxy_density_limits(
             geom,
             base_color,
             mode,
+            film_polarity,
             linked_color_limits,
             frame_render_parameters,
+            file_path,
             mut pipeline_state,
         ) = {
             let item = read_lock(&item_arc);
@@ -16474,11 +17687,40 @@ pub async fn analyze_proxy_density_limits(
                 item.geom.clone(),
                 item.base_color.clone(),
                 item.params.film_mode.clone(),
+                item.params.film_polarity,
                 is_noritsu_rendered_image(&item.file_path),
                 resolve_frame_render_parameters(&item, &effective),
+                item.file_path.clone(),
                 effective,
             )
         };
+        let raw_unmix_input = if pipeline_state.contract == ProcessingContract::CaptureCorrectedV11
+        {
+            relative_transmission.as_ref()
+        } else {
+            prophoto_estimate.as_ref()
+        };
+        let raw_unmix_quality =
+            if pipeline_state.contract == ProcessingContract::CaptureCorrectedV11 {
+                relative_transmission_quality.as_ref()
+            } else {
+                None
+            };
+        let negative_unmix_matrix = raw_unmix_input.and_then(|input| {
+            estimate_negative_unmix_for_analysis(
+                input,
+                raw_unmix_quality,
+                &geom,
+                &pipeline_state,
+                &file_path,
+                film_polarity,
+                &mode,
+            )
+        });
+        let unmixed_input = negative_unmix_matrix.and_then(|matrix| {
+            raw_unmix_input.map(|input| apply_negative_unmix_to_buffer(input, matrix))
+        });
+        pipeline_state.processing_report.negative_unmix_matrix = negative_unmix_matrix;
         let mut observed_content_range = None;
         let mut channel_offsets = [0.0; 3];
         let fixed_roll_mapping = roll_density_mapping_with_frame_base(
@@ -16512,7 +17754,7 @@ pub async fn analyze_proxy_density_limits(
                 linked_color_limits,
             )?
         } else {
-            let (input, quality) =
+            let (raw_input, quality) =
                 if pipeline_state.contract == ProcessingContract::CaptureCorrectedV11 {
                     (
                         relative_transmission
@@ -16528,15 +17770,44 @@ pub async fn analyze_proxy_density_limits(
                         None,
                     )
                 };
+            let input = if pipeline_state.contract == ProcessingContract::CaptureCorrectedV11 {
+                raw_input
+            } else {
+                unmixed_input.as_ref().unwrap_or(raw_input)
+            };
             let base = pipeline_base_density(&pipeline_state, &base_color);
             let physical_span = roll_physical_density_span(&pipeline_state.density_anchors, base);
-            let mut estimated =
-                compute_content_limits_f32_with_bounds(input, quality, &geom, base, physical_span)?;
+            let prefer_achromatic = negative_unmix_matrix.is_some()
+                || (pipeline_state.contract != ProcessingContract::CaptureCorrectedV11
+                    && smart_auto_working_basis(&file_path) == WorkingBasis::SourceNative);
+            let mut estimated = compute_content_limits_f32_with_bounds_for_source(
+                input,
+                quality,
+                &geom,
+                base,
+                physical_span,
+                prefer_achromatic,
+            )?;
             observed_content_range = Some((estimated.d_min, estimated.d_max));
-            let (offsets, short_content) = prepare_content_render_limits(
+            let spans = [
+                estimated.d_max[0] - estimated.d_min[0],
+                estimated.d_max[1] - estimated.d_min[1],
+                estimated.d_max[2] - estimated.d_min[2],
+            ];
+            let finite_spans: Vec<f32> = spans
+                .into_iter()
+                .filter(|span| span.is_finite() && *span > 0.0)
+                .collect();
+            let nonuniform_spans = !finite_spans.is_empty()
+                && finite_spans.iter().copied().fold(0.0f32, f32::max)
+                    > finite_spans.iter().copied().fold(f32::INFINITY, f32::min) * 1.6;
+            let source_native = pipeline_state.contract != ProcessingContract::CaptureCorrectedV11
+                && smart_auto_working_basis(&file_path) == WorkingBasis::SourceNative;
+            let (offsets, short_content) = prepare_content_render_limits_with_unmix(
                 &mut estimated,
                 &pipeline_state.density_anchors,
                 base,
+                negative_unmix_matrix.is_some() || (source_native && nonuniform_spans),
             );
             channel_offsets = offsets;
             if short_content {
@@ -16984,12 +18255,29 @@ pub async fn auto_invert_roll(
                 let mut item = write_lock(&item_arc);
                 let mut pipeline = item.effective_pipeline_state().clone();
                 pipeline.density_anchors = worker_anchors.clone();
+                let batch_unmix = negative_unmix_analysis_eligible(
+                    &pipeline,
+                    &item.file_path,
+                    item.params.film_polarity,
+                    &item.params.film_mode,
+                )
+                .then_some(pipeline.processing_report.negative_unmix_matrix)
+                .flatten()
+                .filter(|matrix| is_valid_unmix_matrix(*matrix));
+                let batch_unmixed = batch_unmix.and_then(|matrix| {
+                    item.prophoto_estimate_proxy
+                        .as_ref()
+                        .map(|proxy| apply_negative_unmix_to_buffer(proxy, matrix))
+                });
                 // A batch run must not reuse the old geometry's frame base or
                 // accept a whole-frame histogram as a Film Area measurement.
-                let decision = complete_roll_frame_base_decision(
-                    item.prophoto_estimate_proxy.as_ref(),
+                let decision = complete_roll_frame_base_decision_with_unmix(
+                    batch_unmixed
+                        .as_ref()
+                        .or(item.prophoto_estimate_proxy.as_ref()),
                     &pipeline,
                     &item.geom,
+                    batch_unmix.is_some(),
                 )
                 .ok_or_else(|| "complete_roll_anchors_required".to_string())?;
                 let frame_base = decision.frame_base;
@@ -17011,6 +18299,7 @@ pub async fn auto_invert_roll(
                 pipeline.processing_report.base_source = decision.base_source.to_string();
                 pipeline.processing_report.base_confidence =
                     format!("{:.3}", decision.base_confidence);
+                pipeline.processing_report.negative_unmix_matrix = batch_unmix;
                 if let Some(reason) = decision.fallback_reason {
                     if !pipeline
                         .processing_report
@@ -17591,6 +18880,10 @@ pub async fn reset_image_development(
                 // A reset clears the analysis, not the basis of the retained
                 // working proxy.
                 report.camera_to_display = item.pipeline_state.processing_report.camera_to_display;
+                report.working_to_display =
+                    item.pipeline_state.processing_report.working_to_display;
+                report.negative_unmix_matrix =
+                    item.pipeline_state.processing_report.negative_unmix_matrix;
                 report
             };
             pipeline
@@ -19209,10 +20502,11 @@ pub fn get_proxy_response_buffer(state: &EngineState, id: &str) -> Result<Vec<u8
         if let Some(proxy) = item.proxy_image.as_ref() {
             let mut pipeline_state = item.effective_pipeline_state().clone();
             clear_retired_legacy_domain(&mut pipeline_state);
-            build_response_buffer_from_proxy_with_state(
+            build_response_buffer_from_proxy_with_state_and_params(
                 proxy,
                 &item.base_color,
                 &pipeline_state,
+                &item.params,
                 &item.geom,
                 item.relative_transmission_quality.as_ref(),
                 true,
@@ -20780,11 +22074,21 @@ fn collect_mapped_rgb32(
 /// matrix when its density stage ran in camera-native RGB, ProPhoto -> sRGB
 /// for every ProPhoto estimate.
 fn positive_to_display_matrix(pipeline_state: &PipelineState) -> [f32; 9] {
-    pipeline_state
+    if let Some(matrix) = pipeline_state
         .processing_report
         .camera_to_display
         .and_then(camera_display_matrix)
-        .unwrap_or_else(|| linear_conversion_matrix(ColorSpaceId::ProPhotoRgb, ColorSpaceId::SRgb))
+    {
+        return matrix;
+    }
+    if let Some(matrix) = pipeline_state
+        .processing_report
+        .working_to_display
+        .filter(|matrix| is_valid_display_matrix(*matrix))
+    {
+        return matrix;
+    }
+    linear_conversion_matrix(ColorSpaceId::ProPhotoRgb, ColorSpaceId::SRgb)
 }
 
 const CAMERA_DISPLAY_ROLLOFF_KNEE: f32 = 0.85;
@@ -21120,11 +22424,27 @@ fn render_shader_equivalent_core_with_camera_rolloff(
         && !smart_auto_compatibility
         && params.film_mode == FilmMode::Color)
         .then(|| {
-            camera_native_matrix.unwrap_or_else(|| positive_to_display_matrix(pipeline_state))
+            camera_native_matrix
+                .or_else(|| {
+                    pipeline_state
+                        .processing_report
+                        .working_to_display
+                        .filter(|matrix| is_valid_display_matrix(*matrix))
+                })
+                .unwrap_or_else(|| positive_to_display_matrix(pipeline_state))
         });
     let positive_display = positive_to_display;
     let positive_frame = params.film_polarity.is_positive();
     let negative_staging = !positive_frame && !params.inversion_enabled;
+    let negative_unmix = (modern_pipeline
+        && !positive_frame
+        && !negative_staging
+        && params.film_mode == FilmMode::Color
+        && camera_native_matrix.is_none()
+        && pipeline_state.processing_report.camera_to_display.is_none())
+    .then_some(pipeline_state.processing_report.negative_unmix_matrix)
+    .flatten()
+    .filter(|matrix| is_valid_unmix_matrix(*matrix));
     // The Master D-Min/D-Max sliders shift whichever endpoints the active
     // route derived. Keeping the shift separate lets a sampled Roll keep its
     // fixed mapping while a frame is still trimmable.
@@ -21245,6 +22565,11 @@ fn render_shader_equivalent_core_with_camera_rolloff(
                 }
                 return;
             }
+            let raw = if let Some(matrix) = negative_unmix {
+                crate::pipeline::apply_negative_unmix(raw, Some(matrix))
+            } else {
+                raw
+            };
             let working_gamma = if legacy_compatibility {
                 params.density.gamma
             } else {
@@ -23135,13 +24460,15 @@ fn inherited_export_render_state(
     }
 
     let target_long_edge = PROXY_LONG_EDGE as u32;
-    let mut proxy = decode_scanner_profiled_estimate_image_buffer(
+    let mut proxy = decode_modern_input(
         &snapshot.file_path,
         DecodeMode::DevelopProxy,
         snapshot.scanner_profile.as_ref(),
         target_long_edge,
+        true,
     )
-    .ok()?;
+    .ok()?
+    .image;
     let (width, height) = proxy.dimensions();
     let ratio = (target_long_edge as f32 / width.max(height) as f32).min(1.0);
     if ratio < 0.999 {
@@ -23152,8 +24479,27 @@ fn inherited_export_render_state(
             FilterType::Triangle,
         );
     }
+    let export_unmix = negative_unmix_analysis_eligible(
+        &snapshot.pipeline_state,
+        &snapshot.file_path,
+        snapshot.params.film_polarity,
+        &snapshot.params.film_mode,
+    )
+    .then_some(
+        snapshot
+            .pipeline_state
+            .processing_report
+            .negative_unmix_matrix,
+    )
+    .flatten()
+    .filter(|matrix| is_valid_unmix_matrix(*matrix));
+    let unmixed_proxy = export_unmix.map(|matrix| apply_negative_unmix_to_buffer(&proxy, matrix));
+    let measured_proxy = unmixed_proxy.as_ref().unwrap_or(&proxy);
     let estimate =
-        inherited_film_base_measurement(&snapshot.pipeline_state, &snapshot.geom, &proxy)?;
+        estimate_film_base_f32_with_unmix(measured_proxy, &snapshot.geom, export_unmix.is_some());
+    if !estimate.is_trusted() {
+        return None;
+    }
 
     // `prepare_proxy` measures the frame's own base and highlight, then rebuilds
     // the Roll mapping around that base. Reproduce both steps here on the same
@@ -23165,13 +24511,13 @@ fn inherited_export_render_state(
     )
     .then_some(anchor_base)
     .filter(|base| base.iter().all(|value| *value > 0.0))
-    .and_then(|base| detect_frame_base_density(&proxy, base));
+    .and_then(|base| detect_frame_base_density(measured_proxy, base));
     let detected_highlight = detected_base
         .zip(roll_physical_density_span(
             &snapshot.pipeline_state.density_anchors,
             anchor_base,
         ))
-        .and_then(|(base, span)| detect_frame_highlight_fraction(&proxy, base, span));
+        .and_then(|(base, span)| detect_frame_highlight_fraction(measured_proxy, base, span));
     let render_mapping = inherited_film_base_render_mapping(
         &snapshot.pipeline_state,
         estimate.density,
@@ -23347,24 +24693,32 @@ fn render_contact_sheet_snapshot(
                         decode_capture_corrected_image_buffer(&snapshot.file_path, profile)
                     });
                 match capture_result {
-                    Ok(capture) => Ok((capture.image, Some(capture.quality), None)),
+                    Ok(capture) => Ok((capture.image, Some(capture.quality), None, None)),
                     Err(error) => {
                         let mut fallback_input = snapshot.resolver_input.clone();
                         fallback_input.runtime_failure = Some(error);
                         let fallback = resolve_pipeline(&fallback_input);
                         render_pipeline_state =
                             state_from_resolution(&snapshot.pipeline_state, &fallback);
-                        decode_scanner_profiled_estimate_with_matrix(
+                        decode_modern_input(
                             &snapshot.file_path,
                             DecodeMode::ExportFull,
                             snapshot.scanner_profile.as_ref(),
                             u32::MAX,
+                            true,
                         )
-                        .map(|(estimate, matrix)| (estimate, None, matrix))
+                        .map(|decoded| {
+                            (
+                                decoded.image,
+                                None,
+                                decoded.camera_to_display,
+                                decoded.working_to_display,
+                            )
+                        })
                     }
                 }
             } else if region_stream_decoded {
-                decode_scanner_profiled_estimate_with_matrix_for_region(
+                decode_modern_input_with_region(
                     &snapshot.file_path,
                     DecodeMode::ExportFull,
                     snapshot.scanner_profile.as_ref(),
@@ -23372,17 +24726,32 @@ fn render_contact_sheet_snapshot(
                     true,
                     params.source_region.as_ref(),
                 )
-                .map(|(estimate, matrix)| (estimate, None, matrix))
+                .map(|decoded| {
+                    (
+                        decoded.image,
+                        None,
+                        decoded.camera_to_display,
+                        decoded.working_to_display,
+                    )
+                })
             } else {
-                decode_scanner_profiled_estimate_with_matrix(
+                decode_modern_input(
                     &snapshot.file_path,
                     DecodeMode::ExportFull,
                     snapshot.scanner_profile.as_ref(),
                     u32::MAX,
+                    true,
                 )
-                .map(|(estimate, matrix)| (estimate, None, matrix))
+                .map(|decoded| {
+                    (
+                        decoded.image,
+                        None,
+                        decoded.camera_to_display,
+                        decoded.working_to_display,
+                    )
+                })
             }?;
-        let (mut input, mut quality_mask, camera_to_display) = decoded_f32;
+        let (mut input, mut quality_mask, camera_to_display, working_to_display) = decoded_f32;
         if !region_stream_decoded {
             if let Some(region) = params.source_region.as_ref() {
                 let (width, height) = input.dimensions();
@@ -23394,6 +24763,7 @@ fn render_contact_sheet_snapshot(
         }
         crate::dust_removal::apply_dust_spots_f32(&mut input, &params.dust_spots);
         render_pipeline_state.processing_report.camera_to_display = camera_to_display;
+        render_pipeline_state.processing_report.working_to_display = working_to_display;
         render_f32_shader_equivalent(
             &input,
             quality_mask.as_ref(),
@@ -23851,6 +25221,7 @@ pub async fn batch_export_images(
             String,
             ImageBuffer<Rgb<f32>, Vec<f32>>,
             Option<[f32; 9]>,
+            Option<[f32; 9]>,
         )> = None;
         let mut capture_parent_cache: Option<(String, CaptureCorrectedProxyData)> = None;
         export_snapshots.iter().for_each(|snapshot| {
@@ -24032,7 +25403,13 @@ pub async fn batch_export_images(
                                         Ok(capture) => {
                                             let CaptureCorrectedProxyData { image, quality } =
                                                 capture;
-                                            return Ok((image, Some(quality), None, false));
+                                            return Ok((
+                                                image,
+                                                Some(quality),
+                                                None,
+                                                None,
+                                                false,
+                                            ));
                                         }
                                         Err(error) => capture_failure = Some(error),
                                     }
@@ -24079,6 +25456,7 @@ pub async fn batch_export_images(
                                                 region,
                                             )),
                                             None,
+                                            None,
                                             true,
                                         ));
                                     }
@@ -24092,7 +25470,7 @@ pub async fn batch_export_images(
                                 && uncompressed_tiff_roi_stream_directory(&file_path).is_some()
                             {
                                 modern_parent_cache = None;
-                                return decode_scanner_profiled_estimate_with_matrix_for_region(
+                                return decode_modern_input_with_region(
                                     &file_path,
                                     DecodeMode::ExportFull,
                                     snapshot.scanner_profile.as_ref(),
@@ -24100,7 +25478,15 @@ pub async fn batch_export_images(
                                     true,
                                     params.source_region.as_ref(),
                                 )
-                                .map(|(estimate, matrix)| (estimate, None, matrix, true));
+                                .map(|decoded| {
+                                    (
+                                        decoded.image,
+                                        None,
+                                        decoded.camera_to_display,
+                                        decoded.working_to_display,
+                                        true,
+                                    )
+                                });
                             }
                             let scanner_key = snapshot
                                 .scanner_profile
@@ -24118,32 +25504,44 @@ pub async fn batch_export_images(
                                 format!("{normalized_file_path}|{scanner_key}");
                             if modern_parent_cache
                                 .as_ref()
-                                .is_some_and(|(cached_key, _, _)| cached_key != &cache_key)
+                                .is_some_and(|(cached_key, _, _, _)| cached_key != &cache_key)
                             {
                                 modern_parent_cache = None;
                             }
                             let Some(region) = params.source_region.as_ref() else {
                                 modern_parent_cache = None;
-                                let (estimate, matrix) =
-                                    decode_scanner_profiled_estimate_with_matrix(
-                                        &file_path,
-                                        DecodeMode::ExportFull,
-                                        snapshot.scanner_profile.as_ref(),
-                                        u32::MAX,
-                                    )?;
-                                return Ok((estimate, None, matrix, false));
+                                let decoded = decode_modern_input(
+                                    &file_path,
+                                    DecodeMode::ExportFull,
+                                    snapshot.scanner_profile.as_ref(),
+                                    u32::MAX,
+                                    true,
+                                )?;
+                                return Ok((
+                                    decoded.image,
+                                    None,
+                                    decoded.camera_to_display,
+                                    decoded.working_to_display,
+                                    false,
+                                ));
                             };
                             if modern_parent_cache.is_none() {
-                                let (estimate, matrix) =
-                                    decode_scanner_profiled_estimate_with_matrix(
-                                        &file_path,
-                                        DecodeMode::ExportFull,
-                                        snapshot.scanner_profile.as_ref(),
-                                        u32::MAX,
-                                    )?;
-                                modern_parent_cache = Some((cache_key.clone(), estimate, matrix));
+                                let decoded = decode_modern_input(
+                                    &file_path,
+                                    DecodeMode::ExportFull,
+                                    snapshot.scanner_profile.as_ref(),
+                                    u32::MAX,
+                                    true,
+                                )?;
+                                modern_parent_cache = Some((
+                                    cache_key.clone(),
+                                    decoded.image,
+                                    decoded.camera_to_display,
+                                    decoded.working_to_display,
+                                ));
                             }
-                            let (cached_key, estimate, matrix) = modern_parent_cache
+                            let (cached_key, estimate, camera_to_display, working_to_display) =
+                                modern_parent_cache
                                 .as_ref()
                                 .expect("modern parent cache populated");
                             debug_assert_eq!(cached_key, &cache_key);
@@ -24153,12 +25551,18 @@ pub async fn batch_export_images(
                                     estimate, 0, 0, width, height, region, None,
                                 ),
                                 None,
-                                *matrix,
+                                *camera_to_display,
+                                *working_to_display,
                                 true,
                             ))
                         })();
-                        let (mut input, mut quality_mask, camera_to_display, region_applied) =
-                            match decoded_f32 {
+                        let (
+                            mut input,
+                            mut quality_mask,
+                            camera_to_display,
+                            working_to_display,
+                            region_applied,
+                        ) = match decoded_f32 {
                             Ok(decoded) => decoded,
                             Err(error) => {
                                 lock_mutex(&failures).push(modern_export_failure(
@@ -24200,6 +25604,8 @@ pub async fn batch_export_images(
                         // decides the display basis rather than a record that
                         // may predate the frame's first camera-native decode.
                         render_pipeline_state.processing_report.camera_to_display = camera_to_display;
+                        render_pipeline_state.processing_report.working_to_display =
+                            working_to_display;
                         let rendered_display = render_f32_shader_equivalent(
                             &input,
                             quality_mask.as_ref(),
@@ -30869,7 +32275,7 @@ mod import_contract_tests {
         );
         assert_eq!(
             smart_auto_working_basis(&path_text),
-            WorkingBasis::ProPhotoEstimate
+            WorkingBasis::SourceNative
         );
         let linear_domain = resolve_input_domain(&path_text, None);
         assert_eq!(linear_domain.primaries, InputPrimaries::DisplayP3);
@@ -32122,7 +33528,14 @@ mod import_contract_tests {
 
         let decoded =
             decode_modern_input(&path_text, DecodeMode::DevelopProxy, None, 2560, false).unwrap();
-        assert_eq!(decoded.working_basis, WorkingBasis::ProPhotoEstimate);
+        assert_eq!(decoded.working_basis, WorkingBasis::SourceNative);
+        assert_eq!(
+            decoded.working_to_display,
+            Some(linear_conversion_matrix(
+                ColorSpaceId::ProPhotoRgb,
+                ColorSpaceId::SRgb
+            ))
+        );
         assert_eq!(decoded.input_domain.primaries, InputPrimaries::AdobeRgb1998);
         assert_eq!(decoded.input_domain.transfer, InputTransferCurve::Gamma22);
         assert_eq!(
@@ -38789,8 +40202,41 @@ mod import_contract_tests {
             u32::MAX,
         )
         .expect("the export decoder must use the direct path");
-        assert_estimate_matches(&canvas, &direct);
         assert_estimate_matches(&export, &direct);
+        let modern =
+            decode_modern_input(&path_string, DecodeMode::ExportFull, None, u32::MAX, false)
+                .unwrap();
+        assert_eq!(modern.working_basis, WorkingBasis::SourceNative);
+        assert_eq!(
+            modern.working_to_display,
+            Some(crate::core_math::IDENTITY_MATRIX_3X3)
+        );
+        assert_estimate_matches(&canvas, &modern.image);
+        assert!(
+            canvas
+                .as_raw()
+                .iter()
+                .zip(direct.as_raw())
+                .any(|(modern, prophoto)| (*modern - *prophoto).abs() > 1.0e-4),
+            "SourceNative linear sRGB must bypass the ProPhoto estimate"
+        );
+        let source_pixel = encoded.get_pixel(2, 1).0;
+        let expected_source_linear =
+            clamp_positive_transmission_for_density(convert_encoded_to_linear_rgb_with_matrix(
+                [
+                    f32::from(source_pixel[0]) / 65535.0,
+                    f32::from(source_pixel[1]) / 65535.0,
+                    f32::from(source_pixel[2]) / 65535.0,
+                ],
+                ColorSpaceId::SRgb,
+                crate::core_math::IDENTITY_MATRIX_3X3,
+            ));
+        for channel in 0..3 {
+            assert!(
+                (modern.image.get_pixel(2, 1).0[channel] - expected_source_linear[channel]).abs()
+                    <= 1.0e-6
+            );
+        }
 
         let encoded_pixel = [
             f32::from(encoded.get_pixel(2, 1).0[0]) / 65535.0,
@@ -38925,8 +40371,24 @@ mod import_contract_tests {
         .unwrap();
 
         assert_estimate_matches(&export, &direct);
-        assert_estimate_matches(&canvas, &direct);
-        assert_estimate_matches(&roll, &direct);
+        assert_estimate_matches(&canvas, &roll);
+        let modern =
+            decode_modern_input(&path_string, DecodeMode::ExportFull, None, u32::MAX, false)
+                .unwrap();
+        assert_eq!(modern.working_basis, WorkingBasis::SourceNative);
+        assert_eq!(
+            modern.working_to_display,
+            Some(crate::core_math::IDENTITY_MATRIX_3X3)
+        );
+        assert_estimate_matches(&canvas, &modern.image);
+        assert!(
+            canvas
+                .as_raw()
+                .iter()
+                .zip(direct.as_raw())
+                .any(|(modern, prophoto)| (*modern - *prophoto).abs() > 1.0e-4),
+            "JPEG SourceNative decode must bypass the legacy ProPhoto helper"
+        );
 
         std::fs::remove_file(&path).ok();
         std::fs::remove_dir_all(&directory).ok();
@@ -41094,6 +42556,7 @@ mod import_contract_tests {
             &input_domain,
             crate::app_state::WorkingBasis::ProPhotoEstimate,
             None,
+            None,
             false,
             false,
             None,
@@ -41792,6 +43255,8 @@ mod import_contract_tests {
             &mut persisted.processing_report,
             &decoded_domain,
             camera,
+            None,
+            None,
             vec![
                 "embedded_icc_parse_failed:bad profile".to_string(),
                 "camera_matrix_unresolved".to_string(),
@@ -46560,8 +48025,9 @@ mod repro_unknown_camera_tests {
 #[cfg(test)]
 mod export_readonly_contract_tests {
     use super::{
-        clear_retired_legacy_domain, decode_scanner_profiled_estimate_image_buffer,
-        encode_export_output, export_base_color_from_snapshot, export_render_inputs_from_snapshot,
+        clear_retired_legacy_domain, decode_modern_input,
+        decode_scanner_profiled_estimate_image_buffer, encode_export_output,
+        export_base_color_from_snapshot, export_render_inputs_from_snapshot,
         inherited_film_base_render_mapping, load_image_state_from_connection,
         pipeline_resolver_input, resolve_pipeline, state_from_resolution,
         state_from_resolution_with_frame_base, write_export_output, DecodeMode, ExportFormat,
@@ -46571,7 +48037,7 @@ mod export_readonly_contract_tests {
     use crate::app_state::{
         BaseColor, DataDomain, DensityAnchor, DensityAnchorConfidence, DensityAnchorProvenance,
         DensityAnchorScope, DensityAnchorSource, DensityAnchors, GeometryState, PipelineState,
-        ProcessingContract, RenderMapping, RenderMode, TuningParams,
+        ProcessingContract, RenderMapping, RenderMode, TuningParams, WorkingBasis,
         DENSITY_ANCHOR_ALGORITHM_VERSION,
     };
     use crate::color_science::ColorSpaceId;
@@ -46584,6 +48050,7 @@ mod export_readonly_contract_tests {
             raw_decode_version: Some(RAW_DECODE_VERSION),
             algorithm_version: DENSITY_ANCHOR_ALGORITHM_VERSION.to_string(),
             legacy: false,
+            working_basis: WorkingBasis::SourceNative,
             ..Default::default()
         };
         DensityAnchors {
@@ -46739,13 +48206,15 @@ mod export_readonly_contract_tests {
         // The first open rebuilds the Roll mapping around the measured base.
         // Export must produce that same render state while leaving the snapshot
         // untouched.
-        let proxy = decode_scanner_profiled_estimate_image_buffer(
+        let proxy = decode_modern_input(
             &snapshot.file_path,
             DecodeMode::DevelopProxy,
             snapshot.scanner_profile.as_ref(),
             PROXY_LONG_EDGE as u32,
+            true,
         )
-        .unwrap();
+        .unwrap()
+        .image;
         let resolution = resolve_pipeline(&pipeline_resolver_input(
             &snapshot.pipeline_state,
             None,
@@ -46763,7 +48232,8 @@ mod export_readonly_contract_tests {
             frame_base,
             None,
         );
-        let measured_density = super::estimate_film_base_f32(&proxy, &snapshot.geom).density;
+        let measured_density =
+            super::estimate_film_base_f32_with_unmix(&proxy, &snapshot.geom, false).density;
         let expected_mapping =
             inherited_film_base_render_mapping(&first_open_state, measured_density, None)
                 .expect("the first open derives the Roll mapping from the new base");
@@ -47210,7 +48680,7 @@ mod camera_native_basis_tests {
         for path in ["scan.tif", "scan.tiff", "frame.jpg", "frame.png"] {
             assert_eq!(
                 smart_auto_working_basis(path),
-                WorkingBasis::ProPhotoEstimate,
+                WorkingBasis::SourceNative,
                 "{path}"
             );
         }
@@ -49059,6 +50529,7 @@ mod dust_persistence_tests {
             fallback_reason: None,
             input_domain: resolve_input_domain("dust-upgrade.tif", None),
             camera_to_display: None,
+            working_to_display: None,
             working_basis: WorkingBasis::ProPhotoEstimate,
         };
         let mut dust_clean =
@@ -49155,6 +50626,7 @@ mod dust_persistence_tests {
             fallback_reason: None,
             input_domain: resolve_input_domain("high-res-dust.tif", None),
             camera_to_display: None,
+            working_to_display: None,
             working_basis: WorkingBasis::ProPhotoEstimate,
         };
         let dust_encoding = DustProxyEncoding::LinearSrgbU16;
@@ -49533,6 +51005,7 @@ mod dust_persistence_tests {
             fallback_reason: None,
             input_domain: resolve_input_domain("clone-dependency.tif", None),
             camera_to_display: None,
+            working_to_display: None,
             working_basis: WorkingBasis::ProPhotoEstimate,
         };
         let mut dust_clean =
