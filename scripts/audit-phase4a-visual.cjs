@@ -80,7 +80,10 @@ async function openDevelop(page, url, theme) {
         console.error('[audit:goto]', url, error.message, await page.title().catch(() => '(no title)'));
         throw error;
     }
-    await page.evaluate(value => localStorage.setItem('nexfilm-theme', value), theme);
+    await page.evaluate(value => {
+        localStorage.setItem('nexfilm-theme', value);
+        localStorage.setItem('nexfilm-language', 'en');
+    }, theme);
     await page.reload({ waitUntil: 'load', timeout: 30000 });
     await page.waitForSelector('#view-library');
     await wait(900);
@@ -492,6 +495,60 @@ async function auditTheme(browser, url, theme) {
     await page.close();
 }
 
+async function verifyDefaultWindowToolbar(browser, url) {
+    const page = await browser.newPage();
+    page.on('pageerror', error => console.error('[audit:toolbar-fit] pageerror', error.message));
+    try {
+        await page.setViewport({ width: 1400, height: 900, deviceScaleFactor: 1 });
+        await openDevelop(page, url, 'light');
+        for (const viewport of [
+            { width: 1400, height: 900, label: '1400x900' },
+            { width: 1280, height: 800, label: '1280x800' },
+        ]) {
+            await page.setViewport({
+                width: viewport.width,
+                height: viewport.height,
+                deviceScaleFactor: 1,
+            });
+            await wait(250);
+            const state = await page.evaluate(() => {
+                const toolbar = document.querySelector('#view-develop > div:first-child > div:first-child');
+                const btnDust = document.getElementById('btn-dust');
+                const labels = Array.from(toolbar.querySelectorAll('.toolbar-btn > span'))
+                    .map(element => element.textContent.trim());
+                return {
+                    locale: document.body.dataset.locale,
+                    inner: [window.innerWidth, window.innerHeight],
+                    labels,
+                    toolbarScrollWidth: toolbar.scrollWidth,
+                    toolbarClientWidth: toolbar.clientWidth,
+                    btnDustRight: btnDust.getBoundingClientRect().right,
+                    toolbarRight: toolbar.getBoundingClientRect().right,
+                };
+            });
+            console.log(`[audit:toolbar-fit:${viewport.label}]`, state);
+            if (state.locale !== 'en'
+                || state.inner[0] !== viewport.width
+                || state.inner[1] !== viewport.height
+                || state.toolbarScrollWidth > state.toolbarClientWidth + 1
+                || state.btnDustRight > state.toolbarRight + 1) {
+                throw new Error(
+                    `Toolbar overflow at ${viewport.label}: ${JSON.stringify(state)}`
+                );
+            }
+            if (viewport.width === 1400 && viewport.height === 900) {
+                await captureElement(
+                    page,
+                    '#view-develop > div:first-child > div:first-child',
+                    'dust-toolbar-default-1400x900-en'
+                );
+            }
+        }
+    } finally {
+        await page.close();
+    }
+}
+
 (async () => {
     const { server, url } = await startServer();
     const browser = await puppeteer.launch({
@@ -500,6 +557,7 @@ async function auditTheme(browser, url, theme) {
         args: ['--no-sandbox', '--disable-gpu-sandbox'],
     });
     try {
+        await verifyDefaultWindowToolbar(browser, url);
         await auditTheme(browser, url, 'light');
         await auditTheme(browser, url, 'dark');
         console.log(`[audit] Phase 4A visual audit written to ${outputRoot}`);

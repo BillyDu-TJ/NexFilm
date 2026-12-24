@@ -4,6 +4,36 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const main = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+const i18nSource = fs.readFileSync(path.join(__dirname, 'i18n.js'), 'utf8');
+const referenceCss = fs.readFileSync(path.join(__dirname, 'reference.css'), 'utf8');
+const styleCss = fs.readFileSync(path.join(__dirname, 'style.css'), 'utf8');
+
+function toolbarButtonMarkup(source, id) {
+    const idIndex = source.indexOf(`id="${id}"`);
+    assert.ok(idIndex >= 0, `missing toolbar button #${id}`);
+    const start = source.lastIndexOf('<button', idIndex);
+    const end = source.indexOf('</button>', idIndex);
+    assert.ok(start >= 0 && end > start, `invalid toolbar button markup #${id}`);
+    return source.slice(start, end);
+}
+
+function loadI18n(locale) {
+    const context = {
+        localStorage: {
+            getItem: key => key === 'nexfilm-language' ? locale : null,
+            setItem() {},
+        },
+        document: {
+            readyState: 'loading',
+            addEventListener() {},
+        },
+        window: {},
+    };
+    vm.createContext(context);
+    vm.runInContext(i18nSource, context);
+    return context.window.NexFilmI18n;
+}
 
 function extract(startMarker, endMarker) {
     const start = main.indexOf(startMarker);
@@ -22,6 +52,82 @@ const availabilitySource = extract(
 );
 
 (async () => {
+    {
+        const toolbarButtons = [
+            ['btn-rotate-left', 'develop.rotateLeftLabel', 'develop.rotateLeft', 'Rotate Left'],
+            ['btn-rotate-right', 'develop.rotateRightLabel', 'develop.rotateRight', 'Rotate Right'],
+            ['btn-flip-h', 'develop.flipHorizontalLabel', 'develop.flipHorizontal', 'Flip H'],
+            ['btn-flip-v', 'develop.flipVerticalLabel', 'develop.flipVertical', 'Flip V'],
+            ['btn-dust', 'develop.dustLabel', 'develop.dust', 'Dust'],
+        ];
+        for (const [id, labelKey, fullKey, label] of toolbarButtons) {
+            const button = toolbarButtonMarkup(html, id);
+            assert.ok(
+                button.includes(`<span data-i18n="${labelKey}">${label}</span>`),
+                `#${id} must use the short toolbar label ${labelKey}`
+            );
+            assert.ok(
+                button.includes(`data-i18n-title="${fullKey}"`),
+                `#${id} title must keep the full ${fullKey} key`
+            );
+            assert.ok(
+                button.includes(`data-i18n-aria-label="${fullKey}"`),
+                `#${id} aria-label must keep the full ${fullKey} key`
+            );
+        }
+
+        const enI18n = loadI18n('en');
+        const zhI18n = loadI18n('zh-CN');
+        const labelEntries = [
+            ['develop.rotateLeftLabel', 'Rotate Left', '逆时针旋转'],
+            ['develop.rotateRightLabel', 'Rotate Right', '顺时针旋转'],
+            ['develop.flipHorizontalLabel', 'Flip H', '水平翻转'],
+            ['develop.flipVerticalLabel', 'Flip V', '垂直翻转'],
+            ['develop.dustLabel', 'Dust', '除尘'],
+        ];
+        for (const [key, enText, zhText] of labelEntries) {
+            assert.equal(enI18n.t(key), enText, `missing English label ${key}`);
+            assert.equal(zhI18n.t(key), zhText, `missing Chinese label ${key}`);
+        }
+
+        const fullEntries = [
+            ['develop.rotateLeft', 'Rotate Counterclockwise', '逆时针旋转'],
+            ['develop.rotateRight', 'Rotate Clockwise', '顺时针旋转'],
+            ['develop.flipHorizontal', 'Flip Horizontal', '水平翻转'],
+            ['develop.flipVertical', 'Flip Vertical', '垂直翻转'],
+            ['develop.dust', 'Dust & Scratch', '除尘'],
+        ];
+        for (const [key, enText, zhText] of fullEntries) {
+            assert.equal(enI18n.t(key), enText, `full label ${key} changed`);
+            assert.equal(zhI18n.t(key), zhText, `full Chinese label ${key} changed`);
+        }
+        assert.equal(enI18n.translateLegacy('Rotate Left'), 'Rotate Left');
+        assert.equal(enI18n.translateLegacy('Rotate Right'), 'Rotate Right');
+
+        const compactToolbar = referenceCss.match(
+            /@media\s*\(min-width:\s*1101px\)\s*and\s*\(max-width:\s*1500px\)\s*\{([\s\S]*?)\n\}/
+        );
+        assert.ok(compactToolbar, 'reference.css must own the 1101px-1500px toolbar rules');
+        assert.ok(
+            compactToolbar[1].includes('#view-develop > div:first-child > div:first-child')
+            && compactToolbar[1].includes('#view-develop .transform-tools')
+            && compactToolbar[1].includes('#view-develop .toolbar-btn')
+            && compactToolbar[1].includes('#view-develop .crop-tools > .toolbar-btn')
+            && compactToolbar[1].includes('padding-inline')
+            && compactToolbar[1].includes('font-size'),
+            'the compact toolbar breakpoint must tighten padding, gap and font size'
+        );
+
+        const disabledToolbarRule = referenceCss.match(/\.toolbar-btn:disabled\s*\{([^}]*)\}/s);
+        assert.ok(disabledToolbarRule, 'reference.css must style disabled toolbar buttons');
+        assert.match(disabledToolbarRule[1], /opacity:\s*\.42\s*!important/);
+        assert.match(disabledToolbarRule[1], /cursor:\s*not-allowed\s*!important/);
+        assert.ok(
+            !/\.toolbar-btn:disabled\s*\{[^}]*opacity:\s*1(?:\.0)?\s*!important/s.test(styleCss),
+            'style.css must not lock disabled toolbar buttons to full opacity'
+        );
+    }
+
     {
         const renderCalls = [];
         const context = {
