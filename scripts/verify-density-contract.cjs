@@ -62,10 +62,32 @@ assert.match(
     fs.readFileSync(path.join(__dirname, '..', 'src', 'pipeline.rs'), 'utf8'),
     /const INHERITED_FILM_BASE_SOURCE: &str = "inherited_film_base";/,
 );
+const measureFrameFilmBaseBody = commandSource.match(
+    /fn measure_frame_film_base\(item: &FilmItem\) -> Option<FilmBaseEstimate> \{[\s\S]*?\n\}/
+)?.[0] || '';
+assert.ok(
+    measureFrameFilmBaseBody.length > 300,
+    'Film-base helper body was not found',
+);
 assert.match(
-    commandSource,
-    /fn measure_frame_film_base[\s\S]{0,800}?estimate_film_base_f32\(proxy, &item\.geom\)/,
-    'Film-base helper must measure the target frame proxy inside Film Area',
+    measureFrameFilmBaseBody,
+    /let proxy = item\.prophoto_estimate_proxy\.as_ref\(\)\?;/,
+    'Film-base helper must take the target frame proxy from item.prophoto_estimate_proxy',
+);
+assert.match(
+    measureFrameFilmBaseBody,
+    /negative_unmix_analysis_eligible\([\s\S]{0,260}?state\.processing_report\.negative_unmix_matrix[\s\S]{0,200}?\.filter\(\|matrix\| is_valid_unmix_matrix\(\*matrix\)\);/,
+    'Film-base helper must select and validate the target frame negative unmix matrix',
+);
+assert.match(
+    measureFrameFilmBaseBody,
+    /let unmixed = unmix\.map\(\|matrix\| apply_negative_unmix_to_buffer\(proxy, matrix\)\);\s*let measured = unmixed\.as_ref\(\)\.unwrap_or\(proxy\);/,
+    'Film-base helper must unmix the target frame proxy before measuring it',
+);
+assert.match(
+    measureFrameFilmBaseBody,
+    /estimate_film_base_f32_with_unmix\(\s*measured,\s*&item\.geom,\s*unmix\.is_some\(\),\s*\)/,
+    'Film-base helper must measure the target frame proxy inside item.geom and pass whether unmix was applied',
 );
 assert.match(
     commandSource,
@@ -863,7 +885,7 @@ const inheritedExportBody =
 assert.ok(inheritedExportBody.length > 200, 'the inherited export-base fallback was not found');
 assert.match(
     inheritedExportBody,
-    /decode_scanner_profiled_estimate_image_buffer\([\s\S]*?DecodeMode::DevelopProxy/,
+    /decode_modern_input\(\s*&snapshot\.file_path,\s*DecodeMode::DevelopProxy,/,
     'an inherited base must be measured from a proxy decode',
 );
 assert.match(
