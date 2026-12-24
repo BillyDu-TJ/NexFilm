@@ -541,6 +541,12 @@ body[data-theme="dark"] #view-library > .library-toolbar {
     outline: 3px solid var(--ui-brand) !important;
 }
 
+#library-grid .library-item,
+#library-grid .library-item:hover {
+    animation: none !important;
+    transform: none !important;
+}
+
 #library-empty,
 #history-empty {
     color: var(--ui-muted) !important;
@@ -3184,6 +3190,12 @@ body[data-theme] #view-develop > #develop-inspector {
     display: inline-flex;
     align-items: center;
     gap: 2px;
+}
+
+#develop-inspector #btn-wb-eyedropper.is-active {
+    background: var(--ui-surface-soft) !important;
+    color: var(--ui-brand) !important;
+    border-radius: 5px;
 }
 
 #develop-inspector .control-group-toggle {

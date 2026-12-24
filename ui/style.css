@@ -2192,6 +2192,16 @@ body > header > div:last-child button:hover { transform: translateY(-1px); }
     animation: nexfilm-item-in 220ms var(--ease-emphasized) both;
 }
 .library-item:hover { outline-color: var(--line-strong); transform: translateY(-2px); }
+/* Virtualized library tiles are positioned with absolute coordinates; keep
+ * animations and hover transforms off them so rapid scrolling stays crisp
+ * and nothing can override tile layout in WKWebView or Chromium. */
+#library-grid .library-item {
+    animation: none !important;
+    transform: none !important;
+}
+#library-grid .library-item:hover {
+    transform: none !important;
+}
 .library-item.selected { outline: 2px solid var(--accent); outline-offset: 2px; }
 .library-item img { transition: opacity var(--motion-base) var(--ease-standard), transform var(--motion-base) var(--ease-emphasized); }
 .library-item:hover img { opacity: .96; transform: scale(1.015); }

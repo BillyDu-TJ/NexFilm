@@ -129,6 +129,81 @@ const availabilitySource = extract(
     }
 
     {
+        const frozenLibraryCardRule =
+            /#library-grid\s+\.library-item[^{}]*\{[^}]*animation:\s*none\s*!important\s*;[^}]*transform:\s*none\s*!important\s*;[^}]*\}/;
+        assert.match(
+            styleCss,
+            frozenLibraryCardRule,
+            'style.css must disable animation and transforms on #library-grid .library-item'
+        );
+        assert.match(
+            referenceCss,
+            frozenLibraryCardRule,
+            'reference.css must keep animation and transforms disabled on #library-grid .library-item'
+        );
+
+        assert.match(
+            styleCss,
+            /@keyframes\s+nexfilm-item-in\s*\{/,
+            'style.css must keep the shared nexfilm-item-in keyframes'
+        );
+        assert.match(
+            styleCss,
+            /\.library-item\s*\{[^}]*animation:\s*nexfilm-item-in\b/,
+            'generic .library-item animation must remain available to the history grid'
+        );
+        assert.doesNotMatch(
+            styleCss,
+            /#history-internal-grid\s+\.library-item[^{}]*\{[^}]*animation:\s*none\s*!important/,
+            'history grid library items must retain their entrance animation'
+        );
+
+        for (const selector of ['.roll-row', '.film-item']) {
+            const escapedSelector = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const rules = [
+                ...styleCss.matchAll(new RegExp(`${escapedSelector}\\s*\\{([^}]*)\\}`, 'g')),
+            ];
+            assert.ok(
+                rules.some(match => /animation:\s*nexfilm-item-in\b/.test(match[1])),
+                `${selector} must retain its nexfilm-item-in animation`
+            );
+        }
+
+        const hoverOutlineRule = referenceCss.match(/\.library-item:hover\s*\{([^}]*)\}/);
+        assert.ok(hoverOutlineRule, 'reference.css must keep the library card hover outline rule');
+        assert.match(
+            hoverOutlineRule[1],
+            /outline:\s*1px\s+solid\s+var\(--ui-muted\)\s*!important/,
+            'hover styling must keep its visible outline'
+        );
+        const selectedOutlineRule = referenceCss.match(/\.library-item\.selected\s*\{([^}]*)\}/);
+        assert.ok(selectedOutlineRule, 'reference.css must keep the library card selected outline rule');
+        assert.match(
+            selectedOutlineRule[1],
+            /outline:\s*3px\s+solid\s+var\(--ui-brand\)\s*!important/,
+            'selected library cards must keep their high-contrast outline'
+        );
+
+        const eyedropperActiveRule = referenceCss.match(
+            /#develop-inspector\s+#btn-wb-eyedropper\.is-active\s*\{([^}]*)\}/
+        );
+        assert.ok(
+            eyedropperActiveRule,
+            'reference.css must define the white-balance eyedropper active state'
+        );
+        assert.match(
+            eyedropperActiveRule[1],
+            /background:\s*var\(--ui-surface-soft\)\s*!important/,
+            'active eyedropper must use the themed soft surface background'
+        );
+        assert.match(
+            eyedropperActiveRule[1],
+            /color:\s*var\(--ui-brand\)\s*!important/,
+            'active eyedropper must use the themed brand color'
+        );
+    }
+
+    {
         const renderCalls = [];
         const context = {
             libraryContextSelection: ['frame-1', 'frame-2'],
