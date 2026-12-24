@@ -165,6 +165,48 @@ pub fn rolloff_highlight_shoulder_rgb(rgb: [f32; 3], knee: f32, ceiling: f32) ->
     rgb.map(|value| value * (compressed / maximum))
 }
 
+/// Linear-light knee and ceiling of the ProPhoto -> sRGB display rolloff.
+///
+/// The WebGL fragment shader mirrors these values and the function below
+/// term for term, so preview and export stay on one contract.
+pub const PROPHOTO_DISPLAY_ROLLOFF_KNEE: f32 = 0.88;
+pub const PROPHOTO_DISPLAY_ROLLOFF_CEIL: f32 = 1.0;
+
+/// Compress out-of-gamut linear sRGB display values without shifting hue.
+///
+/// Pixels that already sit inside `[0.0, 0.88]` pass through bit for bit.
+/// Negative channels are first pulled towards the sRGB luminance axis until
+/// they reach zero, then a peak above the knee shares one highlight shoulder
+/// so channel ratios survive the display ceiling.
+#[inline]
+pub fn rolloff_prophoto_display_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    if rgb.iter().any(|value| !value.is_finite()) {
+        return [0.0; 3];
+    }
+    let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+    let rgb = if min_c < 0.0 {
+        let y = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).max(0.0);
+        let denom = y - min_c;
+        if denom > 1.0e-6 {
+            let t = (y / denom).clamp(0.0, 1.0);
+            rgb.map(|value| (y + (value - y) * t).max(0.0))
+        } else {
+            [y; 3]
+        }
+    } else {
+        rgb
+    };
+    let maximum = rgb[0].max(rgb[1]).max(rgb[2]);
+    if maximum <= PROPHOTO_DISPLAY_ROLLOFF_KNEE {
+        return rgb;
+    }
+    rolloff_highlight_shoulder_rgb(
+        rgb,
+        PROPHOTO_DISPLAY_ROLLOFF_KNEE,
+        PROPHOTO_DISPLAY_ROLLOFF_CEIL,
+    )
+}
+
 #[inline]
 pub fn neutral_density_bounds(d_min: [f32; 3], d_max: [f32; 3]) -> (f32, f32) {
     (density_luma(d_min), density_luma(d_max))
@@ -905,8 +947,9 @@ mod tests {
         finite_soft_clip_highlights_rgb, neutral_density_bounds, neutralize_rgb,
         normalize_curve_points, normalize_density_channel,
         normalize_density_channel_unclamped_high, rolloff_highlight_shoulder_rgb,
-        shader_homography, sharpening_mask_weight, sprocket_white_mask, trim_density_endpoints,
-        DetailSettings, ToneCurveLut, ToneCurveSet, LINEAR_HIGHLIGHT_PIVOT,
+        rolloff_prophoto_display_rgb, shader_homography, sharpening_mask_weight,
+        sprocket_white_mask, trim_density_endpoints, DetailSettings, ToneCurveLut, ToneCurveSet,
+        LINEAR_HIGHLIGHT_PIVOT, PROPHOTO_DISPLAY_ROLLOFF_CEIL, PROPHOTO_DISPLAY_ROLLOFF_KNEE,
     };
 
     #[test]
@@ -1043,6 +1086,73 @@ mod tests {
         assert!(maximum > 0.85);
         for channel in 0..3 {
             assert!((output[channel] / output[1] - input[channel] / input[1]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn prophoto_display_rolloff_is_bit_identical_inside_the_gamut() {
+        assert_eq!(PROPHOTO_DISPLAY_ROLLOFF_KNEE, 0.88);
+        assert_eq!(PROPHOTO_DISPLAY_ROLLOFF_CEIL, 1.0);
+        let inside = [
+            [0.0, 0.0, 0.0],
+            [0.2, 0.6, 0.88],
+            [0.88, 0.1, 0.3],
+            [-0.0, 0.25, 0.5],
+        ];
+        for rgb in inside {
+            let output = rolloff_prophoto_display_rgb(rgb);
+            assert_eq!(output, rgb);
+            assert_eq!(output.map(f32::to_bits), rgb.map(f32::to_bits));
+        }
+    }
+
+    #[test]
+    fn prophoto_display_rolloff_shrinks_negative_channels_along_luminance() {
+        let input = [-0.1, 0.4, 0.2];
+        let output = rolloff_prophoto_display_rgb(input);
+        assert!(output
+            .iter()
+            .all(|value| *value >= 0.0 && value.is_finite()));
+        assert!(output[0].abs() < 1e-6, "{output:?}");
+        assert!(output[1] > output[2] && output[2] > 0.0, "{output:?}");
+        let y = 0.2126 * input[0] + 0.7152 * input[1] + 0.0722 * input[2];
+        let output_y = 0.2126 * output[0] + 0.7152 * output[1] + 0.0722 * output[2];
+        assert!(
+            (output_y - y).abs() < 1e-6,
+            "{output:?} luma {output_y} vs {y}"
+        );
+
+        // Without any luminance there is no hue to preserve: the pixel
+        // collapses to black instead of leaving a negative channel behind.
+        assert_eq!(rolloff_prophoto_display_rgb([-0.2, 0.0, 0.0]), [0.0; 3]);
+    }
+
+    #[test]
+    fn prophoto_display_rolloff_compresses_saturated_red_without_hue_shift() {
+        let input = [1.62, 0.25, 0.10];
+        let output = rolloff_prophoto_display_rgb(input);
+        assert!(
+            output.iter().all(|value| *value >= 0.0 && *value < 1.0),
+            "{output:?}"
+        );
+        let maximum = output[0];
+        assert!(maximum > PROPHOTO_DISPLAY_ROLLOFF_KNEE, "{output:?}");
+        for channel in 1..3 {
+            assert!(
+                (output[channel] / maximum - input[channel] / input[0]).abs() < 1e-5,
+                "{output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prophoto_display_rolloff_is_safe_for_non_finite_input() {
+        for input in [
+            [f32::NAN, 0.2, 0.3],
+            [0.2, f32::INFINITY, 0.3],
+            [0.2, 0.3, f32::NEG_INFINITY],
+        ] {
+            assert_eq!(rolloff_prophoto_display_rgb(input), [0.0; 3]);
         }
     }
 
