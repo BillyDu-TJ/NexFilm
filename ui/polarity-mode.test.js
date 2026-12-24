@@ -78,8 +78,35 @@ function fakeButton(id) {
         setAttribute(name, value) {
             this.attributes[name] = String(value);
         },
+        hasAttribute(name) {
+            return Object.prototype.hasOwnProperty.call(this.attributes, name);
+        },
+        toggleAttribute(name, force) {
+            const present = this.hasAttribute(name);
+            const next = force === undefined ? !present : Boolean(force);
+            if (next) this.attributes[name] = '';
+            else delete this.attributes[name];
+            return next;
+        },
         closest() {
             return null;
+        },
+    };
+}
+
+function fakeLoadingUI(...initialClasses) {
+    const classes = new Set(initialClasses);
+    return {
+        classList: {
+            add(...names) {
+                names.forEach(name => classes.add(name));
+            },
+            remove(...names) {
+                names.forEach(name => classes.delete(name));
+            },
+            contains(name) {
+                return classes.has(name);
+            },
         },
     };
 }
@@ -1059,6 +1086,90 @@ function createContext(overrides = {}) {
         }]);
         assert.equal(context.developOperationRevision, 8);
         assert.equal(context.calls.renderWebGL, 1);
+    }
+
+    {
+        const context = createContext();
+        context.currentFilmPolarity = 'positive';
+        context.activeProxyIsFull = true;
+        context.proxyPixels = new Uint16Array(4);
+        context.setPositivePreprocess({ enabled: false });
+        const loadingUI = fakeLoadingUI('hidden');
+        context.document = {
+            getElementById: id => id === 'loading-proxy-ui' ? loadingUI : null,
+        };
+        let analyzeStarted = false;
+        let resolveLimits;
+        context.invoke = async (command, args) => {
+            context.calls.invoke.push({ command, args });
+            if (command === 'analyze_proxy_density_limits') {
+                analyzeStarted = true;
+                return new Promise(resolve => {
+                    resolveLimits = resolve;
+                });
+            }
+            return {};
+        };
+
+        const optimize = context.runAutoOptimize();
+        for (let turn = 0; turn < 100 && !analyzeStarted; turn++) {
+            await Promise.resolve();
+        }
+        assert.equal(analyzeStarted, true, 'Preprocess must reach backend analysis');
+        assert.equal(
+            loadingUI.classList.contains('flex'),
+            true,
+            'Preprocess must show the shared rotating loading mask while running'
+        );
+        assert.equal(loadingUI.classList.contains('hidden'), false);
+        assert.equal(
+            context.btnAutoColor.hasAttribute('aria-busy'),
+            true,
+            'Preprocess must mark its primary action busy while running'
+        );
+
+        resolveLimits({
+            d_min: [0.02, 0.02, 0.02],
+            d_max: [2.6, 2.6, 2.6],
+            positive_preprocess: {
+                enabled: true,
+                wb_gain: [1.03, 1.0, 0.97],
+                exposure_ev: 0.4,
+                shadow_lift: 0.6,
+                highlight_rolloff: 0.5,
+            },
+        });
+        assert.equal(await optimize, true);
+        assert.equal(loadingUI.classList.contains('hidden'), true);
+        assert.equal(loadingUI.classList.contains('flex'), false);
+        assert.equal(context.btnAutoColor.hasAttribute('aria-busy'), false);
+    }
+
+    {
+        const context = createContext();
+        context.currentFilmPolarity = 'positive';
+        context.activeProxyIsFull = true;
+        context.proxyPixels = new Uint16Array(4);
+        context.setPositivePreprocess({ enabled: false });
+        const loadingUI = fakeLoadingUI('hidden');
+        context.document = {
+            getElementById: id => id === 'loading-proxy-ui' ? loadingUI : null,
+        };
+        let analyzeCalls = 0;
+        context.invoke = async (command, args) => {
+            context.calls.invoke.push({ command, args });
+            if (command === 'analyze_proxy_density_limits') {
+                analyzeCalls += 1;
+                throw new Error('simulated positive analysis failure');
+            }
+            return {};
+        };
+
+        assert.equal(await context.runAutoOptimize(), false);
+        assert.equal(analyzeCalls, 1);
+        assert.equal(loadingUI.classList.contains('hidden'), true);
+        assert.equal(loadingUI.classList.contains('flex'), false);
+        assert.equal(context.btnAutoColor.hasAttribute('aria-busy'), false);
     }
 
     console.log('Polarity mode and cross-polarity edit-state tests passed.');

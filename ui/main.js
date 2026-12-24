@@ -14879,8 +14879,17 @@ async function runAutoOptimize() {
     const targetId = activeId;
     const generation = ++developOperationRevision;
     const geomSnapshot = JSON.parse(JSON.stringify(current_geom));
+    const token = currentImageRequestToken;
+    const loadingUI = typeof document !== 'undefined'
+        ? document.getElementById('loading-proxy-ui')
+        : null;
     btnAutoColor.disabled = true;
     btnAutoColorRoll.disabled = true;
+    btnAutoColor?.toggleAttribute?.('aria-busy', true);
+    if (loadingUI) {
+        loadingUI.classList.remove('hidden');
+        loadingUI.classList.add('flex');
+    }
     try {
         if (current_geom?.calibration_points || geometrySyncPending > 0) {
             await persistGeometryQueued(targetId, geomSnapshot, generation);
@@ -14925,6 +14934,10 @@ async function runAutoOptimize() {
         if (activeProxyIsFull) {
             renderWebGL();
             requestRender();
+            if (token === currentImageRequestToken && loadingUI) {
+                loadingUI.classList.add('hidden');
+                loadingUI.classList.remove('flex');
+            }
         }
         const syncedParams = saveCurrentState();
         await updateBackendParams(targetId, syncedParams, generation);
@@ -14947,7 +14960,12 @@ async function runAutoOptimize() {
         }
         return false;
     } finally {
+        if (token === currentImageRequestToken && loadingUI) {
+            loadingUI.classList.add('hidden');
+            loadingUI.classList.remove('flex');
+        }
         if (targetId === activeId && generation === developOperationRevision) {
+            btnAutoColor?.toggleAttribute?.('aria-busy', false);
             updatePolarityUI();
         }
     }
