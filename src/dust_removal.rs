@@ -357,30 +357,6 @@ fn mask_weight(distance_pixels: f32, radius_pixels: f32, feather_softness: f32) 
     }
 }
 
-fn sample_bilinear<S: DustImageSource + ?Sized>(image: &S, x: f32, y: f32) -> [f32; 3] {
-    let width = image.dust_width().max(1);
-    let height = image.dust_height().max(1);
-    let x = x.clamp(0.0, width.saturating_sub(1) as f32);
-    let y = y.clamp(0.0, height.saturating_sub(1) as f32);
-    let x0 = x.floor() as u32;
-    let y0 = y.floor() as u32;
-    let x1 = (x0 + 1).min(width - 1);
-    let y1 = (y0 + 1).min(height - 1);
-    let tx = x - x0 as f32;
-    let ty = y - y0 as f32;
-    let p00 = image.dust_pixel(x0, y0);
-    let p10 = image.dust_pixel(x1, y0);
-    let p01 = image.dust_pixel(x0, y1);
-    let p11 = image.dust_pixel(x1, y1);
-    let mut out = [0.0; 3];
-    for channel in 0..3 {
-        let top = p00[channel] + (p10[channel] - p00[channel]) * tx;
-        let bottom = p01[channel] + (p11[channel] - p01[channel]) * tx;
-        out[channel] = top + (bottom - top) * ty;
-    }
-    out
-}
-
 fn luma(rgb: [f32; 3]) -> f32 {
     rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722
 }
@@ -461,12 +437,7 @@ fn spot_bounds_pixels(width: u32, height: u32, spot: &DustSpot, offset: [f32; 2]
 }
 
 pub fn dust_spot_affected_rect(width: u32, height: u32, spot: &DustSpot) -> DustPixelRect {
-    let target = spot_bounds_pixels(width, height, spot, [0.0, 0.0]);
-    if spot.source_offset[0].abs() < 1.0e-6 && spot.source_offset[1].abs() < 1.0e-6 {
-        target
-    } else {
-        target.union(spot_bounds_pixels(width, height, spot, spot.source_offset))
-    }
+    spot_bounds_pixels(width, height, spot, [0.0, 0.0])
 }
 
 #[cfg(test)]
@@ -521,24 +492,100 @@ pub fn dust_spots_dirty_rects(
         .collect();
     let next_by_id: std::collections::HashMap<&str, &DustSpot> =
         next.iter().map(|spot| (spot.id.as_str(), spot)).collect();
-    let mut dirty = Vec::new();
-    for spot in previous {
+    let previous_positions: std::collections::HashMap<&str, usize> = previous
+        .iter()
+        .enumerate()
+        .map(|(index, spot)| (spot.id.as_str(), index))
+        .collect();
+    let next_positions: std::collections::HashMap<&str, usize> = next
+        .iter()
+        .enumerate()
+        .map(|(index, spot)| (spot.id.as_str(), index))
+        .collect();
+
+    struct DirtyCause {
+        rect: DustPixelRect,
+        affects_from: usize,
+    }
+    let mut causes: Vec<DirtyCause> = Vec::new();
+    for (previous_index, spot) in previous.iter().enumerate() {
         if spot.enabled && previous_by_id.get(spot.id.as_str()) != next_by_id.get(spot.id.as_str())
         {
-            dirty.push(dust_spot_affected_rect(width, height, spot));
+            let affects_from = if let Some(&next_position) = next_positions.get(spot.id.as_str()) {
+                next_position.saturating_add(1)
+            } else {
+                next.iter()
+                    .enumerate()
+                    .filter_map(|(next_index, next_spot)| {
+                        if !next_spot.enabled {
+                            return None;
+                        }
+                        let previous_position = *previous_positions.get(next_spot.id.as_str())?;
+                        (previous_position > previous_index).then_some(next_index)
+                    })
+                    .min()
+                    .unwrap_or(next.len())
+            };
+            causes.push(DirtyCause {
+                rect: dust_spot_affected_rect(width, height, spot),
+                affects_from,
+            });
         }
     }
-    for spot in next {
+    for (next_index, spot) in next.iter().enumerate() {
         if spot.enabled && previous_by_id.get(spot.id.as_str()) != next_by_id.get(spot.id.as_str())
         {
-            dirty.push(dust_spot_affected_rect(width, height, spot));
+            causes.push(DirtyCause {
+                rect: dust_spot_affected_rect(width, height, spot),
+                affects_from: next_index.saturating_add(1),
+            });
         }
     }
-    let mut merged: Vec<DustPixelRect> = Vec::with_capacity(dirty.len());
-    for rect in dirty {
-        if rect.is_empty() {
+    for (next_index, spot) in next.iter().enumerate() {
+        if !spot.enabled {
             continue;
         }
+        let changed_in_next =
+            previous_by_id.get(spot.id.as_str()) != next_by_id.get(spot.id.as_str());
+        if changed_in_next {
+            // The changed spot's new target is already seeded above with
+            // `affects_from = next_index + 1`; later spots will pick it up.
+            continue;
+        }
+        let target = dust_spot_affected_rect(width, height, spot);
+        if target.is_empty() {
+            continue;
+        }
+        let target_overlaps_dirty = causes.iter().any(|cause| {
+            !cause.rect.is_empty()
+                && cause.affects_from <= next_index
+                && cause.rect.intersects(target)
+        });
+        let needs_recompute = if target_overlaps_dirty {
+            true
+        } else {
+            let dependency = dust_spot_dependency_rect(width, height, spot);
+            !dependency.is_empty()
+                && causes.iter().any(|cause| {
+                    !cause.rect.is_empty()
+                        && cause.affects_from <= next_index
+                        && cause.rect.intersects(dependency)
+                })
+        };
+        if needs_recompute {
+            causes.push(DirtyCause {
+                rect: target,
+                affects_from: next_index.saturating_add(1),
+            });
+        }
+    }
+    let dirty: Vec<DustPixelRect> = causes
+        .into_iter()
+        .map(|cause| cause.rect)
+        .filter(|rect| !rect.is_empty())
+        .collect();
+    let mut merged: Vec<DustPixelRect> = Vec::with_capacity(dirty.len());
+    for rect in dirty {
         let mut current = rect;
         let mut index = 0;
         while index < merged.len() {
@@ -593,19 +640,72 @@ fn clip_rect(width: u32, height: u32, rect: DustPixelRect) -> DustPixelRect {
     }
 }
 
-/// Sample a clean view whose top-left corner is `origin` in full-image
-/// coordinates. The view is either the full proxy or a rect-sized patch.
-fn sample_clean_view<S: DustImageSource + ?Sized>(
+fn patch_contains_pixel(patch_rect: DustPixelRect, global_x: u32, global_y: u32) -> bool {
+    !patch_rect.is_empty()
+        && global_x >= patch_rect.x
+        && global_y >= patch_rect.y
+        && global_x - patch_rect.x < patch_rect.width
+        && global_y - patch_rect.y < patch_rect.height
+}
+
+/// Read a pixel that may already contain the result of an earlier spot in the
+/// same patch; fall back to the clean view when it lies outside `patch_rect`.
+fn sample_pixel_patch_or_clean<S: DustImageSource + ?Sized>(
+    patch: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    patch_rect: DustPixelRect,
     clean: &S,
-    origin: [u32; 2],
+    clean_origin: [u32; 2],
+    global_x: u32,
+    global_y: u32,
+) -> [f32; 3] {
+    if patch_contains_pixel(patch_rect, global_x, global_y) {
+        return patch
+            .get_pixel(global_x - patch_rect.x, global_y - patch_rect.y)
+            .0;
+    }
+    let width = clean.dust_width().max(1);
+    let height = clean.dust_height().max(1);
+    let x = global_x.saturating_sub(clean_origin[0]).min(width - 1);
+    let y = global_y.saturating_sub(clean_origin[1]).min(height - 1);
+    clean.dust_pixel(x, y)
+}
+
+/// Bilinear counterpart of `sample_pixel_patch_or_clean`; each corner chooses
+/// the patched or clean source independently so interpolation stays continuous
+/// across the patch boundary.
+fn sample_bilinear_patch_or_clean<S: DustImageSource + ?Sized>(
+    patch: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    patch_rect: DustPixelRect,
+    clean: &S,
+    clean_origin: [u32; 2],
     global_x: f32,
     global_y: f32,
 ) -> [f32; 3] {
-    sample_bilinear(
-        clean,
-        global_x - origin[0] as f32,
-        global_y - origin[1] as f32,
-    )
+    let width = clean.dust_width().max(1);
+    let height = clean.dust_height().max(1);
+    let min_x = clean_origin[0] as f32;
+    let min_y = clean_origin[1] as f32;
+    let max_x = clean_origin[0].saturating_add(width - 1) as f32;
+    let max_y = clean_origin[1].saturating_add(height - 1) as f32;
+    let x = global_x.clamp(min_x, max_x);
+    let y = global_y.clamp(min_y, max_y);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = x0.saturating_add(1).min(max_x as u32);
+    let y1 = y0.saturating_add(1).min(max_y as u32);
+    let tx = x - x0 as f32;
+    let ty = y - y0 as f32;
+    let p00 = sample_pixel_patch_or_clean(patch, patch_rect, clean, clean_origin, x0, y0);
+    let p10 = sample_pixel_patch_or_clean(patch, patch_rect, clean, clean_origin, x1, y0);
+    let p01 = sample_pixel_patch_or_clean(patch, patch_rect, clean, clean_origin, x0, y1);
+    let p11 = sample_pixel_patch_or_clean(patch, patch_rect, clean, clean_origin, x1, y1);
+    let mut out = [0.0; 3];
+    for channel in 0..3 {
+        let top = p00[channel] + (p10[channel] - p00[channel]) * tx;
+        let bottom = p01[channel] + (p11[channel] - p01[channel]) * tx;
+        out[channel] = top + (bottom - top) * ty;
+    }
+    out
 }
 
 fn prepared_spot_bounds(width: u32, height: u32, spot: &PreparedSpot) -> DustPixelRect {
@@ -655,6 +755,10 @@ fn apply_clone_spot<S: DustImageSource + ?Sized>(
     if bounds.is_empty() || !bounds.intersects(patch_rect) {
         return;
     }
+    // Sample every source pixel before writing any destination pixel. A Clone
+    // source that overlaps its own target must read the pre-spot state instead
+    // of values already written earlier in this scan.
+    let mut updates: Vec<(u32, u32, [f32; 3])> = Vec::new();
     for y in bounds.y..bounds.y + bounds.height {
         for x in bounds.x..bounds.x + bounds.width {
             let distance = polyline_distance_pixels(
@@ -681,18 +785,25 @@ fn apply_clone_spot<S: DustImageSource + ?Sized>(
             if local_x >= patch.width() || local_y >= patch.height() {
                 continue;
             }
-            let source = sample_clean_view(
+            let source = sample_bilinear_patch_or_clean(
+                patch,
+                patch_rect,
                 clean,
                 clean_origin,
                 x as f32 + spot.source_offset[0] * width as f32,
                 y as f32 + spot.source_offset[1] * height as f32,
             );
             let blend = (weight * spot.opacity).clamp(0.0, 1.0);
-            let target = patch.get_pixel_mut(local_x, local_y);
+            let target = patch.get_pixel(local_x, local_y).0;
+            let mut blended = target;
             for channel in 0..3 {
-                target[channel] += (source[channel] - target[channel]) * blend;
+                blended[channel] += (source[channel] - target[channel]) * blend;
             }
+            updates.push((local_x, local_y, blended));
         }
+    }
+    for (local_x, local_y, pixel) in updates {
+        *patch.get_pixel_mut(local_x, local_y) = Rgb(pixel);
     }
 }
 
@@ -2177,17 +2288,20 @@ fn apply_manual_heal_spot(
             let index = y as usize * bounds.width as usize + x as usize;
             weights[index] = weight;
             inside[index] = weight > 0.0;
-            fixed[index] = !inside[index]
-                || global_x == 0
-                || global_y == 0
-                || global_x + 1 == width
-                || global_y + 1 == height
-                || x == 0
-                || y == 0
-                || x + 1 == bounds.width
-                || y + 1 == bounds.height;
+            let at_image_edge =
+                global_x == 0 || global_y == 0 || global_x + 1 == width || global_y + 1 == height;
+            let at_bounds_edge =
+                x == 0 || y == 0 || x + 1 == bounds.width || y + 1 == bounds.height;
+            fixed[index] = !inside[index] || (at_bounds_edge && !at_image_edge);
             if fixed[index] {
-                let pixel = clean.dust_pixel(global_x, global_y);
+                let pixel = sample_pixel_patch_or_clean(
+                    patch,
+                    patch_rect,
+                    clean,
+                    clean_origin,
+                    global_x,
+                    global_y,
+                );
                 for channel in 0..3 {
                     boundary_sum[channel] += dust_log(pixel[channel]) as f64;
                 }
@@ -2219,18 +2333,79 @@ fn apply_manual_heal_spot(
         let global_y = bounds.y + y as u32;
         let source_x = global_x as f32 + spot.source_offset[0] * width as f32;
         let source_y = global_y as f32 + spot.source_offset[1] * height as f32;
-        let center = sample_clean_view(clean, clean_origin, source_x, source_y);
-        let left = sample_clean_view(clean, clean_origin, source_x - 1.0, source_y);
-        let right = sample_clean_view(clean, clean_origin, source_x + 1.0, source_y);
-        let up = sample_clean_view(clean, clean_origin, source_x, source_y - 1.0);
-        let down = sample_clean_view(clean, clean_origin, source_x, source_y + 1.0);
+        let has_left = global_x > 0;
+        let has_right = global_x + 1 < width;
+        let has_up = global_y > 0;
+        let has_down = global_y + 1 < height;
+        let center = sample_bilinear_patch_or_clean(
+            patch,
+            patch_rect,
+            clean,
+            clean_origin,
+            source_x,
+            source_y,
+        );
+        let left = has_left.then(|| {
+            sample_bilinear_patch_or_clean(
+                patch,
+                patch_rect,
+                clean,
+                clean_origin,
+                source_x - 1.0,
+                source_y,
+            )
+        });
+        let right = has_right.then(|| {
+            sample_bilinear_patch_or_clean(
+                patch,
+                patch_rect,
+                clean,
+                clean_origin,
+                source_x + 1.0,
+                source_y,
+            )
+        });
+        let up = has_up.then(|| {
+            sample_bilinear_patch_or_clean(
+                patch,
+                patch_rect,
+                clean,
+                clean_origin,
+                source_x,
+                source_y - 1.0,
+            )
+        });
+        let down = has_down.then(|| {
+            sample_bilinear_patch_or_clean(
+                patch,
+                patch_rect,
+                clean,
+                clean_origin,
+                source_x,
+                source_y + 1.0,
+            )
+        });
         for channel in 0..3 {
             let center = dust_log(center[channel]);
-            let lap = dust_log(left[channel])
-                + dust_log(right[channel])
-                + dust_log(up[channel])
-                + dust_log(down[channel])
-                - 4.0 * center;
+            let mut sum = 0.0f32;
+            let mut neighbor_count = 0.0f32;
+            if let Some(pixel) = left {
+                sum += dust_log(pixel[channel]);
+                neighbor_count += 1.0;
+            }
+            if let Some(pixel) = right {
+                sum += dust_log(pixel[channel]);
+                neighbor_count += 1.0;
+            }
+            if let Some(pixel) = up {
+                sum += dust_log(pixel[channel]);
+                neighbor_count += 1.0;
+            }
+            if let Some(pixel) = down {
+                sum += dust_log(pixel[channel]);
+                neighbor_count += 1.0;
+            }
+            let lap = sum - neighbor_count * center;
             source_values[index][channel] = center;
             source_laplacian[index][channel] = lap;
             source_sum[channel] += center as f64;
@@ -2279,7 +2454,15 @@ fn apply_manual_heal_spot(
                 let global_x = bounds.x + x;
                 let global_y = bounds.y + y;
                 if fixed[index] {
-                    values[index] = dust_log(clean.dust_pixel(global_x, global_y)[channel]);
+                    let pixel = sample_pixel_patch_or_clean(
+                        patch,
+                        patch_rect,
+                        clean,
+                        clean_origin,
+                        global_x,
+                        global_y,
+                    );
+                    values[index] = dust_log(pixel[channel]);
                 } else {
                     values[index] = source_values[index][channel] - source_mean[channel]
                         + boundary_mean[channel];
@@ -2290,12 +2473,36 @@ fn apply_manual_heal_spot(
             let mut maximum_delta = 0.0f32;
             for indices in [&red_indices, &black_indices] {
                 for &index in indices.iter() {
-                    let up = values[index - bounds.width as usize];
-                    let down = values[index + bounds.width as usize];
-                    let left = values[index - 1];
-                    let right = values[index + 1];
-                    let target =
-                        (up + down + left + right - source_laplacian[index][channel]) * 0.25;
+                    let x = index % bounds.width as usize;
+                    let y = index / bounds.width as usize;
+                    let global_x = bounds.x + x as u32;
+                    let global_y = bounds.y + y as u32;
+                    let has_left = x > 0 && global_x > 0;
+                    let has_right = x + 1 < bounds.width as usize && global_x + 1 < width;
+                    let has_up = y > 0 && global_y > 0;
+                    let has_down = y + 1 < bounds.height as usize && global_y + 1 < height;
+                    let mut sum = 0.0f32;
+                    let mut neighbor_count = 0.0f32;
+                    if has_left {
+                        sum += values[index - 1];
+                        neighbor_count += 1.0;
+                    }
+                    if has_right {
+                        sum += values[index + 1];
+                        neighbor_count += 1.0;
+                    }
+                    if has_up {
+                        sum += values[index - bounds.width as usize];
+                        neighbor_count += 1.0;
+                    }
+                    if has_down {
+                        sum += values[index + bounds.width as usize];
+                        neighbor_count += 1.0;
+                    }
+                    if neighbor_count <= 0.0 {
+                        continue;
+                    }
+                    let target = (sum - source_laplacian[index][channel]) / neighbor_count;
                     let next = values[index] + omega * (target - values[index]);
                     maximum_delta = maximum_delta.max((next - values[index]).abs());
                     values[index] = next;
@@ -2327,8 +2534,175 @@ fn apply_manual_heal_spot(
     }
 }
 
-/// Render a dirty rectangle from the clean source. Only the requested patch is
-/// allocated; the full proxy is never cloned.
+fn shifted_source_bounds(
+    width: u32,
+    height: u32,
+    bounds: DustPixelRect,
+    source_offset: [f32; 2],
+    neighbor_span: f32,
+) -> DustPixelRect {
+    let empty = DustPixelRect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+    if bounds.is_empty() || width == 0 || height == 0 {
+        return empty;
+    }
+    let offset_x = source_offset[0] * width as f32;
+    let offset_y = source_offset[1] * height as f32;
+    let max_image_x = width.saturating_sub(1) as f32;
+    let max_image_y = height.saturating_sub(1) as f32;
+    let min_x = (bounds.x as f32 - neighbor_span + offset_x).clamp(0.0, max_image_x);
+    let max_x =
+        ((bounds.x + bounds.width) as f32 - 1.0 + neighbor_span + offset_x).clamp(0.0, max_image_x);
+    let min_y = (bounds.y as f32 - neighbor_span + offset_y).clamp(0.0, max_image_y);
+    let max_y = ((bounds.y + bounds.height) as f32 - 1.0 + neighbor_span + offset_y)
+        .clamp(0.0, max_image_y);
+    let left = (min_x.floor() as u32).saturating_sub(1);
+    let right = (max_x.floor() as u32).saturating_add(2).min(width);
+    let top = (min_y.floor() as u32).saturating_sub(1);
+    let bottom = (max_y.floor() as u32).saturating_add(2).min(height);
+    DustPixelRect {
+        x: left,
+        y: top,
+        width: right.saturating_sub(left),
+        height: bottom.saturating_sub(top),
+    }
+}
+
+// Mirrors the ROI bounds computed inside apply_content_aware_heal_spot so a
+// dirty-rect render can include earlier spots that the synthesis ROI reads.
+fn content_aware_dependency_roi(
+    width: u32,
+    height: u32,
+    target_bounds: DustPixelRect,
+    spot: &PreparedSpot,
+) -> DustPixelRect {
+    let image_width = width.max(1);
+    let image_height = height.max(1);
+    if target_bounds.is_empty() {
+        return DustPixelRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    let large_hole = spot.outer_radius > 24.0;
+    let patch_radius = if large_hole {
+        spot.radius
+    } else {
+        spot.outer_radius
+    };
+    let patch_half = (patch_radius * 0.45)
+        .clamp(4.0, if large_hole { 14.0 } else { 10.0 })
+        .round() as i32;
+    let margin = (spot.outer_radius * 3.5)
+        .max(patch_half as f32 * 4.5)
+        .clamp(48.0, if large_hole { 128.0 } else { 180.0 })
+        .ceil() as u32;
+    let left = target_bounds.x.saturating_sub(margin);
+    let top = target_bounds.y.saturating_sub(margin);
+    let right = (target_bounds.x + target_bounds.width)
+        .saturating_add(margin)
+        .min(image_width);
+    let bottom = (target_bounds.y + target_bounds.height)
+        .saturating_add(margin)
+        .min(image_height);
+    let roi = DustPixelRect {
+        x: left,
+        y: top,
+        width: right.saturating_sub(left),
+        height: bottom.saturating_sub(top),
+    };
+    if roi.width < 3 || roi.height < 3 {
+        return DustPixelRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    roi
+}
+
+fn prepared_spot_dependency_rect(
+    width: u32,
+    height: u32,
+    target_bounds: DustPixelRect,
+    spot: &PreparedSpot,
+) -> DustPixelRect {
+    match spot.mode {
+        DustSpotMode::Clone => {
+            shifted_source_bounds(width, height, target_bounds, spot.source_offset, 0.0)
+        }
+        DustSpotMode::Heal
+            if spot.source_offset[0].abs() < 1.0e-6 && spot.source_offset[1].abs() < 1.0e-6 =>
+        {
+            content_aware_dependency_roi(width, height, target_bounds, spot)
+        }
+        DustSpotMode::Heal => {
+            shifted_source_bounds(width, height, target_bounds, spot.source_offset, 1.0)
+        }
+    }
+}
+
+fn dust_spot_dependency_rect(width: u32, height: u32, spot: &DustSpot) -> DustPixelRect {
+    let prepared = prepare_spots(width, height, std::slice::from_ref(spot));
+    let Some(spot) = prepared.first() else {
+        return DustPixelRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    };
+    let target_bounds = prepared_spot_bounds(width, height, spot);
+    prepared_spot_dependency_rect(width, height, target_bounds, spot)
+}
+
+fn dust_render_working_rect(
+    width: u32,
+    height: u32,
+    prepared: &[PreparedSpot],
+    target_bounds: &[DustPixelRect],
+    requested: DustPixelRect,
+) -> DustPixelRect {
+    let mut working = requested;
+    if working.is_empty() {
+        return working;
+    }
+    loop {
+        let before = working;
+        for (index, spot) in prepared.iter().enumerate() {
+            let target = target_bounds[index];
+            if target.is_empty() || !target.intersects(working) {
+                continue;
+            }
+            working = working.union(target);
+            let dependency = prepared_spot_dependency_rect(width, height, target, spot);
+            if dependency.is_empty() {
+                continue;
+            }
+            let reads_previous_spot = target_bounds[..index]
+                .iter()
+                .any(|previous| !previous.is_empty() && previous.intersects(dependency));
+            if reads_previous_spot {
+                working = working.union(dependency);
+            }
+        }
+        if working == before {
+            break;
+        }
+    }
+    working
+}
+
+/// Render a dirty rectangle from the clean source. Dependencies on earlier
+/// spots may temporarily widen the working patch, but the returned patch is
+/// cropped back to the requested rectangle and the full proxy is never cloned.
 pub(crate) fn render_dust_patch_from_source(
     clean: &impl DustImageSource,
     spots: &[DustSpot],
@@ -2348,24 +2722,38 @@ pub(crate) fn render_dust_patch_from_source(
             },
         );
     }
-    let mut patch = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(clipped.width, clipped.height);
-    for y in 0..clipped.height {
-        for x in 0..clipped.width {
-            *patch.get_pixel_mut(x, y) = Rgb(clean.dust_pixel(clipped.x + x, clipped.y + y));
+    let prepared = prepare_spots(width, height, spots);
+    let target_bounds: Vec<DustPixelRect> = prepared
+        .iter()
+        .map(|spot| prepared_spot_bounds(width, height, spot))
+        .collect();
+    let working = dust_render_working_rect(width, height, &prepared, &target_bounds, clipped);
+    let mut patch = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(working.width, working.height);
+    for y in 0..working.height {
+        for x in 0..working.width {
+            *patch.get_pixel_mut(x, y) = Rgb(clean.dust_pixel(working.x + x, working.y + y));
         }
     }
-    let prepared = prepare_spots(width, height, spots);
-    for spot in &prepared {
-        let bounds = prepared_spot_bounds(width, height, spot);
-        if !bounds.intersects(clipped) {
+    for (spot, bounds) in prepared.iter().zip(target_bounds.iter()) {
+        if bounds.is_empty() || !bounds.intersects(working) {
             continue;
         }
         match spot.mode {
-            DustSpotMode::Clone => apply_clone_spot(&mut patch, clean, [0, 0], clipped, spot),
-            DustSpotMode::Heal => apply_heal_spot(&mut patch, clean, [0, 0], clipped, spot),
+            DustSpotMode::Clone => apply_clone_spot(&mut patch, clean, [0, 0], working, spot),
+            DustSpotMode::Heal => apply_heal_spot(&mut patch, clean, [0, 0], working, spot),
         }
     }
-    (patch, clipped)
+    if working == clipped {
+        return (patch, clipped);
+    }
+    let mut rendered = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(clipped.width, clipped.height);
+    for y in 0..clipped.height {
+        for x in 0..clipped.width {
+            *rendered.get_pixel_mut(x, y) =
+                *patch.get_pixel(clipped.x + x - working.x, clipped.y + y - working.y);
+        }
+    }
+    (rendered, clipped)
 }
 
 pub fn render_dust_patch(
@@ -2393,20 +2781,35 @@ pub fn apply_dust_spots_f32(
     image: &mut ImageBuffer<Rgb<f32>, Vec<f32>>,
     spots: &[DustSpot],
 ) -> DustPixelRect {
+    let width = image.width();
+    let height = image.height();
     let mut applied = DustPixelRect {
         x: 0,
         y: 0,
         width: 0,
         height: 0,
     };
-    let dirty_rects = dust_spots_dirty_rects(image.width(), image.height(), &[], spots);
-    for dirty in dirty_rects {
-        let (patch, rect) = render_dust_patch(image, spots, dirty);
-        if rect.is_empty() {
+    let prepared = prepare_spots(width, height, spots);
+    for spot in &prepared {
+        let bounds = prepared_spot_bounds(width, height, spot);
+        if bounds.is_empty() {
             continue;
         }
-        copy_patch_into_target(image, &patch, rect);
-        applied = applied.union(rect);
+        let mut patch = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(bounds.width, bounds.height);
+        for y in 0..bounds.height {
+            for x in 0..bounds.width {
+                *patch.get_pixel_mut(x, y) = *image.get_pixel(bounds.x + x, bounds.y + y);
+            }
+        }
+        {
+            let clean: &ImageBuffer<Rgb<f32>, Vec<f32>> = &*image;
+            match spot.mode {
+                DustSpotMode::Clone => apply_clone_spot(&mut patch, clean, [0, 0], bounds, spot),
+                DustSpotMode::Heal => apply_heal_spot(&mut patch, clean, [0, 0], bounds, spot),
+            }
+        }
+        copy_patch_into_target(image, &patch, bounds);
+        applied = applied.union(bounds);
     }
     applied
 }
@@ -2447,23 +2850,41 @@ pub fn apply_dust_spots_u16(
         width: 0,
         height: 0,
     };
-    let dirty_rects = dust_spots_dirty_rects(width, height, &[], spots);
-    for dirty in dirty_rects {
-        let (patch, rect) = render_dust_patch_from_source(image, spots, dirty);
-        if rect.is_empty() {
+    let prepared = prepare_spots(width, height, spots);
+    for spot in &prepared {
+        let bounds = prepared_spot_bounds(width, height, spot);
+        if bounds.is_empty() {
             continue;
         }
-        for y in 0..rect.height {
-            for x in 0..rect.width {
+        let mut patch = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(bounds.width, bounds.height);
+        for y in 0..bounds.height {
+            for x in 0..bounds.width {
+                let pixel = image.get_pixel(bounds.x + x, bounds.y + y).0;
+                *patch.get_pixel_mut(x, y) = Rgb([
+                    pixel[0] as f32 / 65535.0,
+                    pixel[1] as f32 / 65535.0,
+                    pixel[2] as f32 / 65535.0,
+                ]);
+            }
+        }
+        {
+            let clean: &ImageBuffer<Rgb<u16>, Vec<u16>> = &*image;
+            match spot.mode {
+                DustSpotMode::Clone => apply_clone_spot(&mut patch, clean, [0, 0], bounds, spot),
+                DustSpotMode::Heal => apply_heal_spot(&mut patch, clean, [0, 0], bounds, spot),
+            }
+        }
+        for y in 0..bounds.height {
+            for x in 0..bounds.width {
                 let pixel = patch.get_pixel(x, y).0;
-                *image.get_pixel_mut(rect.x + x, rect.y + y) = Rgb([
+                *image.get_pixel_mut(bounds.x + x, bounds.y + y) = Rgb([
                     (pixel[0].clamp(0.0, 1.0) * 65535.0).round() as u16,
                     (pixel[1].clamp(0.0, 1.0) * 65535.0).round() as u16,
                     (pixel[2].clamp(0.0, 1.0) * 65535.0).round() as u16,
                 ]);
             }
         }
-        applied = applied.union(rect);
+        applied = applied.union(bounds);
     }
     applied
 }
@@ -4063,18 +4484,1170 @@ mod tests {
         assert!((proxy_ratio - full_ratio).abs() < 0.01);
     }
 
+    fn image_to_u16(image: &ImageBuffer<Rgb<f32>, Vec<f32>>) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+        ImageBuffer::from_fn(image.width(), image.height(), |x, y| {
+            let pixel = image.get_pixel(x, y).0;
+            Rgb([
+                (pixel[0].clamp(0.0, 1.0) * 65535.0).round() as u16,
+                (pixel[1].clamp(0.0, 1.0) * 65535.0).round() as u16,
+                (pixel[2].clamp(0.0, 1.0) * 65535.0).round() as u16,
+            ])
+        })
+    }
+
+    fn quantize_unit_to_u16(pixel: [f32; 3]) -> [u16; 3] {
+        [
+            (pixel[0].clamp(0.0, 1.0) * 65535.0).round() as u16,
+            (pixel[1].clamp(0.0, 1.0) * 65535.0).round() as u16,
+            (pixel[2].clamp(0.0, 1.0) * 65535.0).round() as u16,
+        ]
+    }
+
+    fn render_dirty_rects_f32(
+        clean: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        spots: &[DustSpot],
+        dirty_rects: &[DustPixelRect],
+    ) -> ImageBuffer<Rgb<f32>, Vec<f32>> {
+        let mut rendered = clean.clone();
+        for dirty in dirty_rects {
+            let (patch, rect) = render_dust_patch_from_source(clean, spots, *dirty);
+            assert_eq!(rect, *dirty, "render must return the requested dirty rect");
+            copy_patch_into_target(&mut rendered, &patch, rect);
+        }
+        rendered
+    }
+
+    fn render_dirty_rects_u16(
+        clean: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+        spots: &[DustSpot],
+        dirty_rects: &[DustPixelRect],
+    ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+        let mut rendered = clean.clone();
+        for dirty in dirty_rects {
+            let (patch, rect) = render_dust_patch_from_source(clean, spots, *dirty);
+            assert_eq!(rect, *dirty, "render must return the requested dirty rect");
+            for y in 0..rect.height {
+                for x in 0..rect.width {
+                    let pixel = quantize_unit_to_u16(patch.get_pixel(x, y).0);
+                    *rendered.get_pixel_mut(rect.x + x, rect.y + y) = Rgb(pixel);
+                }
+            }
+        }
+        rendered
+    }
+
+    fn assert_f32_images_close(
+        actual: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        expected: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        tolerance: f32,
+        context: &str,
+    ) {
+        assert_eq!(actual.dimensions(), expected.dimensions());
+        for y in 0..actual.height() {
+            for x in 0..actual.width() {
+                let actual_pixel = actual.get_pixel(x, y).0;
+                let expected_pixel = expected.get_pixel(x, y).0;
+                for channel in 0..3 {
+                    let difference = (actual_pixel[channel] - expected_pixel[channel]).abs();
+                    assert!(
+                        difference <= tolerance,
+                        "{context} mismatch at ({x}, {y}) channel {channel}: actual={} expected={} diff={difference}",
+                        actual_pixel[channel],
+                        expected_pixel[channel]
+                    );
+                }
+            }
+        }
+    }
+
+    fn assert_u16_images_close(
+        actual: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+        expected: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+        tolerance: i32,
+        context: &str,
+    ) {
+        assert_eq!(actual.dimensions(), expected.dimensions());
+        for y in 0..actual.height() {
+            for x in 0..actual.width() {
+                let actual_pixel = actual.get_pixel(x, y).0;
+                let expected_pixel = expected.get_pixel(x, y).0;
+                for channel in 0..3 {
+                    let difference =
+                        (actual_pixel[channel] as i32 - expected_pixel[channel] as i32).abs();
+                    assert!(
+                        difference <= tolerance,
+                        "{context} mismatch at ({x}, {y}) channel {channel}: actual={} expected={} diff={difference}",
+                        actual_pixel[channel],
+                        expected_pixel[channel]
+                    );
+                }
+            }
+        }
+    }
+
+    fn rect_contains_pixel(rect: DustPixelRect, x: u32, y: u32) -> bool {
+        x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height
+    }
+
+    fn region_max_difference(
+        left: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        right: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        rect: DustPixelRect,
+    ) -> f32 {
+        let mut maximum = 0.0f32;
+        for y in rect.y..rect.y + rect.height {
+            for x in rect.x..rect.x + rect.width {
+                let left_pixel = left.get_pixel(x, y).0;
+                let right_pixel = right.get_pixel(x, y).0;
+                for channel in 0..3 {
+                    maximum = maximum.max((left_pixel[channel] - right_pixel[channel]).abs());
+                }
+            }
+        }
+        maximum
+    }
+
+    fn assert_dirty_update_matches_full_f32(
+        clean: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        previous: &[DustSpot],
+        next: &[DustSpot],
+        context: &str,
+    ) -> Vec<DustPixelRect> {
+        let dirty_rects = dust_spots_dirty_rects(clean.width(), clean.height(), previous, next);
+        let mut incremental = clean.clone();
+        apply_dust_spots_f32(&mut incremental, previous);
+        for dirty in &dirty_rects {
+            let applied = apply_dust_spots_f32_region(&mut incremental, clean, next, *dirty);
+            assert_eq!(applied, *dirty, "{context}: dirty rect was clipped");
+        }
+        let mut full = clean.clone();
+        apply_dust_spots_f32(&mut full, next);
+        assert_f32_images_close(&incremental, &full, 1.0e-5, context);
+        dirty_rects
+    }
+
+    fn assert_dirty_update_matches_full_u16(
+        clean: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+        previous: &[DustSpot],
+        next: &[DustSpot],
+        context: &str,
+    ) -> Vec<DustPixelRect> {
+        let dirty_rects = dust_spots_dirty_rects(clean.width(), clean.height(), previous, next);
+        let mut incremental = clean.clone();
+        apply_dust_spots_u16(&mut incremental, previous);
+        for dirty in &dirty_rects {
+            let (patch, rect) = render_dust_patch_from_source(clean, next, *dirty);
+            assert_eq!(rect, *dirty, "{context}: dirty rect was clipped");
+            for y in 0..rect.height {
+                for x in 0..rect.width {
+                    let pixel = quantize_unit_to_u16(patch.get_pixel(x, y).0);
+                    *incremental.get_pixel_mut(rect.x + x, rect.y + y) = Rgb(pixel);
+                }
+            }
+        }
+        let mut full = clean.clone();
+        apply_dust_spots_u16(&mut full, next);
+        assert_u16_images_close(&incremental, &full, 1, context);
+        dirty_rects
+    }
+
+    fn clone_dependency_scene() -> (ImageBuffer<Rgb<f32>, Vec<f32>>, DustSpot, DustSpot) {
+        let width = 120u32;
+        let height = 80u32;
+        let mut clean = ImageBuffer::from_pixel(width, height, Rgb([0.2f32; 3]));
+        for y in 38..43 {
+            for x in 58..63 {
+                clean.put_pixel(x, y, Rgb([0.8, 0.8, 0.8]));
+            }
+        }
+        let mut first = spot(vec![[0.2, 0.5]], 0.08);
+        first.id = "clone-dependency-a".to_string();
+        first.mode = DustSpotMode::Clone;
+        first.feather = 0.0;
+        first.opacity = 1.0;
+        first.source_offset = [0.3, 0.0];
+        let mut second = spot(vec![[0.5, 0.5]], 0.08);
+        second.id = "clone-dependency-b".to_string();
+        second.mode = DustSpotMode::Clone;
+        second.feather = 0.0;
+        second.opacity = 1.0;
+        second.source_offset = [-0.3, 0.0];
+        (clean, first, second)
+    }
+
     #[test]
-    fn zero_offset_heal_dirty_rect_is_only_the_target_mask() {
+    fn dirty_rect_covers_only_the_target_mask_for_any_source_offset() {
         let mut auto = spot(vec![[0.4, 0.5]], 0.05);
         auto.source_offset = [0.0, 0.0];
         let mut manual = auto.clone();
         manual.source_offset = [0.18, 0.0];
+        let mut far = auto.clone();
+        far.source_offset = [0.5, 0.3];
         let auto_rect = dust_spot_affected_rect(800, 600, &auto);
         let manual_rect = dust_spot_affected_rect(800, 600, &manual);
+        let far_rect = dust_spot_affected_rect(800, 600, &far);
         assert!(auto_rect.width > 0 && auto_rect.height > 0);
+        assert_eq!(
+            manual_rect, auto_rect,
+            "a manual source offset must not expand the dirty rect"
+        );
+        assert_eq!(
+            far_rect, auto_rect,
+            "a long-distance source offset must not expand the dirty rect"
+        );
+        let source_x = (manual.points[0][0] + manual.source_offset[0]) * 800.0;
+        let source_y = (manual.points[0][1] + manual.source_offset[1]) * 600.0;
+        let source_pixel_outside = (source_x as u32) < auto_rect.x
+            || (source_x as u32) >= auto_rect.x + auto_rect.width
+            || (source_y as u32) < auto_rect.y
+            || (source_y as u32) >= auto_rect.y + auto_rect.height;
         assert!(
-            manual_rect.width > auto_rect.width,
-            "a manual source offset must still expand the dirty rect: auto={auto_rect:?} manual={manual_rect:?}"
+            source_pixel_outside,
+            "the dirty rect still reaches the source region: rect={auto_rect:?}, source=({source_x}, {source_y})"
+        );
+    }
+
+    #[test]
+    fn long_distance_clone_dirty_rect_covers_only_target_and_keeps_source_untouched() {
+        let width = 200u32;
+        let height = 120u32;
+        let clean = textured_image(width, height);
+        let mut clone = spot(vec![[0.15, 0.30]], 0.06);
+        clone.mode = DustSpotMode::Clone;
+        clone.feather = 0.4;
+        clone.opacity = 1.0;
+        clone.source_offset = [0.6, 0.5];
+        let target = spot_bounds_pixels(width, height, &clone, [0.0, 0.0]);
+        let source = spot_bounds_pixels(width, height, &clone, clone.source_offset);
+        let rect = dust_spot_affected_rect(width, height, &clone);
+        assert_eq!(
+            rect, target,
+            "affected rect must only cover the target mask"
+        );
+        assert!(
+            !rect.intersects(source),
+            "long-distance clone expanded into its source region: target={rect:?}, source={source:?}"
+        );
+        assert!(
+            rect.width as u64 * rect.height as u64 <= target.width as u64 * target.height as u64
+        );
+
+        let mut healed = clean.clone();
+        let applied = apply_dust_spots_f32(&mut healed, std::slice::from_ref(&clone));
+        assert_eq!(applied, target);
+        let source_center_x = ((clone.points[0][0] + clone.source_offset[0]) * width as f32) as u32;
+        let source_center_y =
+            ((clone.points[0][1] + clone.source_offset[1]) * height as f32) as u32;
+        assert_eq!(
+            healed.get_pixel(source_center_x, source_center_y),
+            clean.get_pixel(source_center_x, source_center_y),
+            "the distant clone source must stay untouched"
+        );
+        for y in source.y..source.y + source.height {
+            for x in source.x..source.x + source.width {
+                assert_eq!(
+                    healed.get_pixel(x, y),
+                    clean.get_pixel(x, y),
+                    "clone modified a source-region pixel at ({x}, {y})"
+                );
+            }
+        }
+        let target_center_x = (clone.points[0][0] * width as f32) as u32;
+        let target_center_y = (clone.points[0][1] * height as f32) as u32;
+        assert_ne!(
+            healed.get_pixel(target_center_x, target_center_y),
+            clean.get_pixel(target_center_x, target_center_y),
+            "the clone target must be repaired"
+        );
+    }
+
+    fn assert_overlapping_spots_match(mode: DustSpotMode) {
+        let width = 96u32;
+        let height = 72u32;
+        let clean = textured_image(width, height);
+        let mut first = spot(vec![[0.60, 0.64]], 0.085);
+        first.id = "overlap-first".to_string();
+        first.mode = mode;
+        first.feather = 0.45;
+        first.opacity = 1.0;
+        first.source_offset = [-0.28, -0.20];
+        let mut second = spot(vec![[0.48, 0.52]], 0.09);
+        second.id = "overlap-second".to_string();
+        second.mode = mode;
+        second.feather = 0.4;
+        second.opacity = 0.85;
+        // The second spot is above/left of the first and samples its repaired
+        // area, so array order and patch-or-clean sampling both matter.
+        second.source_offset = [0.12, 0.12];
+        let spots = [first.clone(), second.clone()];
+        let full_rect = full_bounds(width, height, &spots);
+
+        let mut target = clean.clone();
+        let applied = apply_dust_spots_f32(&mut target, &spots);
+        assert!(!applied.is_empty());
+        assert_eq!(applied, full_rect);
+        let (patch, rect) = render_dust_patch_from_source(&clean, &spots, full_rect);
+        assert_eq!(rect, full_rect);
+        let dirty_rects = dust_spots_dirty_rects(width, height, &[], &spots);
+        assert_eq!(dirty_rects.len(), 1);
+        let dirty_rendered = render_dirty_rects_f32(&clean, &spots, &dirty_rects);
+        let mut expected_dirty = clean.clone();
+        copy_patch_into_target(&mut expected_dirty, &patch, rect);
+        assert_f32_images_close(
+            &dirty_rendered,
+            &expected_dirty,
+            1.0e-5,
+            &format!("{mode:?} overlapping per-dirty f32 render"),
+        );
+        for y in 0..height {
+            for x in 0..width {
+                let expected = if x >= rect.x
+                    && y >= rect.y
+                    && x < rect.x + rect.width
+                    && y < rect.y + rect.height
+                {
+                    patch.get_pixel(x - rect.x, y - rect.y).0
+                } else {
+                    clean.get_pixel(x, y).0
+                };
+                let actual = target.get_pixel(x, y).0;
+                for channel in 0..3 {
+                    assert!(
+                        (actual[channel] - expected[channel]).abs() <= 1.0e-5,
+                        "{mode:?} f32 mismatch at ({x}, {y}) channel {channel}: actual={} expected={}",
+                        actual[channel],
+                        expected[channel]
+                    );
+                }
+            }
+        }
+
+        let mut stepwise = clean.clone();
+        for spot in &spots {
+            apply_dust_spots_f32(&mut stepwise, std::slice::from_ref(spot));
+        }
+        for (actual, expected) in target.pixels().zip(stepwise.pixels()) {
+            for channel in 0..3 {
+                assert!(
+                    (actual.0[channel] - expected.0[channel]).abs() <= 1.0e-5,
+                    "{mode:?} stepwise f32 mismatch: actual={:?} expected={:?}",
+                    actual.0,
+                    expected.0
+                );
+            }
+        }
+
+        let reversed = [second, first];
+        let mut reverse_target = clean.clone();
+        apply_dust_spots_f32(&mut reverse_target, &reversed);
+        let order_difference = target
+            .pixels()
+            .zip(reverse_target.pixels())
+            .flat_map(|(left, right)| {
+                (0..3).map(move |channel| (left.0[channel] - right.0[channel]).abs())
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            order_difference > 1.0e-5,
+            "{mode:?} ignored the spot application order"
+        );
+
+        let clean_u16 = image_to_u16(&clean);
+        let mut target_u16 = clean_u16.clone();
+        let applied_u16 = apply_dust_spots_u16(&mut target_u16, &spots);
+        assert_eq!(applied_u16, full_rect);
+        let (patch_u16, rect_u16) = render_dust_patch_from_source(&clean_u16, &spots, full_rect);
+        assert_eq!(rect_u16, full_rect);
+        let dirty_rendered_u16 = render_dirty_rects_u16(&clean_u16, &spots, &dirty_rects);
+        let mut expected_dirty_u16 = clean_u16.clone();
+        for y in 0..rect_u16.height {
+            for x in 0..rect_u16.width {
+                let pixel = quantize_unit_to_u16(patch_u16.get_pixel(x, y).0);
+                *expected_dirty_u16.get_pixel_mut(rect_u16.x + x, rect_u16.y + y) = Rgb(pixel);
+            }
+        }
+        assert_u16_images_close(
+            &dirty_rendered_u16,
+            &expected_dirty_u16,
+            1,
+            &format!("{mode:?} overlapping per-dirty u16 render"),
+        );
+        for y in 0..height {
+            for x in 0..width {
+                let expected = if x >= rect_u16.x
+                    && y >= rect_u16.y
+                    && x < rect_u16.x + rect_u16.width
+                    && y < rect_u16.y + rect_u16.height
+                {
+                    quantize_unit_to_u16(patch_u16.get_pixel(x - rect_u16.x, y - rect_u16.y).0)
+                } else {
+                    clean_u16.get_pixel(x, y).0
+                };
+                let actual = target_u16.get_pixel(x, y).0;
+                for channel in 0..3 {
+                    let difference = (actual[channel] as i32 - expected[channel] as i32).abs();
+                    assert!(
+                        difference <= 1,
+                        "{mode:?} u16 mismatch at ({x}, {y}) channel {channel}: actual={} expected={} diff={difference}",
+                        actual[channel],
+                        expected[channel]
+                    );
+                }
+            }
+        }
+
+        let mut stepwise_u16 = clean_u16.clone();
+        for spot in &spots {
+            apply_dust_spots_u16(&mut stepwise_u16, std::slice::from_ref(spot));
+        }
+        assert_eq!(
+            target_u16, stepwise_u16,
+            "{mode:?} sequential u16 apply must match one-by-one application"
+        );
+    }
+
+    #[test]
+    fn overlapping_clone_spots_match_full_render_and_stepwise_order() {
+        assert_overlapping_spots_match(DustSpotMode::Clone);
+    }
+
+    #[test]
+    fn overlapping_manual_heal_spots_match_full_render_and_stepwise_order() {
+        assert_overlapping_spots_match(DustSpotMode::Heal);
+    }
+
+    #[test]
+    fn manual_heal_repairs_dust_touching_every_image_edge_and_corner() {
+        let width = 48u32;
+        let height = 40u32;
+        let background = [0.45f32, 0.42, 0.38];
+        let clean = ImageBuffer::from_pixel(width, height, Rgb(background));
+        let radius_pixels = 5.0f32;
+        let radius = radius_pixels / height.min(width) as f32;
+        let cases: [([f32; 2], [f32; 2]); 12] = [
+            ([0.5, 0.0], [0.0, 0.25]),
+            ([0.5, 1.0], [0.0, -0.25]),
+            ([0.0, 0.5], [0.25, 0.0]),
+            ([1.0, 0.5], [-0.25, 0.0]),
+            ([0.0, 0.0], [0.25, 0.25]),
+            ([1.0, 0.0], [-0.25, 0.25]),
+            ([0.0, 1.0], [0.25, -0.25]),
+            ([1.0, 1.0], [-0.25, -0.25]),
+            ([(width - 1) as f32 / width as f32, 0.5], [-0.25, 0.0]),
+            ([0.5, (height - 1) as f32 / height as f32], [0.0, -0.25]),
+            (
+                [
+                    (width - 1) as f32 / width as f32,
+                    (height - 1) as f32 / height as f32,
+                ],
+                [-0.25, -0.25],
+            ),
+            ([0.0, (height - 1) as f32 / height as f32], [0.25, -0.25]),
+        ];
+        for (point, offset) in cases {
+            let mut dirty = clean.clone();
+            let center_x = point[0] * width as f32;
+            let center_y = point[1] * height as f32;
+            for y in 0..height {
+                for x in 0..width {
+                    let distance = (x as f32 + 0.5 - center_x).hypot(y as f32 + 0.5 - center_y);
+                    if distance <= radius_pixels * 0.8 {
+                        let pixel = dirty.get_pixel_mut(x, y);
+                        for channel in 0..3 {
+                            pixel[channel] *= 0.35;
+                        }
+                    }
+                }
+            }
+            let mut manual = spot(vec![point], radius);
+            manual.mode = DustSpotMode::Heal;
+            manual.feather = 0.4;
+            manual.opacity = 1.0;
+            manual.source_offset = offset;
+            let mut healed = dirty.clone();
+            let applied = apply_dust_spots_f32(&mut healed, std::slice::from_ref(&manual));
+            assert!(
+                !applied.is_empty(),
+                "no dirty rect for edge point {point:?}"
+            );
+            for y in 0..height {
+                for x in 0..width {
+                    let pixel = healed.get_pixel(x, y).0;
+                    assert!(
+                        pixel.iter().all(|channel| channel.is_finite()),
+                        "non-finite pixel at ({x}, {y}) for edge point {point:?}: {pixel:?}"
+                    );
+                    assert!(pixel
+                        .iter()
+                        .all(|channel| *channel >= -1.0 && *channel <= 4.0));
+                    let distance = (x as f32 + 0.5 - center_x).hypot(y as f32 + 0.5 - center_y);
+                    let on_image_edge = x == 0 || y == 0 || x + 1 == width || y + 1 == height;
+                    if distance <= radius_pixels * 0.8 || on_image_edge {
+                        for channel in 0..3 {
+                            let difference = (pixel[channel] - background[channel]).abs();
+                            assert!(
+                                difference < 0.02,
+                                "edge heal left an artifact at ({x}, {y}) for point {point:?}, offset {offset:?}: channel={channel} healed={} clean={}",
+                                pixel[channel],
+                                background[channel]
+                            );
+                        }
+                    }
+                }
+            }
+            let sample_x = (center_x.floor() as u32).min(width - 1);
+            let sample_y = (center_y.floor() as u32).min(height - 1);
+            assert!(
+                luma(dirty.get_pixel(sample_x, sample_y).0)
+                    < luma(clean.get_pixel(sample_x, sample_y).0) * 0.9,
+                "edge test setup did not darken ({sample_x}, {sample_y}) for point {point:?}"
+            );
+            assert!(
+                (luma(healed.get_pixel(sample_x, sample_y).0)
+                    - luma(clean.get_pixel(sample_x, sample_y).0))
+                .abs()
+                    < 0.02,
+                "edge dust pixel ({sample_x}, {sample_y}) remained unrepaired for point {point:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn independent_dirty_rects_clone_propagates_previous_repair_f32_and_u16() {
+        let width = 120u32;
+        let height = 80u32;
+        let background = 0.2f32;
+        let mut clean = ImageBuffer::from_pixel(width, height, Rgb([background; 3]));
+        for y in 38..43 {
+            for x in 58..63 {
+                clean.put_pixel(x, y, Rgb([0.8, 0.8, 0.8]));
+            }
+        }
+        let mut first = spot(vec![[0.2, 0.5]], 0.08);
+        first.id = "independent-clone-a".to_string();
+        first.mode = DustSpotMode::Clone;
+        first.feather = 0.0;
+        first.opacity = 1.0;
+        first.source_offset = [0.3, 0.0];
+        let mut second = spot(vec![[0.5, 0.5]], 0.08);
+        second.id = "independent-clone-b".to_string();
+        second.mode = DustSpotMode::Clone;
+        second.feather = 0.0;
+        second.opacity = 1.0;
+        second.source_offset = [-0.3, 0.0];
+        let spots = [first.clone(), second.clone()];
+
+        let dirty_rects = dust_spots_dirty_rects(width, height, &[], &spots);
+        assert_eq!(
+            dirty_rects.len(),
+            2,
+            "independent targets must keep two separate dirty rects"
+        );
+        let rect_a = dust_spot_affected_rect(width, height, &first);
+        let rect_b = dust_spot_affected_rect(width, height, &second);
+        assert_eq!(
+            rect_a,
+            spot_bounds_pixels(width, height, &first, [0.0, 0.0])
+        );
+        assert_eq!(
+            rect_b,
+            spot_bounds_pixels(width, height, &second, [0.0, 0.0])
+        );
+        assert!(!rect_a.intersects(rect_b));
+        assert!(dirty_rects.contains(&rect_a));
+        assert!(dirty_rects.contains(&rect_b));
+        assert!(rect_contains_pixel(rect_a, 24, 40));
+        assert!(!rect_contains_pixel(rect_a, 60, 40));
+        assert!(rect_contains_pixel(rect_b, 60, 40));
+        assert!(!rect_contains_pixel(rect_b, 24, 40));
+
+        let mut sequential = clean.clone();
+        apply_dust_spots_f32(&mut sequential, &spots);
+        assert!(
+            luma(sequential.get_pixel(24, 40).0) > 0.75,
+            "spot A must copy the bright source area"
+        );
+        assert!(
+            luma(sequential.get_pixel(60, 40).0) > 0.75,
+            "spot B must propagate spot A's repaired result"
+        );
+        let mut second_only = clean.clone();
+        apply_dust_spots_f32(&mut second_only, std::slice::from_ref(&second));
+        assert!(
+            (luma(second_only.get_pixel(60, 40).0) - background).abs() < 0.02,
+            "spot B alone must read the original dark A target"
+        );
+        let rendered = render_dirty_rects_f32(&clean, &spots, &dirty_rects);
+        assert_f32_images_close(
+            &rendered,
+            &sequential,
+            1.0e-5,
+            "independent dirty-rect clone f32",
+        );
+        assert!(
+            luma(rendered.get_pixel(60, 40).0) > 0.75,
+            "per-dirty clone render must propagate A into B"
+        );
+
+        let clean_u16 = image_to_u16(&clean);
+        let mut sequential_u16 = clean_u16.clone();
+        apply_dust_spots_u16(&mut sequential_u16, &spots);
+        let bright_u16 = (0.8f32 * 65535.0).round() as u16;
+        assert!(
+            (sequential_u16.get_pixel(60, 40)[0] as i32 - bright_u16 as i32).abs() <= 1,
+            "u16 sequential clone must propagate A's bright result into B"
+        );
+        let rendered_u16 = render_dirty_rects_u16(&clean_u16, &spots, &dirty_rects);
+        assert_u16_images_close(
+            &rendered_u16,
+            &sequential_u16,
+            1,
+            "independent dirty-rect clone u16",
+        );
+        assert!(
+            (rendered_u16.get_pixel(60, 40)[0] as i32 - bright_u16 as i32).abs() <= 1,
+            "u16 per-dirty clone render must propagate A into B"
+        );
+    }
+
+    #[test]
+    fn independent_dirty_rects_manual_heal_propagates_previous_repair_f32_and_u16() {
+        let width = 120u32;
+        let height = 80u32;
+        let background = 0.2f32;
+        let radius_pixels = 0.08f32 * height as f32;
+        let mut clean = ImageBuffer::from_pixel(width, height, Rgb([background; 3]));
+        for y in 0..height {
+            for x in 0..width {
+                let distance = (x as f32 + 0.5 - 60.0).hypot(y as f32 + 0.5 - 40.0);
+                if distance <= radius_pixels {
+                    let value = if (x + y) % 2 == 0 { 0.35 } else { 0.05 };
+                    clean.put_pixel(x, y, Rgb([value; 3]));
+                }
+            }
+        }
+        let mut first = spot(vec![[0.2, 0.5]], 0.08);
+        first.id = "independent-manual-a".to_string();
+        first.mode = DustSpotMode::Heal;
+        first.feather = 0.0;
+        first.opacity = 1.0;
+        first.source_offset = [0.3, 0.0];
+        let mut second = spot(vec![[0.5, 0.5]], 0.08);
+        second.id = "independent-manual-b".to_string();
+        second.mode = DustSpotMode::Heal;
+        second.feather = 0.0;
+        second.opacity = 1.0;
+        second.source_offset = [-0.3, 0.0];
+        let spots = [first.clone(), second.clone()];
+
+        let dirty_rects = dust_spots_dirty_rects(width, height, &[], &spots);
+        assert_eq!(
+            dirty_rects.len(),
+            2,
+            "independent manual-heal targets must keep two separate dirty rects"
+        );
+        let rect_a = dust_spot_affected_rect(width, height, &first);
+        let rect_b = dust_spot_affected_rect(width, height, &second);
+        assert_eq!(
+            rect_a,
+            spot_bounds_pixels(width, height, &first, [0.0, 0.0])
+        );
+        assert_eq!(
+            rect_b,
+            spot_bounds_pixels(width, height, &second, [0.0, 0.0])
+        );
+        assert!(!rect_a.intersects(rect_b));
+        assert!(rect_contains_pixel(rect_a, 24, 40));
+        assert!(!rect_contains_pixel(rect_a, 60, 40));
+        assert!(rect_contains_pixel(rect_b, 60, 40));
+        assert!(!rect_contains_pixel(rect_b, 24, 40));
+
+        let mut sequential = clean.clone();
+        apply_dust_spots_f32(&mut sequential, &spots);
+        let mut second_only = clean.clone();
+        apply_dust_spots_f32(&mut second_only, std::slice::from_ref(&second));
+        let sequential_center = luma(sequential.get_pixel(60, 40).0);
+        let second_only_center = luma(second_only.get_pixel(60, 40).0);
+        assert!(
+            (second_only_center - background).abs() < 0.02,
+            "manual heal B alone must sample the uniform original A target: {second_only_center}"
+        );
+        assert!(
+            (sequential_center - second_only_center).abs() > 0.1,
+            "manual heal B must propagate A's repaired texture: sequential={sequential_center} second_only={second_only_center}"
+        );
+        let rendered = render_dirty_rects_f32(&clean, &spots, &dirty_rects);
+        assert_f32_images_close(
+            &rendered,
+            &sequential,
+            1.0e-5,
+            "independent dirty-rect manual heal f32",
+        );
+        let rendered_center = luma(rendered.get_pixel(60, 40).0);
+        assert!(
+            (rendered_center - sequential_center).abs() <= 1.0e-5,
+            "per-dirty manual-heal render must propagate A into B: rendered={rendered_center} sequential={sequential_center}"
+        );
+
+        let clean_u16 = image_to_u16(&clean);
+        let mut sequential_u16 = clean_u16.clone();
+        apply_dust_spots_u16(&mut sequential_u16, &spots);
+        let mut second_only_u16 = clean_u16.clone();
+        apply_dust_spots_u16(&mut second_only_u16, std::slice::from_ref(&second));
+        let sequential_u16_center = sequential_u16.get_pixel(60, 40)[0];
+        let second_only_u16_center = second_only_u16.get_pixel(60, 40)[0];
+        assert!(
+            (sequential_u16_center as i32 - second_only_u16_center as i32).abs() > 9000,
+            "u16 manual heal B must propagate A's repaired texture: sequential={sequential_u16_center} second_only={second_only_u16_center}"
+        );
+        let rendered_u16 = render_dirty_rects_u16(&clean_u16, &spots, &dirty_rects);
+        assert_u16_images_close(
+            &rendered_u16,
+            &sequential_u16,
+            1,
+            "independent dirty-rect manual heal u16",
+        );
+        assert!(
+            (rendered_u16.get_pixel(60, 40)[0] as i32 - sequential_u16_center as i32).abs() <= 1,
+            "u16 per-dirty manual-heal render must propagate A into B"
+        );
+    }
+
+    #[test]
+    fn clone_overlapping_its_own_source_does_not_self_feedback() {
+        let width = 64u32;
+        let height = 48u32;
+        let clean = ImageBuffer::from_fn(width, height, |x, y| {
+            let value = 0.15 + x as f32 / width as f32 * 0.5 + y as f32 / height as f32 * 0.12;
+            Rgb([value * 1.1, value, value * 0.9])
+        });
+        let mut clone = spot(vec![[0.5, 0.5]], 0.16);
+        clone.mode = DustSpotMode::Clone;
+        clone.feather = 0.0;
+        clone.opacity = 1.0;
+        clone.source_offset = [-0.1, 0.0];
+        let spots = [clone.clone()];
+        let mut sequential = clean.clone();
+        let applied = apply_dust_spots_f32(&mut sequential, &spots);
+        assert!(!applied.is_empty());
+        let empty_rect = DustPixelRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        for x in 28..37u32 {
+            let source_x = x as f32 + clone.source_offset[0] * width as f32;
+            let expected =
+                sample_bilinear_patch_or_clean(&clean, empty_rect, &clean, [0, 0], source_x, 24.0);
+            let actual = sequential.get_pixel(x, 24).0;
+            for channel in 0..3 {
+                assert!(
+                    (actual[channel] - expected[channel]).abs() <= 1.0e-5,
+                    "self-overlapping clone fed back its own scan at ({x}, 24) channel {channel}: actual={} expected={}",
+                    actual[channel],
+                    expected[channel]
+                );
+            }
+        }
+        let dirty_rects = dust_spots_dirty_rects(width, height, &[], &spots);
+        assert_eq!(dirty_rects.len(), 1);
+        let rendered = render_dirty_rects_f32(&clean, &spots, &dirty_rects);
+        assert_f32_images_close(&rendered, &sequential, 1.0e-5, "self-overlapping clone f32");
+
+        let clean_u16 = image_to_u16(&clean);
+        let mut sequential_u16 = clean_u16.clone();
+        apply_dust_spots_u16(&mut sequential_u16, &spots);
+        let source_x = 32.0 + clone.source_offset[0] * width as f32;
+        let expected =
+            sample_bilinear_patch_or_clean(&clean, empty_rect, &clean, [0, 0], source_x, 24.0);
+        let expected_u16 = quantize_unit_to_u16(expected);
+        let actual_u16 = sequential_u16.get_pixel(32, 24).0;
+        for channel in 0..3 {
+            assert!(
+                (actual_u16[channel] as i32 - expected_u16[channel] as i32).abs() <= 1,
+                "u16 self-overlapping clone fed back its scan at (32, 24) channel {channel}: actual={} expected={}",
+                actual_u16[channel],
+                expected_u16[channel]
+            );
+        }
+    }
+
+    #[test]
+    fn edited_previous_clone_opacity_invalidates_dependent_later_clone_f32_and_u16() {
+        let (clean, first, second) = clone_dependency_scene();
+        let mut edited = first.clone();
+        edited.opacity = 0.4;
+        let previous = [first, second.clone()];
+        let next = [edited, second.clone()];
+        let rect_a = dust_spot_affected_rect(clean.width(), clean.height(), &next[0]);
+        let rect_b = dust_spot_affected_rect(clean.width(), clean.height(), &second);
+        assert!(!rect_a.intersects(rect_b));
+
+        let mut previous_full = clean.clone();
+        apply_dust_spots_f32(&mut previous_full, &previous);
+        let mut next_full = clean.clone();
+        apply_dust_spots_f32(&mut next_full, &next);
+        let previous_center = luma(previous_full.get_pixel(60, 40).0);
+        let next_center = luma(next_full.get_pixel(60, 40).0);
+        assert!(
+            (previous_center - next_center).abs() > 0.2,
+            "editing A opacity must change B: previous={previous_center} next={next_center}"
+        );
+        assert!(
+            (next_center - 0.44).abs() < 0.02,
+            "B must pick up A's 0.4-opacity clone result: next={next_center}"
+        );
+
+        let dirty_f32 = assert_dirty_update_matches_full_f32(
+            &clean,
+            &previous,
+            &next,
+            "edited clone opacity f32",
+        );
+        assert_eq!(dirty_f32.len(), 2, "dirty={dirty_f32:?}");
+        assert!(dirty_f32.contains(&rect_a));
+        assert!(dirty_f32.contains(&rect_b));
+
+        let clean_u16 = image_to_u16(&clean);
+        let dirty_u16 = assert_dirty_update_matches_full_u16(
+            &clean_u16,
+            &previous,
+            &next,
+            "edited clone opacity u16",
+        );
+        assert_eq!(dirty_u16.len(), 2, "dirty={dirty_u16:?}");
+        assert!(dirty_u16.contains(&rect_a));
+        assert!(dirty_u16.contains(&rect_b));
+        let mut full_u16 = clean_u16.clone();
+        apply_dust_spots_u16(&mut full_u16, &next);
+        let expected_center = quantize_unit_to_u16([0.44; 3]);
+        let actual_center = full_u16.get_pixel(60, 40).0;
+        for channel in 0..3 {
+            assert!(
+                (actual_center[channel] as i32 - expected_center[channel] as i32).abs() <= 1,
+                "u16 B center did not follow A opacity edit: actual={} expected={}",
+                actual_center[channel],
+                expected_center[channel]
+            );
+        }
+    }
+
+    #[test]
+    fn deleted_or_restored_previous_clone_invalidates_dependent_later_clone_f32_and_u16() {
+        let (clean, first, second) = clone_dependency_scene();
+        let rect_a = dust_spot_affected_rect(clean.width(), clean.height(), &first);
+        let rect_b = dust_spot_affected_rect(clean.width(), clean.height(), &second);
+        assert!(!rect_a.intersects(rect_b));
+
+        let previous = [first.clone(), second.clone()];
+        let next = [second.clone()];
+        let mut previous_full = clean.clone();
+        apply_dust_spots_f32(&mut previous_full, &previous);
+        let mut next_full = clean.clone();
+        apply_dust_spots_f32(&mut next_full, &next);
+        assert!(
+            (luma(previous_full.get_pixel(60, 40).0) - luma(next_full.get_pixel(60, 40).0)).abs()
+                > 0.4,
+            "deleting A must change B's clone source"
+        );
+        assert!(
+            (luma(next_full.get_pixel(60, 40).0) - 0.2).abs() < 0.02,
+            "without A, B must read the original dark A target"
+        );
+
+        let dirty_f32 =
+            assert_dirty_update_matches_full_f32(&clean, &previous, &next, "deleted clone f32");
+        assert_eq!(dirty_f32.len(), 2, "dirty={dirty_f32:?}");
+        assert!(dirty_f32.contains(&rect_a));
+        assert!(dirty_f32.contains(&rect_b));
+
+        let clean_u16 = image_to_u16(&clean);
+        let dirty_u16 =
+            assert_dirty_update_matches_full_u16(&clean_u16, &previous, &next, "deleted clone u16");
+        assert_eq!(dirty_u16.len(), 2, "dirty={dirty_u16:?}");
+        assert!(dirty_u16.contains(&rect_a));
+        assert!(dirty_u16.contains(&rect_b));
+
+        // Undo the deletion: A is inserted back before B.
+        let undone_previous = [second.clone()];
+        let undone_next = [first.clone(), second.clone()];
+        let undo_dirty_f32 = assert_dirty_update_matches_full_f32(
+            &clean,
+            &undone_previous,
+            &undone_next,
+            "restored clone f32",
+        );
+        assert_eq!(undo_dirty_f32.len(), 2, "dirty={undo_dirty_f32:?}");
+        assert!(undo_dirty_f32.contains(&rect_a));
+        assert!(undo_dirty_f32.contains(&rect_b));
+        let undo_dirty_u16 = assert_dirty_update_matches_full_u16(
+            &clean_u16,
+            &undone_previous,
+            &undone_next,
+            "restored clone u16",
+        );
+        assert_eq!(undo_dirty_u16.len(), 2, "dirty={undo_dirty_u16:?}");
+        assert!(undo_dirty_u16.contains(&rect_a));
+        assert!(undo_dirty_u16.contains(&rect_b));
+    }
+
+    #[test]
+    fn edited_previous_manual_heal_invalidates_dependent_later_manual_heal() {
+        let width = 120u32;
+        let height = 80u32;
+        let background = 0.2f32;
+        let radius_pixels = 0.08f32 * height as f32;
+        let mut clean = ImageBuffer::from_pixel(width, height, Rgb([background; 3]));
+        for y in 0..height {
+            for x in 0..width {
+                let distance = (x as f32 + 0.5 - 60.0).hypot(y as f32 + 0.5 - 40.0);
+                if distance <= radius_pixels {
+                    let value = if (x + y) % 2 == 0 { 0.35 } else { 0.05 };
+                    clean.put_pixel(x, y, Rgb([value; 3]));
+                }
+            }
+        }
+        let mut first = spot(vec![[0.2, 0.5]], 0.08);
+        first.id = "manual-dependency-a".to_string();
+        first.mode = DustSpotMode::Heal;
+        first.feather = 0.0;
+        first.opacity = 1.0;
+        first.source_offset = [0.3, 0.0];
+        let mut second = spot(vec![[0.5, 0.5]], 0.08);
+        second.id = "manual-dependency-b".to_string();
+        second.mode = DustSpotMode::Heal;
+        second.feather = 0.0;
+        second.opacity = 1.0;
+        second.source_offset = [-0.3, 0.0];
+        let previous = [first.clone(), second.clone()];
+        let mut edited = first.clone();
+        edited.opacity = 0.4;
+        let next = [edited, second.clone()];
+        let rect_a = dust_spot_affected_rect(width, height, &first);
+        let rect_b = dust_spot_affected_rect(width, height, &second);
+        assert!(!rect_a.intersects(rect_b));
+
+        let mut previous_full = clean.clone();
+        apply_dust_spots_f32(&mut previous_full, &previous);
+        let mut next_full = clean.clone();
+        apply_dust_spots_f32(&mut next_full, &next);
+        let previous_center = luma(previous_full.get_pixel(60, 40).0);
+        let next_center = luma(next_full.get_pixel(60, 40).0);
+        assert!(
+            (previous_center - next_center).abs() > 0.02,
+            "editing A must change B through the manual-heal source: previous={previous_center} next={next_center}"
+        );
+
+        let dirty_f32 = assert_dirty_update_matches_full_f32(
+            &clean,
+            &previous,
+            &next,
+            "edited manual heal f32",
+        );
+        assert_eq!(dirty_f32.len(), 2, "dirty={dirty_f32:?}");
+        assert!(dirty_f32.contains(&rect_a));
+        assert!(dirty_f32.contains(&rect_b));
+
+        let clean_u16 = image_to_u16(&clean);
+        let dirty_u16 = assert_dirty_update_matches_full_u16(
+            &clean_u16,
+            &previous,
+            &next,
+            "edited manual heal u16",
+        );
+        assert_eq!(dirty_u16.len(), 2, "dirty={dirty_u16:?}");
+        assert!(dirty_u16.contains(&rect_a));
+        assert!(dirty_u16.contains(&rect_b));
+    }
+
+    #[test]
+    fn edited_previous_content_aware_heal_invalidates_roi_dependent_later_heal() {
+        let width = 180u32;
+        let height = 120u32;
+        let clean = textured_image(width, height);
+        let mut first = spot(vec![[52.0 / width as f32, 0.5]], 0.05);
+        first.id = "content-aware-dependency-a".to_string();
+        first.mode = DustSpotMode::Heal;
+        first.feather = 0.6;
+        first.opacity = 1.0;
+        first.source_offset = [0.0, 0.0];
+        let mut second = spot(vec![[100.0 / width as f32, 0.5]], 0.05);
+        second.id = "content-aware-dependency-b".to_string();
+        second.mode = DustSpotMode::Heal;
+        second.feather = 0.6;
+        second.opacity = 1.0;
+        second.source_offset = [0.0, 0.0];
+        let previous = [first.clone(), second.clone()];
+        let mut edited = first.clone();
+        edited.opacity = 0.4;
+        let next = [edited, second.clone()];
+        let rect_a = dust_spot_affected_rect(width, height, &first);
+        let rect_b = dust_spot_affected_rect(width, height, &second);
+        assert!(
+            !rect_a.intersects(rect_b),
+            "the two targets must stay disjoint so only the ROI dependency can include B"
+        );
+
+        let dirty_f32 = assert_dirty_update_matches_full_f32(
+            &clean,
+            &previous,
+            &next,
+            "edited content-aware heal f32",
+        );
+        assert_eq!(dirty_f32.len(), 2, "dirty={dirty_f32:?}");
+        assert!(dirty_f32.contains(&rect_a));
+        assert!(dirty_f32.contains(&rect_b));
+
+        let clean_u16 = image_to_u16(&clean);
+        let dirty_u16 = assert_dirty_update_matches_full_u16(
+            &clean_u16,
+            &previous,
+            &next,
+            "edited content-aware heal u16",
+        );
+        assert_eq!(dirty_u16.len(), 2, "dirty={dirty_u16:?}");
+        assert!(dirty_u16.contains(&rect_a));
+        assert!(dirty_u16.contains(&rect_b));
+    }
+
+    #[test]
+    fn chained_clone_dependencies_propagate_across_edits_and_deletions() {
+        let width = 160u32;
+        let height = 80u32;
+        let clean = textured_image(width, height);
+        let make_clone = |id: &str, x: f32, source_offset: [f32; 2]| {
+            let mut value = spot(vec![[x / width as f32, 0.5]], 0.08);
+            value.id = id.to_string();
+            value.mode = DustSpotMode::Clone;
+            value.feather = 0.0;
+            value.opacity = 1.0;
+            value.source_offset = source_offset;
+            value
+        };
+        let first = make_clone("chain-a", 20.0, [0.2, 0.0]);
+        let second = make_clone("chain-b", 60.0, [-0.25, 0.0]);
+        let third = make_clone("chain-c", 100.0, [-0.25, 0.0]);
+        let rect_a = dust_spot_affected_rect(width, height, &first);
+        let rect_b = dust_spot_affected_rect(width, height, &second);
+        let rect_c = dust_spot_affected_rect(width, height, &third);
+        assert!(!rect_a.intersects(rect_b));
+        assert!(!rect_b.intersects(rect_c));
+        assert!(!rect_a.intersects(rect_c));
+
+        let previous = [first.clone(), second.clone(), third.clone()];
+        let mut edited = first.clone();
+        edited.opacity = 0.4;
+        let next = [edited, second.clone(), third.clone()];
+        let mut previous_full = clean.clone();
+        apply_dust_spots_f32(&mut previous_full, &previous);
+        let mut next_full = clean.clone();
+        apply_dust_spots_f32(&mut next_full, &next);
+        for (name, rect) in [("A", rect_a), ("B", rect_b), ("C", rect_c)] {
+            assert!(
+                region_max_difference(&previous_full, &next_full, rect) > 1.0e-4,
+                "editing A must propagate to {name}"
+            );
+        }
+        let dirty_f32 = assert_dirty_update_matches_full_f32(
+            &clean,
+            &previous,
+            &next,
+            "edited clone chain f32",
+        );
+        assert_eq!(dirty_f32.len(), 3, "dirty={dirty_f32:?}");
+        assert!(dirty_f32.contains(&rect_a));
+        assert!(dirty_f32.contains(&rect_b));
+        assert!(dirty_f32.contains(&rect_c));
+        let clean_u16 = image_to_u16(&clean);
+        let dirty_u16 = assert_dirty_update_matches_full_u16(
+            &clean_u16,
+            &previous,
+            &next,
+            "edited clone chain u16",
+        );
+        assert_eq!(dirty_u16.len(), 3, "dirty={dirty_u16:?}");
+        assert!(dirty_u16.contains(&rect_a));
+        assert!(dirty_u16.contains(&rect_b));
+        assert!(dirty_u16.contains(&rect_c));
+
+        // Deleting A shifts B to next[0]; B and then C must still propagate.
+        let deleted_next = [second.clone(), third.clone()];
+        let mut deleted_full = clean.clone();
+        apply_dust_spots_f32(&mut deleted_full, &deleted_next);
+        for (name, rect) in [("B", rect_b), ("C", rect_c)] {
+            assert!(
+                region_max_difference(&previous_full, &deleted_full, rect) > 1.0e-4,
+                "deleting A must change {name}"
+            );
+        }
+        let dirty_deleted_f32 = assert_dirty_update_matches_full_f32(
+            &clean,
+            &previous,
+            &deleted_next,
+            "deleted clone chain f32",
+        );
+        assert_eq!(dirty_deleted_f32.len(), 3, "dirty={dirty_deleted_f32:?}");
+        assert!(dirty_deleted_f32.contains(&rect_a));
+        assert!(dirty_deleted_f32.contains(&rect_b));
+        assert!(dirty_deleted_f32.contains(&rect_c));
+        let dirty_deleted_u16 = assert_dirty_update_matches_full_u16(
+            &clean_u16,
+            &previous,
+            &deleted_next,
+            "deleted clone chain u16",
+        );
+        assert_eq!(dirty_deleted_u16.len(), 3, "dirty={dirty_deleted_u16:?}");
+        assert!(dirty_deleted_u16.contains(&rect_a));
+        assert!(dirty_deleted_u16.contains(&rect_b));
+        assert!(dirty_deleted_u16.contains(&rect_c));
+    }
+
+    #[test]
+    fn dirty_rects_stay_target_only_and_skip_unrelated_spots() {
+        let width = 200u32;
+        let height = 120u32;
+        let clean = textured_image(width, height);
+        let mut first = spot(vec![[0.15, 0.2]], 0.05);
+        first.id = "dirty-scope-a".to_string();
+        first.mode = DustSpotMode::Clone;
+        first.feather = 0.3;
+        first.opacity = 1.0;
+        first.source_offset = [0.1, 0.0];
+        let mut second = spot(vec![[0.8, 0.8]], 0.05);
+        second.id = "dirty-scope-unrelated".to_string();
+        second.mode = DustSpotMode::Clone;
+        second.feather = 0.3;
+        second.opacity = 1.0;
+        second.source_offset = [0.05, 0.05];
+        let previous = [first.clone(), second.clone()];
+        let mut edited = first.clone();
+        edited.opacity = 0.4;
+        let next = [edited.clone(), second.clone()];
+        let rect_a = dust_spot_affected_rect(width, height, &edited);
+        let rect_u = dust_spot_affected_rect(width, height, &second);
+        assert!(!rect_a.intersects(rect_u));
+        let dirty = dust_spots_dirty_rects(width, height, &previous, &next);
+        assert_eq!(dirty, vec![rect_a], "unrelated spot must not be dirtied");
+        assert_eq!(
+            dirty[0].width as u64 * dirty[0].height as u64,
+            rect_a.width as u64 * rect_a.height as u64,
+            "dirty rect must stay the target rect without expanding to source regions"
+        );
+        assert_f32_images_close(
+            &{
+                let mut incremental = clean.clone();
+                apply_dust_spots_f32(&mut incremental, &previous);
+                apply_dust_spots_f32_region(&mut incremental, &clean, &next, dirty[0]);
+                incremental
+            },
+            &{
+                let mut full = clean.clone();
+                apply_dust_spots_f32(&mut full, &next);
+                full
+            },
+            1.0e-5,
+            "unrelated spot scope",
         );
     }
 }

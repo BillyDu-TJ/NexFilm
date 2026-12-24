@@ -116,6 +116,29 @@ assert.ok(
     lineWidths.every(width => width <= 1.5),
     `dust overlay line widths must stay 1-1.5 CSS px: ${lineWidths.join(', ')}`
 );
+const crosshairStart = main.indexOf('function drawDustSourceCrosshair(');
+const crosshairEnd = main.indexOf('function drawDustEllipse(', crosshairStart);
+const crosshairSource = main.slice(crosshairStart, crosshairEnd);
+assert.ok(
+    crosshairStart >= 0
+    && crosshairEnd > crosshairStart
+    && crosshairSource.includes('ctx.lineWidth = 1;')
+    && crosshairSource.includes('ctx.moveTo(point[0] - 5, point[1]);')
+    && crosshairSource.includes('ctx.lineTo(point[0] + 5, point[1]);')
+    && crosshairSource.includes('ctx.moveTo(point[0], point[1] - 5);')
+    && crosshairSource.includes('ctx.lineTo(point[0], point[1] + 5);'),
+    'source markers must be drawn as 1px screen-space crosshairs'
+);
+assert.ok(
+    drawSource.includes("dustMode === 'clone'")
+    && drawSource.includes('!dustPendingSourceOffset')
+    && drawSource.includes('Array.isArray(dustStickyCloneOffset)')
+    && drawSource.includes('dustPointer[0] + dustStickyCloneOffset[0]')
+    && drawSource.includes('dustPointer[1] + dustStickyCloneOffset[1]')
+    && drawSource.includes('Number.isFinite(value) && value >= 0 && value <= 1')
+    && drawSource.includes('drawDustSourceCrosshair(sourceUv, 0.48)'),
+    'Clone mode must preview the sticky source crosshair only inside the unit UV range'
+);
 
 assert.ok(
     main.includes('const DUST_REFERENCE_SHORT_EDGE = 2048;')

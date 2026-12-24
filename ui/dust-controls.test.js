@@ -64,6 +64,17 @@ assert.ok(
     && switchViewSource.includes('setDustMode(false)'),
     'leaving Develop must exit Dust mode'
 );
+const doubleClickStart = main.indexOf("previewViewport.addEventListener('dblclick'");
+const doubleClickEnd = main.indexOf('\n});', doubleClickStart);
+const doubleClickSource = main.slice(doubleClickStart, doubleClickEnd);
+assert.ok(
+    doubleClickStart >= 0
+    && doubleClickEnd > doubleClickStart
+    && doubleClickSource.includes(
+        'if (!activeId || isCropMode || isPerspectiveMode || isDustMode) return;'
+    ),
+    'Dust mode must suppress double-click reset of the develop view transform'
+);
 const availabilityStart = main.indexOf('function dustInteractionReady(');
 const availabilityEnd = main.indexOf('function setDustMode(', availabilityStart);
 const availabilitySource = main.slice(availabilityStart, availabilityEnd);
@@ -105,6 +116,154 @@ assert.ok(
     && finishSource.indexOf('pushUndoState();')
         < finishSource.indexOf('currentDustSpots = [...currentDustSpots, spot];'),
     'fast consecutive Clone strokes must serialize before capturing the next undo snapshot'
+);
+assert.ok(main.includes('let dustStickyCloneOffset = null;'), 'sticky Clone offset state is missing');
+const mouseDownStart = main.indexOf('function handleDustMouseDown(');
+const mouseDownEnd = main.indexOf('function handleDustMouseMove(', mouseDownStart);
+const mouseDownSource = main.slice(mouseDownStart, mouseDownEnd);
+assert.ok(
+    mouseDownStart >= 0 && mouseDownEnd > mouseDownStart
+    && /dustPendingSourceOffset = sourceUv;\s*if \(dustMode === 'clone'\) dustStickyCloneOffset = null;/
+        .test(mouseDownSource),
+    'Alt+Click in Clone mode must replace the previous sticky source point'
+);
+assert.ok(
+    /const pendingSourceOffset = dustPendingSourceOffset;\s*dustPendingSourceOffset = null;/
+        .test(mouseDownSource),
+    'a stroke must consume a pending Alt+Click source exactly once'
+);
+assert.ok(
+    /const stickyOffset = dustMode === 'clone'\s*&& !pendingSourceOffset\s*&& Array\.isArray\(dustStickyCloneOffset\)\s*\? dustStickyCloneOffset\s*: null;/
+        .test(mouseDownSource)
+    && mouseDownSource.includes('sourceOffset: pendingSourceOffset,')
+    && mouseDownSource.includes('stickyOffset,'),
+    'Clone strokes must carry either a pending source or the inherited sticky offset'
+);
+assert.ok(
+    finishSource.includes('hasPendingSourceOffset')
+    && finishSource.includes('hasStickyOffset')
+    && finishSource.includes('painting.sourceOffset[0] - points[0][0]')
+    && finishSource.includes('painting.sourceOffset[1] - points[0][1]')
+    && finishSource.includes('painting.stickyOffset[0]')
+    && finishSource.includes('painting.stickyOffset[1]'),
+    'Clone completion must convert an explicit source to an offset and reuse a sticky offset'
+);
+assert.ok(
+    /if \(dustMode === 'clone'\s*&& !hasPendingSourceOffset\s*&& !hasStickyOffset\) \{\s*suggested = await suggestDustSource\(spot\);/
+        .test(finishSource),
+    'Clone must request an automatic source only when it has neither an explicit nor sticky source'
+);
+const stickySaveIndex = finishSource.indexOf(
+    'dustStickyCloneOffset = [spot.source_offset[0], spot.source_offset[1]];'
+);
+const finalValidityGuardIndex = finishSource.lastIndexOf(
+    'painting.gestureRevision !== dustGestureRevision'
+);
+assert.ok(
+    /if \(dustMode === 'clone' && hasPendingSourceOffset\) \{\s*dustStickyCloneOffset = \[spot\.source_offset\[0\], spot\.source_offset\[1\]\];\s*\}/
+        .test(finishSource)
+    && stickySaveIndex > finalValidityGuardIndex
+    && finalValidityGuardIndex > finishSource.indexOf('await painting.gestureOrder.previous'),
+    'only a still-valid explicit Clone source may lock the sticky offset'
+);
+const cancelStart = main.indexOf('function cancelDustGesture()');
+const cancelEnd = main.indexOf('function handleDustMouseDown(', cancelStart);
+const cancelSource = main.slice(cancelStart, cancelEnd);
+assert.ok(
+    cancelStart >= 0 && cancelEnd > cancelStart
+    && cancelSource.includes('dustStickyCloneOffset = null;'),
+    'cancelDustGesture must clear the sticky Clone offset'
+);
+const setModeStart = main.indexOf('function setDustMode(enabled)');
+const setModeEnd = main.indexOf('function syncDustOverlayCursorClasses(', setModeStart);
+const setModeSource = main.slice(setModeStart, setModeEnd);
+assert.ok(
+    setModeStart >= 0 && setModeEnd > setModeStart
+    && setModeSource.includes('dustStickyCloneOffset = null;'),
+    'setDustMode(false) must clear the sticky Clone offset'
+);
+const healStart = main.indexOf("btnDustHeal?.addEventListener('click'");
+const healEnd = main.indexOf("btnDustClone?.addEventListener", healStart);
+const healSource = main.slice(healStart, healEnd);
+assert.ok(
+    healStart >= 0 && healEnd > healStart
+    && healSource.includes('dustStickyCloneOffset = null;'),
+    'switching back to Heal must clear the sticky Clone offset'
+);
+const syncCursorStart = main.indexOf('function syncDustOverlayCursorClasses(');
+const syncCursorEnd = main.indexOf('function decodeBase64Bytes(', syncCursorStart);
+const syncCursorSource = main.slice(syncCursorStart, syncCursorEnd);
+assert.ok(
+    syncCursorStart >= 0 && syncCursorEnd > syncCursorStart
+    && syncCursorSource.includes('Boolean(isDustMode && (isPanning || space))')
+    && syncCursorSource.includes("dustOverlay.classList.toggle('is-panning', panning)")
+    && syncCursorSource.includes('Boolean(isDustMode && !isPanning && !space && alt)')
+    && syncCursorSource.includes("dustOverlay.classList.toggle(\n        'is-source-picker'"),
+    'dust cursor helper must let panning override Alt source picking'
+);
+const moveStart = main.indexOf('function handleDustMouseMove(');
+const moveEnd = main.indexOf('async function finishDustGesture(', moveStart);
+const moveSource = main.slice(moveStart, moveEnd);
+assert.ok(
+    moveStart >= 0 && moveEnd > moveStart
+    && moveSource.includes('syncDustOverlayCursorClasses({')
+    && moveSource.includes('alt: Boolean(event.altKey),')
+    && moveSource.includes('space: isSpacePressed,'),
+    'mouse movement must synchronize the dust cursor with the live Space and Alt states'
+);
+const spaceIfIndex = main.indexOf("if (e.code !== 'Space') return;");
+const spaceListenersStart = main.lastIndexOf("window.addEventListener('keydown'", spaceIfIndex);
+const spaceListenersEnd = main.indexOf(
+    "previewViewport.addEventListener('mousedown'",
+    spaceListenersStart
+);
+const spaceListenersSource = main.slice(spaceListenersStart, spaceListenersEnd);
+assert.ok(
+    spaceIfIndex >= 0
+    && spaceListenersStart >= 0
+    && spaceListenersEnd > spaceListenersStart
+    && /isSpacePressed = true;\s*syncDustOverlayCursorClasses\(\{ space: true, alt: Boolean\(e\.altKey\) \}\)/
+        .test(spaceListenersSource)
+    && /if \(e\.code === 'Space'\) \{\s*isSpacePressed = false;\s*syncDustOverlayCursorClasses\(\{ space: false, alt: Boolean\(e\.altKey\) \}\);\s*\}/
+        .test(spaceListenersSource)
+    && /window\.addEventListener\('blur', \(\) => \{\s*isSpacePressed = false;\s*isPanning = false;\s*syncDustOverlayCursorClasses\(\{ space: false, alt: false \}\);\s*\}\);/
+        .test(spaceListenersSource),
+    'Space keydown, keyup and window blur must synchronize both dust cursor classes'
+);
+const dustKeyIfIndex = main.indexOf(
+    "if (currentView !== 'develop' || hasActiveModalOverlay()) return;"
+);
+const dustKeysStart = main.lastIndexOf("window.addEventListener('keydown'", dustKeyIfIndex);
+const dustKeysEnd = main.indexOf(
+    '// WebGL Render Pipeline & Visualization',
+    dustKeysStart
+);
+const dustKeysSource = main.slice(dustKeysStart, dustKeysEnd);
+const dustKeyupStart = dustKeysSource.indexOf("window.addEventListener('keyup', event => {");
+const dustKeydownSource = dustKeysSource.slice(0, dustKeyupStart);
+assert.ok(
+    dustKeyIfIndex >= 0
+    && dustKeysStart >= 0
+    && dustKeysEnd > dustKeysStart
+    && dustKeyupStart > 0
+    && /if \(event\.key === 'Alt'\) \{\s*syncDustOverlayCursorClasses\(\{ alt: true \}\);\s*return;\s*\}/
+        .test(dustKeydownSource)
+    && /if \(!isDustMode\) return;\s*if \(event\.key === 'Alt'\)/.test(dustKeydownSource)
+    && /window\.addEventListener\('keyup', event => \{\s*if \(event\.key !== 'Alt' \|\| !isDustMode\) return;\s*syncDustOverlayCursorClasses\(\{ alt: false \}\);\s*\}\);/
+        .test(dustKeysSource.slice(dustKeyupStart)),
+    'Alt keydown and keyup must synchronize the source-picker cursor only in Dust mode'
+);
+const i18nChangeStart = main.indexOf('i18n.onChange(() => {');
+const i18nChangeEnd = main.indexOf('\n    });', i18nChangeStart);
+const i18nChangeSource = main.slice(i18nChangeStart, i18nChangeEnd);
+assert.ok(
+    i18nChangeStart >= 0
+    && i18nChangeEnd > i18nChangeStart
+    && i18nChangeSource.includes('i18n.apply();')
+    && i18nChangeSource.includes('updateDustModeAvailability();')
+    && i18nChangeSource.indexOf('i18n.apply();')
+        < i18nChangeSource.indexOf('updateDustModeAvailability();'),
+    'language changes must refresh the Dust button availability label after applying translations'
 );
 
 const enqueueStart = main.indexOf('function enqueueDustCommit(');

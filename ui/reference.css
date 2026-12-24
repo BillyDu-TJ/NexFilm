@@ -1101,6 +1101,11 @@ body[data-theme="dark"] .crop-tools > #btn-reset-crop {
     color: var(--ui-brand) !important;
 }
 
+.toolbar-btn:disabled {
+    opacity: .42 !important;
+    cursor: not-allowed !important;
+}
+
 .toolbar-icon {
     color: var(--ui-brand) !important;
     stroke: var(--ui-brand) !important;
@@ -1351,6 +1356,23 @@ body[data-theme="dark"] #zoom-hud {
     #btn-recalibrate .toolbar-icon,
     #btn-perspective-mode .toolbar-icon {
         display: block !important;
+    }
+
+    #view-develop .transform-tools {
+        gap: 4px !important;
+    }
+
+    #view-develop .crop-tools {
+        margin-right: 2px !important;
+    }
+
+    #view-develop .crop-tools > .toolbar-btn {
+        min-width: 0 !important;
+        padding-inline: 6px !important;
+    }
+
+    #view-develop .w-px {
+        margin-inline: 1px !important;
     }
 }
 
@@ -3302,4 +3324,67 @@ body[data-theme] #view-develop > #develop-inspector {
     letter-spacing: .12em;
     text-transform: uppercase;
     color: var(--ui-muted);
+}
+
+/* Keep the labelled transform toolbar inside the Develop workspace on
+ * default-sized windows, before icon-only mode takes over at 1100px. */
+@media (min-width: 1101px) and (max-width: 1500px) {
+    #view-develop > div:first-child > div:first-child {
+        padding-inline: clamp(8px, .9vw, 12px) !important;
+        gap: 4px !important;
+    }
+
+    #view-develop .transform-tools {
+        gap: 5px !important;
+    }
+
+    #view-develop .toolbar-btn {
+        padding-inline: 5px !important;
+        font-size: 11px !important;
+    }
+
+    #view-develop .crop-tools {
+        margin-right: 2px !important;
+    }
+
+    #view-develop .crop-tools > .toolbar-btn {
+        min-width: 0 !important;
+        padding-inline: 8px !important;
+    }
+
+    #view-develop .w-px {
+        margin-inline: 1px !important;
+    }
+}
+
+/* Let the icon-only toolbar wrap once the workspace becomes too narrow for a
+ * single row, so the Dust entry never spills past the toolbar bounds. */
+@media (max-width: 600px) {
+    #view-develop > div:first-child > div:first-child {
+        padding-inline: 6px !important;
+        flex-wrap: wrap !important;
+        gap: 1px !important;
+    }
+
+    #view-develop .transform-tools {
+        gap: 1px !important;
+    }
+
+    #view-develop .toolbar-btn {
+        width: 22px !important;
+        padding: 0 !important;
+    }
+
+    #view-develop .crop-tools {
+        margin-right: 0 !important;
+    }
+
+    #view-develop .crop-tools > .toolbar-btn {
+        width: 22px !important;
+        padding-inline: 0 !important;
+    }
+
+    #view-develop .w-px {
+        margin-inline: 0 !important;
+    }
 }
