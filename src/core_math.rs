@@ -207,6 +207,318 @@ pub fn rolloff_prophoto_display_rgb(rgb: [f32; 3]) -> [f32; 3] {
     )
 }
 
+pub const IDENTITY_MATRIX_3X3: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+#[inline]
+pub fn apply_matrix_3x3(rgb: [f32; 3], matrix: [f32; 9]) -> [f32; 3] {
+    [
+        matrix[0] * rgb[0] + matrix[1] * rgb[1] + matrix[2] * rgb[2],
+        matrix[3] * rgb[0] + matrix[4] * rgb[1] + matrix[5] * rgb[2],
+        matrix[6] * rgb[0] + matrix[7] * rgb[1] + matrix[8] * rgb[2],
+    ]
+}
+
+#[inline]
+pub fn is_valid_display_matrix(matrix: [f32; 9]) -> bool {
+    if !matrix.iter().all(|value| value.is_finite()) {
+        return false;
+    }
+    let m = matrix.map(f64::from);
+    let determinant = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
+        + m[2] * (m[3] * m[7] - m[4] * m[6]);
+    determinant.abs() > 1e-4
+}
+
+#[inline]
+pub fn is_valid_unmix_matrix(matrix: [f32; 9]) -> bool {
+    if !matrix.iter().all(|value| value.is_finite()) {
+        return false;
+    }
+    for row in 0..3 {
+        let mut row_sum = 0.0_f64;
+        for column in 0..3 {
+            let value = matrix[row * 3 + column] as f64;
+            if !(0.0..=1.0).contains(&value) {
+                return false;
+            }
+            row_sum += value;
+        }
+        if (row_sum - 1.0).abs() > 1e-3 {
+            return false;
+        }
+    }
+    [0, 4, 8]
+        .into_iter()
+        .all(|index| matrix[index] as f64 >= 0.5)
+}
+
+fn linear_quantile_sorted(sorted: &[f64], quantile: f64) -> f64 {
+    debug_assert!(!sorted.is_empty());
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let position = quantile.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lower = position.floor() as usize;
+    let upper = position.ceil() as usize;
+    if lower == upper {
+        return sorted[lower];
+    }
+    let fraction = position - lower as f64;
+    sorted[lower] + (sorted[upper] - sorted[lower]) * fraction
+}
+
+fn sorted_f64(values: impl IntoIterator<Item = f64>) -> Vec<f64> {
+    let mut sorted: Vec<f64> = values.into_iter().collect();
+    sorted.sort_by(|left, right| left.total_cmp(right));
+    sorted
+}
+
+fn quantile_bucket_edges(sorted: &[f64]) -> [f64; 11] {
+    std::array::from_fn(|index| {
+        let quantile = 0.02 + 0.96 * index as f64 / 10.0;
+        linear_quantile_sorted(sorted, quantile)
+    })
+}
+
+fn quantile_bucket_index(edges: &[f64; 11], value: f64) -> Option<usize> {
+    if value < edges[0] || value > edges[10] {
+        return None;
+    }
+    Some(
+        edges
+            .partition_point(|&edge| edge <= value)
+            .saturating_sub(1)
+            .min(9),
+    )
+}
+
+fn ols_slope(xs: &[f64], ys: &[f64]) -> Option<f64> {
+    if xs.len() < 2 || xs.len() != ys.len() {
+        return None;
+    }
+    let count = xs.len() as f64;
+    let mean_x = xs.iter().sum::<f64>() / count;
+    let mean_y = ys.iter().sum::<f64>() / count;
+    let mut covariance = 0.0_f64;
+    let mut variance = 0.0_f64;
+    for (&x, &y) in xs.iter().zip(ys) {
+        let dx = x - mean_x;
+        covariance += dx * (y - mean_y);
+        variance += dx * dx;
+    }
+    if !covariance.is_finite() || !variance.is_finite() || variance <= 1e-18 {
+        return None;
+    }
+    Some(covariance / variance)
+}
+
+/// Estimate a bounded pre-log transmittance unmix matrix for negatives whose
+/// encoded RGB contains strong reverse crosstalk (negative lobes).
+pub fn estimate_negative_crosstalk_unmix(samples: &[[f32; 3]]) -> Option<[f32; 9]> {
+    let valid: Vec<[f64; 3]> = samples
+        .iter()
+        .filter_map(|sample| {
+            let values = sample.map(f64::from);
+            values
+                .iter()
+                .all(|value| value.is_finite() && *value > 1e-4 && *value < 0.98)
+                .then_some(values)
+        })
+        .collect();
+    if valid.len() < 200 {
+        return None;
+    }
+
+    let tr_p95 = linear_quantile_sorted(&sorted_f64(valid.iter().map(|sample| sample[0])), 0.95);
+    let tg_p95 = linear_quantile_sorted(&sorted_f64(valid.iter().map(|sample| sample[1])), 0.95);
+    if tr_p95 < 1.20 * tg_p95.max(1e-4) {
+        return None;
+    }
+
+    let mut spans = [0.0_f64; 3];
+    for (channel, span) in spans.iter_mut().enumerate() {
+        let sorted_density = sorted_f64(valid.iter().map(|sample| -sample[channel].log10()));
+        *span = linear_quantile_sorted(&sorted_density, 0.985)
+            - linear_quantile_sorted(&sorted_density, 0.015);
+        if *span < 0.05 {
+            return None;
+        }
+    }
+    let rg_ratio = spans[0] / spans[1];
+    let bg_ratio = spans[2] / spans[1];
+
+    let sorted_tr = sorted_f64(valid.iter().map(|sample| sample[0]));
+    let bucket_edges = quantile_bucket_edges(&sorted_tr);
+    if !bucket_edges[0].is_finite()
+        || !bucket_edges[10].is_finite()
+        || bucket_edges[10] <= bucket_edges[0]
+    {
+        return None;
+    }
+    let mut buckets: [Vec<[f64; 3]>; 10] = std::array::from_fn(|_| Vec::new());
+    for sample in &valid {
+        if let Some(index) = quantile_bucket_index(&bucket_edges, sample[0]) {
+            buckets[index].push(*sample);
+        }
+    }
+
+    let mut tr_b = Vec::with_capacity(10);
+    let mut tg_hi = Vec::with_capacity(10);
+    let mut tb_hi = Vec::with_capacity(10);
+    let mut tg_md = Vec::with_capacity(10);
+    let mut tb_md = Vec::with_capacity(10);
+    for bucket in &buckets {
+        if bucket.len() < 20 {
+            continue;
+        }
+        let sorted_r = sorted_f64(bucket.iter().map(|sample| sample[0]));
+        let sorted_g = sorted_f64(bucket.iter().map(|sample| sample[1]));
+        let sorted_b = sorted_f64(bucket.iter().map(|sample| sample[2]));
+        tr_b.push(linear_quantile_sorted(&sorted_r, 0.5));
+        tg_hi.push(linear_quantile_sorted(&sorted_g, 0.97));
+        tb_hi.push(linear_quantile_sorted(&sorted_b, 0.97));
+        tg_md.push(linear_quantile_sorted(&sorted_g, 0.5));
+        tb_md.push(linear_quantile_sorted(&sorted_b, 0.5));
+    }
+    if tr_b.len() < 6 {
+        return None;
+    }
+
+    let s_tg_hi = ols_slope(&tr_b, &tg_hi)?;
+    let s_tb_hi = ols_slope(&tr_b, &tb_hi)?;
+    let s_tg_md = ols_slope(&tr_b, &tg_md)?;
+    let upper_start = tr_b.len() / 2;
+    let s_tb_sh = ols_slope(&tr_b[upper_start..], &tb_md[upper_start..])?;
+
+    let last = tr_b.len() - 1;
+    let mut a_gr_peak = f64::NEG_INFINITY;
+    let mut a_br_peak = f64::NEG_INFINITY;
+    for index in 0..last {
+        let denominator = (tr_b[last] - tr_b[index]).max(0.05);
+        a_gr_peak = a_gr_peak.max((tg_hi[index] - tg_hi[last]) / denominator);
+        a_br_peak = a_br_peak.max((tb_hi[index] - tb_hi[last]) / denominator);
+    }
+
+    let direct_violation =
+        s_tg_hi < -0.04 || s_tb_hi < -0.04 || a_gr_peak > 0.08 || a_br_peak > 0.08;
+    let green_sandwich_collapse = rg_ratio > 1.85 && bg_ratio > 1.55 && s_tg_md < 0.28;
+    if !direct_violation && !green_sandwich_collapse {
+        return None;
+    }
+
+    let a_gr = 0.0_f64.max(a_gr_peak).max(-s_tg_hi);
+    let a_br = 0.0_f64.max(a_br_peak).max(-s_tb_hi);
+    let w_gr_direct = if direct_violation {
+        (a_gr / (1.0 + a_gr)) * 1.25
+    } else {
+        0.0
+    };
+    let w_br_direct = if direct_violation {
+        (a_br / (1.0 + a_br)) * 1.25
+    } else {
+        0.0
+    };
+    let t_rg = ((rg_ratio - 1.85) / 0.65).clamp(0.0, 1.0);
+    let t_bg = ((bg_ratio - 1.55) / 0.45).clamp(0.0, 1.0);
+    let gate = if direct_violation { 1.0 } else { t_bg };
+    let w_gr_collapse = 0.22 * t_rg * gate;
+    let t_b_flat = ((0.18 - s_tb_sh) / 0.18).clamp(0.0, 1.0);
+    let w_br_collapse = (0.14 + 0.04 * t_b_flat) * t_rg * gate;
+    let w_gr = w_gr_direct.max(w_gr_collapse).clamp(0.0, 0.25);
+    let w_br = w_br_direct.max(w_br_collapse).clamp(0.0, 0.20);
+    let w_bg = (0.65 * w_br).clamp(0.0, 0.14);
+    if w_gr < 1e-4 && w_br < 1e-4 {
+        return None;
+    }
+    let w_gr = w_gr as f32;
+    let w_br = w_br as f32;
+    let w_bg = w_bg as f32;
+    Some([
+        1.0,
+        0.0,
+        0.0,
+        w_gr,
+        1.0 - w_gr,
+        0.0,
+        w_br,
+        w_bg,
+        1.0 - w_br - w_bg,
+    ])
+}
+
+/// Measure black and white endpoints from density samples whose three channels
+/// are simultaneously low or simultaneously high, excluding saturated colours.
+pub fn co_sited_achromatic_density_extremes(samples: &[[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let values: Vec<[f64; 3]> = samples.iter().map(|sample| sample.map(f64::from)).collect();
+    if values.iter().flatten().any(|value| !value.is_finite()) {
+        return None;
+    }
+
+    let mut p5 = [0.0_f64; 3];
+    let mut p95 = [0.0_f64; 3];
+    for channel in 0..3 {
+        let sorted = sorted_f64(values.iter().map(|sample| sample[channel]));
+        p5[channel] = linear_quantile_sorted(&sorted, 0.05);
+        p95[channel] = linear_quantile_sorted(&sorted, 0.95);
+    }
+    let scale = std::array::from_fn::<f64, 3, _>(|channel| (p95[channel] - p5[channel]).max(0.05));
+
+    let mut black_scores: Vec<(f64, [f64; 3])> = values
+        .iter()
+        .map(|sample| {
+            let normalized = std::array::from_fn::<f64, 3, _>(|channel| {
+                (sample[channel] - p5[channel]) / scale[channel]
+            });
+            let score = normalized[0].max(normalized[1]).max(normalized[2]);
+            (score, *sample)
+        })
+        .collect();
+    black_scores.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let mut white_scores: Vec<(f64, [f64; 3])> = values
+        .iter()
+        .map(|sample| {
+            let normalized = std::array::from_fn::<f64, 3, _>(|channel| {
+                (sample[channel] - p5[channel]) / scale[channel]
+            });
+            let score = normalized[0].min(normalized[1]).min(normalized[2]);
+            (score, *sample)
+        })
+        .collect();
+    white_scores.sort_by(|left, right| right.0.total_cmp(&left.0));
+
+    let tail_count =
+        ((samples.len() as f64 * 0.02).ceil() as usize).clamp(1, (samples.len() / 2).max(1));
+    let mut low = [0.0_f64; 3];
+    let mut high = [0.0_f64; 3];
+    for (_, sample) in black_scores.iter().take(tail_count) {
+        for channel in 0..3 {
+            low[channel] += sample[channel];
+        }
+    }
+    for (_, sample) in white_scores.iter().take(tail_count) {
+        for channel in 0..3 {
+            high[channel] += sample[channel];
+        }
+    }
+    for channel in 0..3 {
+        low[channel] /= tail_count as f64;
+        high[channel] /= tail_count as f64;
+        if !low[channel].is_finite()
+            || !high[channel].is_finite()
+            || high[channel] - low[channel] <= 1e-6
+        {
+            return None;
+        }
+    }
+    Some((
+        low.map(|value| value as f32),
+        high.map(|value| value as f32),
+    ))
+}
+
 #[inline]
 pub fn neutral_density_bounds(d_min: [f32; 3], d_max: [f32; 3]) -> (f32, f32) {
     (density_luma(d_min), density_luma(d_max))
@@ -942,14 +1254,16 @@ pub fn apply_detail_pixel(
 mod tests {
     use super::{
         apply_detail_pixel, apply_homography, apply_lens_distortion_uv,
-        apply_linear_highlight_adjustment_rgb, apply_perspective_uv, apply_post_gamma_adjustments,
-        contrast_channel, dehaze_restore, dehaze_transmission, density_luma,
-        finite_soft_clip_highlights_rgb, neutral_density_bounds, neutralize_rgb,
-        normalize_curve_points, normalize_density_channel,
-        normalize_density_channel_unclamped_high, rolloff_highlight_shoulder_rgb,
-        rolloff_prophoto_display_rgb, shader_homography, sharpening_mask_weight,
-        sprocket_white_mask, trim_density_endpoints, DetailSettings, ToneCurveLut, ToneCurveSet,
-        LINEAR_HIGHLIGHT_PIVOT, PROPHOTO_DISPLAY_ROLLOFF_CEIL, PROPHOTO_DISPLAY_ROLLOFF_KNEE,
+        apply_linear_highlight_adjustment_rgb, apply_matrix_3x3, apply_perspective_uv,
+        apply_post_gamma_adjustments, co_sited_achromatic_density_extremes, contrast_channel,
+        dehaze_restore, dehaze_transmission, density_luma, estimate_negative_crosstalk_unmix,
+        finite_soft_clip_highlights_rgb, is_valid_display_matrix, is_valid_unmix_matrix,
+        linear_quantile_sorted, neutral_density_bounds, neutralize_rgb, normalize_curve_points,
+        normalize_density_channel, normalize_density_channel_unclamped_high, quantile_bucket_edges,
+        quantile_bucket_index, rolloff_highlight_shoulder_rgb, rolloff_prophoto_display_rgb,
+        shader_homography, sharpening_mask_weight, sprocket_white_mask, trim_density_endpoints,
+        DetailSettings, ToneCurveLut, ToneCurveSet, IDENTITY_MATRIX_3X3, LINEAR_HIGHLIGHT_PIVOT,
+        PROPHOTO_DISPLAY_ROLLOFF_CEIL, PROPHOTO_DISPLAY_ROLLOFF_KNEE,
     };
 
     #[test]
@@ -1531,5 +1845,257 @@ mod tests {
         let (window, soften) = full.dehaze_window_downscaled(2560.0);
         assert!(window >= 1 && soften >= 1);
         assert!(window > soften);
+    }
+
+    fn transmission_from_density(density: [f64; 3]) -> [f32; 3] {
+        density.map(|value| 10.0_f64.powf(-value) as f32)
+    }
+
+    fn normal_negative_scene(base: [f64; 3], gains: [f64; 3], count: usize) -> Vec<[f32; 3]> {
+        (0..count)
+            .map(|index| {
+                let exposure = (index as f64 + 0.5) / count as f64;
+                let ripple = (index as f64 * 0.37).sin() * 0.01;
+                transmission_from_density([
+                    base[0] + gains[0] * exposure + ripple,
+                    base[1] + gains[1] * exposure - ripple,
+                    base[2] + gains[2] * exposure + 0.5 * ripple,
+                ])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn crosstalk_buckets_use_equal_quantile_edges_for_skewed_transmittance() {
+        let exponential_span = 12.0_f64.exp() - 1.0;
+        let sorted_tr: Vec<f64> = (0..1000)
+            .map(|index| {
+                let quantile_position = (index as f64 + 0.5) / 1000.0;
+                0.01 + 0.90 * ((12.0 * quantile_position).exp() - 1.0) / exponential_span
+            })
+            .collect();
+        let edges = quantile_bucket_edges(&sorted_tr);
+        let mut counts = [0_usize; 10];
+        let mut included = 0_usize;
+        for &value in &sorted_tr {
+            if let Some(index) = quantile_bucket_index(&edges, value) {
+                counts[index] += 1;
+                included += 1;
+            }
+        }
+        assert_eq!(included, 960, "p2..p98 samples must not be dropped");
+        assert_eq!(counts, [96; 10], "quantile buckets must keep equal counts");
+
+        let range_low = linear_quantile_sorted(&sorted_tr, 0.02);
+        let range_high = linear_quantile_sorted(&sorted_tr, 0.98);
+        let width = (range_high - range_low) / 10.0;
+        let mut width_counts = [0_usize; 10];
+        for &value in &sorted_tr {
+            if value >= range_low && value <= range_high {
+                let index = (((value - range_low) / width).floor() as isize).clamp(0, 9) as usize;
+                width_counts[index] += 1;
+            }
+        }
+        let valid_width_buckets = width_counts.iter().filter(|&&count| count >= 20).count();
+        assert!(
+            valid_width_buckets < 6,
+            "equal-width value bins should fail on this skewed distribution: {width_counts:?}"
+        );
+    }
+
+    #[test]
+    fn matrix_helpers_validate_display_and_unmix_contracts() {
+        assert!(is_valid_display_matrix(IDENTITY_MATRIX_3X3));
+        assert!(is_valid_display_matrix([
+            1.1, -0.1, -0.02, -0.2, 1.2, -0.05, -0.03, -0.1, 1.1
+        ]));
+        assert!(!is_valid_display_matrix([
+            1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 1.0, 1.0, 1.0
+        ]));
+        assert!(!is_valid_display_matrix([
+            f32::NAN,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0
+        ]));
+
+        assert!(is_valid_unmix_matrix(IDENTITY_MATRIX_3X3));
+        assert!(is_valid_unmix_matrix([
+            1.0, 0.0, 0.0, 0.12, 0.88, 0.0, 0.08, 0.05, 0.87
+        ]));
+        assert!(!is_valid_unmix_matrix([
+            1.0, 0.0, 0.0, 0.2, 0.2, 0.2, 0.0, 0.0, 1.0
+        ]));
+        assert!(!is_valid_unmix_matrix([
+            1.0, 0.0, 0.0, 0.25, 0.4, 0.35, 0.0, 0.0, 1.0
+        ]));
+        assert!(!is_valid_unmix_matrix([
+            1.0, 0.0, 0.0, -0.05, 1.05, 0.0, 0.0, 0.0, 1.0
+        ]));
+        assert!(!is_valid_unmix_matrix([
+            f32::NAN,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0
+        ]));
+
+        assert_eq!(
+            apply_matrix_3x3(
+                [1.0, 0.0, -1.0],
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+            ),
+            [-2.0, -2.0, -2.0]
+        );
+        assert_eq!(
+            apply_matrix_3x3([0.2, 0.4, 0.6], IDENTITY_MATRIX_3X3),
+            [0.2, 0.4, 0.6]
+        );
+    }
+
+    #[test]
+    fn healthy_orange_mask_negative_returns_no_crosstalk_unmix() {
+        let samples = normal_negative_scene([0.18, 0.46, 0.74], [0.95, 0.85, 0.80], 800);
+        assert_eq!(estimate_negative_crosstalk_unmix(&samples), None);
+    }
+
+    #[test]
+    fn normal_red_brick_dominant_negative_returns_no_crosstalk_unmix() {
+        let mut samples = Vec::with_capacity(1000);
+        for index in 0..1000 {
+            let ripple_r = (index as f64 * 0.29).sin() * 0.02;
+            let ripple_g = (index as f64 * 0.43).cos() * 0.025;
+            let ripple_b = (index as f64 * 0.61).sin() * 0.025;
+            let density = if index % 10 == 0 {
+                [0.14 + ripple_r, 0.36 + ripple_g, 0.66 + ripple_b]
+            } else {
+                [1.05 + ripple_r, 0.46 + ripple_g, 0.74 + ripple_b]
+            };
+            samples.push(transmission_from_density(density));
+        }
+        assert_eq!(estimate_negative_crosstalk_unmix(&samples), None);
+    }
+
+    #[test]
+    fn normal_blue_green_and_bw_negatives_return_no_crosstalk_unmix() {
+        let blue_sky_dominant = normal_negative_scene([0.18, 0.46, 0.74], [0.55, 0.48, 1.10], 600);
+        assert_eq!(estimate_negative_crosstalk_unmix(&blue_sky_dominant), None);
+        let green_foliage_dominant =
+            normal_negative_scene([0.18, 0.46, 0.74], [0.85, 0.60, 0.78], 600);
+        assert_eq!(
+            estimate_negative_crosstalk_unmix(&green_foliage_dominant),
+            None
+        );
+        let black_and_white: Vec<[f32; 3]> = (0..400)
+            .map(|index| {
+                let exposure = index as f32 / 399.0;
+                let density = 0.18 + 0.95 * exposure + 0.01 * (index as f32 * 0.41).sin();
+                transmission_from_density([density as f64; 3])
+            })
+            .collect();
+        assert_eq!(estimate_negative_crosstalk_unmix(&black_and_white), None);
+    }
+
+    #[test]
+    fn baked_negative_lobe_crosstalk_triggers_bounded_unmix() {
+        let matrix = [
+            [1.11, -0.09, -0.03],
+            [-0.32, 1.39, -0.07],
+            [-0.23, -0.26, 1.49],
+        ];
+        let base = [0.20, 0.50, 0.80];
+        let samples: Vec<[f32; 3]> = (0..1200)
+            .map(|index| {
+                let exposure = 0.02 + 0.96 * index as f64 / 1199.0;
+                let ripple = (index as f64 * 0.23).sin() * 0.005;
+                let sensor = [
+                    base[0] + 1.40 * exposure + ripple,
+                    base[1] + 0.25 * exposure - ripple,
+                    base[2] + 0.20 * exposure + 0.5 * ripple,
+                ];
+                let baked = std::array::from_fn::<f64, 3, _>(|row| {
+                    matrix[row][0] * sensor[0]
+                        + matrix[row][1] * sensor[1]
+                        + matrix[row][2] * sensor[2]
+                });
+                transmission_from_density(baked)
+            })
+            .collect();
+
+        let unmix = estimate_negative_crosstalk_unmix(&samples)
+            .expect("baked negative-lobe crosstalk must be detected");
+        assert!(is_valid_unmix_matrix(unmix));
+        assert!(unmix[3] > 0.10, "green weight was {}", unmix[3]);
+        assert!(unmix[3] <= 0.25);
+        assert!(unmix[6] <= 0.20);
+        assert!(unmix[7] <= 0.14);
+        for value in [0.05_f32, 0.25, 0.61, 0.9] {
+            let neutral = apply_matrix_3x3([value; 3], unmix);
+            for channel in neutral {
+                assert!((channel - value).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn co_sited_achromatic_extremes_ignore_saturated_red_clothing() {
+        let mut samples = Vec::with_capacity(1000);
+        for index in 0..100 {
+            let ripple = 0.003 * (index as f32 * 0.31).sin();
+            samples.push([0.16 + ripple, 0.48 - ripple, 0.79 + 0.5 * ripple]);
+        }
+        for index in 0..850 {
+            let ripple = 0.003 * (index as f32 * 0.47).cos();
+            samples.push([1.05 + ripple, 0.37 - ripple, 0.60 + 0.5 * ripple]);
+        }
+        for index in 0..50 {
+            let ripple = 0.003 * (index as f32 * 0.59).sin();
+            samples.push([2.20 + ripple, 2.20 - ripple, 2.20 + 0.5 * ripple]);
+        }
+
+        let (low, high) =
+            co_sited_achromatic_density_extremes(&samples).expect("valid achromatic endpoints");
+        for (actual, expected) in low.into_iter().zip([0.16_f32, 0.48, 0.79]) {
+            assert!(
+                (actual - expected).abs() < 0.02,
+                "low {low:?} missed dark endpoint {expected}"
+            );
+        }
+        // The red garment has much lower green/blue densities than the dark
+        // corner; a channel-wise low percentile would have mixed them in.
+        assert!(low[1] > 0.45, "green low was contaminated: {low:?}");
+        assert!(low[2] > 0.75, "blue low was contaminated: {low:?}");
+        for actual in high {
+            assert!(
+                (actual - 2.20).abs() < 0.02,
+                "high {high:?} missed the neutral highlight"
+            );
+        }
+    }
+
+    #[test]
+    fn co_sited_achromatic_extremes_reject_degenerate_samples() {
+        assert_eq!(co_sited_achromatic_density_extremes(&[]), None);
+        assert_eq!(
+            co_sited_achromatic_density_extremes(&[[0.2, 0.4, 0.6]]),
+            None
+        );
+        assert_eq!(
+            co_sited_achromatic_density_extremes(&[[0.5, 0.5, 0.5]; 32]),
+            None
+        );
+        assert_eq!(
+            co_sited_achromatic_density_extremes(&[[0.1, 0.2, 0.3], [f32::NAN, 0.4, 0.5]]),
+            None
+        );
     }
 }

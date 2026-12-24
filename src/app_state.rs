@@ -69,7 +69,11 @@ pub const DENSITY_ANCHOR_ALGORITHM_VERSION: &str = "density_anchor_v2";
 /// being cancelled by the content 2% endpoint. Frames without a trusted base
 /// preserve each channel's own low endpoint and share only the contrast span,
 /// so every persisted frame-wise window has to be derived once more.
-pub const DENSITY_WINDOW_RULE_VERSION: u32 = 6;
+///
+/// 7: raster scans move to `WorkingBasis::SourceNative` with co-sited
+/// achromatic endpoints and optional pre-log crosstalk unmixing, so persisted
+/// raster windows have to be derived once more.
+pub const DENSITY_WINDOW_RULE_VERSION: u32 = 7;
 
 fn default_calibration_profile_payload_version() -> u32 {
     CALIBRATION_PROFILE_PAYLOAD_VERSION
@@ -788,6 +792,18 @@ pub struct PipelineProcessingReport {
     /// uses, and what a frame persisted before this field existed reads as.
     #[serde(default)]
     pub camera_to_display: Option<[f32; 9]>,
+    /// Row-major source-native linear RGB -> linear sRGB matrix when the
+    /// frame's density stage ran in `WorkingBasis::SourceNative` (includes
+    /// Identity for sRGB). `None` for CameraNative (which uses
+    /// `camera_to_display`) and legacy ProPhoto records.
+    #[serde(default)]
+    pub working_to_display: Option<[f32; 9]>,
+    /// Row-major, row-stochastic pre-log transmittance unmixing matrix applied
+    /// to reverse pre-baked positive Sensor->RGB negative-lobe crosstalk.
+    /// `None` on all healthy negatives, CameraNative RAWs, B&W, and positive
+    /// frames.
+    #[serde(default)]
+    pub negative_unmix_matrix: Option<[f32; 9]>,
 }
 
 impl PipelineProcessingReport {
@@ -816,6 +832,8 @@ impl PipelineProcessingReport {
             analysis_geometry_fingerprint: String::new(),
             analysis_geometry_rule: 0,
             camera_to_display: None,
+            working_to_display: None,
+            negative_unmix_matrix: None,
         }
     }
 
@@ -945,6 +963,11 @@ pub enum WorkingBasis {
     /// LibRaw camera RGB with no camera matrix or gamut compression before the
     /// log.
     CameraNative,
+    /// Source-native linear primaries for decoded raster scans (sRGB, Display P3,
+    /// Adobe RGB, Rec.2020, LinearRaw DNG, scanner FFF, etc.). Avoids the
+    /// non-commutative ProPhoto log-domain sandwich; `working_to_display`
+    /// carries the source -> linear sRGB matrix (Identity for sRGB).
+    SourceNative,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1912,6 +1935,40 @@ mod tuning_params_tests {
             (blue_endpoint - 0.9).abs() < 1e-6,
             "the blue endpoint must survive the round trip, got {blue_endpoint}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pipeline_processing_report_tests {
+    use super::{PipelineProcessingReport, WorkingBasis, DENSITY_WINDOW_RULE_VERSION};
+
+    #[test]
+    fn legacy_processing_report_json_defaults_new_transport_fields_to_none() {
+        let mut legacy = serde_json::to_value(PipelineProcessingReport::smart_auto()).unwrap();
+        let object = legacy.as_object_mut().unwrap();
+        assert!(object.remove("working_to_display").is_some());
+        assert!(object.remove("negative_unmix_matrix").is_some());
+
+        let report: PipelineProcessingReport = serde_json::from_value(legacy).unwrap();
+        assert_eq!(report.working_to_display, None);
+        assert_eq!(report.negative_unmix_matrix, None);
+        assert_eq!(report.analysis_window_rule, DENSITY_WINDOW_RULE_VERSION);
+    }
+
+    #[test]
+    fn smart_auto_report_initializes_transport_fields_and_uses_rule_version_7() {
+        assert_eq!(DENSITY_WINDOW_RULE_VERSION, 7);
+        let report = PipelineProcessingReport::smart_auto();
+        assert_eq!(report.working_to_display, None);
+        assert_eq!(report.negative_unmix_matrix, None);
+    }
+
+    #[test]
+    fn source_native_working_basis_round_trips_with_snake_case_name() {
+        let serialized = serde_json::to_value(WorkingBasis::SourceNative).unwrap();
+        assert_eq!(serialized, serde_json::json!("source_native"));
+        let restored: WorkingBasis = serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored, WorkingBasis::SourceNative);
     }
 }
 
