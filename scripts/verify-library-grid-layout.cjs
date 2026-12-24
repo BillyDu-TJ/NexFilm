@@ -41,6 +41,7 @@ html, body { width: 100%; height: 100%; margin: 0; }
 #view-library > .library-content { flex: 1 1 auto; width: 100% !important; height: 100% !important; min-height: 0; }
 #theme-probe { display: none; }
 </style>
+<style id="scenario-style"></style>
 </head>
 <body data-theme="light">
 <div id="fixture-root">
@@ -117,13 +118,49 @@ html, body { width: 100%; height: 100%; margin: 0; }
         return { width, columns, itemWidth, itemHeight, rowStride };
     }
 
+    function applyLeftTopAbsoluteLayout(grid, cards, metrics) {
+        const rowCount = Math.ceil(cards.length / metrics.columns);
+        grid.style.display = 'block';
+        grid.style.position = 'relative';
+        grid.style.height = Math.max(0, rowCount * metrics.rowStride - GAP) + 'px';
+        cards.forEach((card, index) => {
+            const row = Math.floor(index / metrics.columns);
+            const column = index % metrics.columns;
+            card.style.position = 'absolute';
+            card.style.left = column * (metrics.itemWidth + GAP) + 'px';
+            card.style.top = row * metrics.rowStride + 'px';
+            card.style.width = metrics.itemWidth + 'px';
+            card.style.height = metrics.itemHeight + 'px';
+            card.style.transform = 'none';
+        });
+    }
+
     try {
         const scenario = new URLSearchParams(window.location.search).get('scenario') || 'virtualized';
         const grid = document.getElementById('library-grid');
         const cards = Array.from(grid.querySelectorAll('.library-item'));
         const metrics = loadGridMetrics(grid);
+        const scenarioStyle = document.getElementById('scenario-style');
+        let testAnimationOverride = false;
 
-        if (scenario === 'virtualized') {
+        if (scenario === 'virtualized' || scenario === 'virtualized-legacy-animation') {
+            if (scenario === 'virtualized-legacy-animation') {
+                // Re-enable the entrance animation from a later, higher-specificity
+                // test rule. The identity transform also overrides production
+                // transform:none so this run cannot rely on that declaration for layout.
+                scenarioStyle.textContent =
+                    '#fixture-root #library-grid .library-item {' +
+                    'animation: nexfilm-item-in 220ms cubic-bezier(.22, 1, .36, 1) both !important;' +
+                    'transform: translate3d(0px, 0px, 0px) !important;' +
+                    '}';
+                testAnimationOverride = true;
+            }
+            applyLeftTopAbsoluteLayout(grid, cards, metrics);
+        } else if (scenario === 'legacy-transform') {
+            // Historical failure mode: old JS wrote absolute coordinates only
+            // through inline translate3d, leaving left/top at their effective
+            // 0,0 default and switching the grid to block. Production
+            // transform:none!important therefore collapses every tile.
             const rowCount = Math.ceil(cards.length / metrics.columns);
             grid.style.display = 'block';
             grid.style.position = 'relative';
@@ -132,16 +169,10 @@ html, body { width: 100%; height: 100%; margin: 0; }
                 const row = Math.floor(index / metrics.columns);
                 const column = index % metrics.columns;
                 card.style.position = 'absolute';
-                card.style.left = column * (metrics.itemWidth + GAP) + 'px';
-                card.style.top = row * metrics.rowStride + 'px';
+                card.style.left = '0px';
+                card.style.top = '0px';
                 card.style.width = metrics.itemWidth + 'px';
                 card.style.height = metrics.itemHeight + 'px';
-                card.style.transform = 'none';
-            });
-        } else if (scenario === 'legacy-transform') {
-            cards.forEach((card, index) => {
-                const row = Math.floor(index / metrics.columns);
-                const column = index % metrics.columns;
                 card.style.transform =
                     'translate3d(' + column * (metrics.itemWidth + GAP) + 'px, ' +
                     row * metrics.rowStride + 'px, 0)';
@@ -207,6 +238,7 @@ html, body { width: 100%; height: 100%; margin: 0; }
             uniqueLeftValues: [...new Set(cardStates.map(card => Math.round(card.left * 100) / 100))],
             overlaps,
             historyAnimationName: historyStyle.animationName,
+            testAnimationOverride,
             themes: themeChecks,
         });
     } catch (error) {
@@ -264,7 +296,7 @@ function runScenario(htmlUrl, scenario) {
     return result;
 }
 
-function validateResult(result) {
+function validateCommonResult(result) {
     assert.equal(
         result.prefersReducedMotion,
         false,
@@ -273,19 +305,8 @@ function validateResult(result) {
     assert.ok(result.waitMs > 350, 'the layout check must observe cards after the entrance animation window');
     assert.equal(result.cards.length, 6, 'all six simulated library cards must be measured');
     for (const [index, card] of result.cards.entries()) {
-        assert.equal(card.animationName, 'none', `card ${index} must not bind nexfilm-item-in`);
-        assert.equal(card.transform, 'none', `card ${index} must not keep a transform`);
         assert.ok(card.width > 0 && card.height > 0, `card ${index} must have a measurable box`);
     }
-    assert.ok(
-        result.uniqueLeftValues.length >= 2,
-        'cards must be laid out across multiple columns'
-    );
-    assert.deepEqual(
-        result.overlaps,
-        [],
-        `library cards overlap by more than 1px²: ${JSON.stringify(result.overlaps)}`
-    );
     assert.equal(
         result.historyAnimationName,
         'nexfilm-item-in',
@@ -326,6 +347,73 @@ function validateResult(result) {
     }
 }
 
+function validateProductionLayout(result) {
+    validateCommonResult(result);
+    for (const [index, card] of result.cards.entries()) {
+        assert.equal(card.animationName, 'none', `card ${index} must not bind nexfilm-item-in`);
+        assert.equal(card.transform, 'none', `card ${index} must not keep a transform`);
+    }
+    assert.ok(
+        result.uniqueLeftValues.length >= 2,
+        'cards must be laid out across multiple columns'
+    );
+    assert.deepEqual(
+        result.overlaps,
+        [],
+        `library cards overlap by more than 1px²: ${JSON.stringify(result.overlaps)}`
+    );
+}
+
+function validateAnimationIndependentResult(result) {
+    validateCommonResult(result);
+    assert.equal(
+        result.testAnimationOverride,
+        true,
+        'the isolation run must apply its higher-specificity animation override'
+    );
+    for (const [index, card] of result.cards.entries()) {
+        assert.equal(
+            card.animationName,
+            'nexfilm-item-in',
+            `card ${index} must have nexfilm-item-in active during the isolation run`
+        );
+        assert.notEqual(
+            card.transform,
+            'none',
+            `card ${index} must not depend on production transform:none during the isolation run`
+        );
+    }
+    assert.ok(
+        result.uniqueLeftValues.length >= 2,
+        'left/top positioned cards must stay in multiple columns while animation is active'
+    );
+    assert.deepEqual(
+        result.overlaps,
+        [],
+        `left/top positioned cards overlap while animation is active: ${JSON.stringify(result.overlaps)}`
+    );
+}
+
+function validateLegacyFailureMode(result) {
+    assert.equal(
+        result.prefersReducedMotion,
+        false,
+        'the legacy failure mode must be observed with default animations enabled'
+    );
+    assert.equal(result.cards.length, 6, 'all six legacy-positioned cards must be measured');
+    for (const [index, card] of result.cards.entries()) {
+        assert.equal(card.animationName, 'none', `legacy card ${index} must not bind nexfilm-item-in`);
+        assert.equal(
+            card.transform,
+            'none',
+            `legacy card ${index} must have its inline translate3d suppressed by production CSS`
+        );
+        assert.ok(card.width > 0 && card.height > 0, `legacy card ${index} must have a measurable box`);
+    }
+    // Overlap is expected here because old JS relied solely on the suppressed
+    // inline transform. This scenario is a failure-mode probe, not a pass condition.
+}
+
 fs.mkdirSync(path.join(root, 'target'), { recursive: true });
 let tempDir = null;
 try {
@@ -334,15 +422,32 @@ try {
     fs.writeFileSync(htmlPath, html);
     const htmlUrl = pathToFileURL(htmlPath).href;
 
-    for (const scenario of ['virtualized', 'legacy-transform']) {
-        const result = runScenario(htmlUrl, scenario);
-        validateResult(result);
-        console.log(
-            `Library grid layout passed (${scenario}): 6 cards, ` +
-            `${result.uniqueLeftValues.length} columns, 0 overlaps, history animation retained.`
-        );
-    }
-    console.log('Library grid layout regression verified with default CSS animations enabled.');
+    const virtualized = runScenario(htmlUrl, 'virtualized');
+    validateProductionLayout(virtualized);
+    console.log(
+        `Library grid layout passed (virtualized): 6 cards, ` +
+        `${virtualized.uniqueLeftValues.length} columns, 0 overlaps, history animation and themes retained.`
+    );
+
+    const animationIndependent = runScenario(htmlUrl, 'virtualized-legacy-animation');
+    validateAnimationIndependentResult(animationIndependent);
+    console.log(
+        `JS layout independence passed (virtualized-legacy-animation): 6 cards, ` +
+        `${animationIndependent.uniqueLeftValues.length} columns, 0 overlaps while ` +
+        `nexfilm-item-in is active and test transform is not none (left/top owns layout).`
+    );
+
+    const legacyFailure = runScenario(htmlUrl, 'legacy-transform');
+    validateLegacyFailureMode(legacyFailure);
+    console.log(
+        `Historical legacy-transform failure mode reproduced (diagnostic only, not a layout pass): ` +
+        `6 absolutely positioned cards keep computed transform=none and produce ` +
+        `${legacyFailure.overlaps.length} overlapping pairs because left/top are absent.`
+    );
+    console.log(
+        'Library grid regression verified: production left/top layout and JS animation-independent ' +
+        'layout pass; legacy inline-translate3d-only positioning is documented as incompatible.'
+    );
 } finally {
     if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
 }
