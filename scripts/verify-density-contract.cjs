@@ -86,8 +86,8 @@ assert.match(
 );
 assert.match(
     measureFrameFilmBaseBody,
-    /estimate_film_base_f32_with_unmix\(\s*measured,\s*&item\.geom,\s*unmix\.is_some\(\),\s*\)/,
-    'Film-base helper must measure the target frame proxy inside item.geom and pass whether unmix was applied',
+    /estimate_film_base_f32_with_unmix\(\s*measured,\s*&item\.geom,\s*unmix\.is_some\(\),\s*smart_auto_working_basis\(&item\.file_path\) == WorkingBasis::CameraNative,\s*\)/,
+    'Film-base helper must measure the target frame proxy inside item.geom, pass whether unmix was applied, and preserve the CameraNative channel clamp',
 );
 assert.match(
     commandSource,
