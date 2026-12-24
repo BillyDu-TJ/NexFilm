@@ -48833,6 +48833,214 @@ mod dust_persistence_tests {
         }
     }
 
+    fn clone_dependency_scene() -> (ImageBuffer<Rgb<u16>, Vec<u16>>, DustSpot, DustSpot) {
+        let width = 120u32;
+        let height = 80u32;
+        let mut clean = ImageBuffer::from_pixel(width, height, Rgb([0.2f32; 3]));
+        for y in 38..43 {
+            for x in 58..63 {
+                clean.put_pixel(x, y, Rgb([0.8, 0.8, 0.8]));
+            }
+        }
+        let clean_u16 = u16_proxy_from_f32(&clean);
+        let first = DustSpot {
+            id: "clone-dependency-a".to_string(),
+            kind: DustSpotKind::Spot,
+            mode: DustSpotMode::Clone,
+            source: DustSpotSource::Manual,
+            points: vec![[0.2, 0.5]],
+            radius: 0.08,
+            feather: 0.0,
+            opacity: 1.0,
+            source_offset: [0.3, 0.0],
+            enabled: true,
+        };
+        let second = DustSpot {
+            id: "clone-dependency-b".to_string(),
+            kind: DustSpotKind::Spot,
+            mode: DustSpotMode::Clone,
+            source: DustSpotSource::Manual,
+            points: vec![[0.5, 0.5]],
+            radius: 0.08,
+            feather: 0.0,
+            opacity: 1.0,
+            source_offset: [-0.3, 0.0],
+            enabled: true,
+        };
+        (clean_u16, first, second)
+    }
+
+    fn patches_cover_pixel(patches: &[DustPatchTile], x: u32, y: u32) -> bool {
+        patches.iter().any(|tile| {
+            let rect = tile.rect;
+            !rect.is_empty()
+                && x >= rect.x
+                && y >= rect.y
+                && x - rect.x < rect.width
+                && y - rect.y < rect.height
+        })
+    }
+
+    fn assert_u16_images_close(
+        actual: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+        expected: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+        context: &str,
+    ) {
+        assert_eq!(actual.dimensions(), expected.dimensions(), "{context}");
+        for y in 0..actual.height() {
+            for x in 0..actual.width() {
+                let actual_pixel = actual.get_pixel(x, y).0;
+                let expected_pixel = expected.get_pixel(x, y).0;
+                for channel in 0..3 {
+                    let difference =
+                        (actual_pixel[channel] as i32 - expected_pixel[channel] as i32).abs();
+                    assert!(
+                        difference <= 1,
+                        "{context} mismatch at ({x}, {y}) channel {channel}: actual={} expected={} diff={difference}",
+                        actual_pixel[channel],
+                        expected_pixel[channel]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn working_proxy_non_append_propagates_edited_and_deleted_clone_dependency() {
+        let (clean_u16, first, second) = clone_dependency_scene();
+        let mut item = dust_test_item();
+        item.proxy_image = Some(clean_u16.clone());
+        let mut proxy =
+            DustWorkingProxy::new(clean_u16.clone(), DustProxyEncoding::LinearSrgbU16, None);
+        let previous = vec![first.clone(), second.clone()];
+        let initial = apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &previous).unwrap();
+        assert!(patches_cover_pixel(&initial.patches, 60, 40));
+        let initial_b = item.proxy_image.as_ref().unwrap().get_pixel(60, 40).0;
+        let expected_initial = dust_transport_sample(DustProxyEncoding::LinearSrgbU16, 0.8);
+        assert!(
+            initial_b
+                .iter()
+                .all(|channel| channel.abs_diff(expected_initial) <= 1),
+            "spot B must initially clone A's 0.8 result: {initial_b:?}"
+        );
+
+        let mut edited_first = first.clone();
+        edited_first.opacity = 0.4;
+        let next = vec![edited_first, second.clone()];
+        let edited = apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &next).unwrap();
+        assert!(
+            patches_cover_pixel(&edited.patches, 60, 40),
+            "editing A through the non-append path must return B's dependent dirty region: {:?}",
+            edited
+                .patches
+                .iter()
+                .map(|tile| tile.rect)
+                .collect::<Vec<_>>()
+        );
+        let edited_b = item.proxy_image.as_ref().unwrap().get_pixel(60, 40).0;
+        let expected_edited = dust_transport_sample(DustProxyEncoding::LinearSrgbU16, 0.44);
+        for channel in 0..3 {
+            assert!(
+                edited_b[channel].abs_diff(expected_edited) <= 1,
+                "editing A opacity must propagate through B at (60, 40) channel {channel}: actual={} expected={}",
+                edited_b[channel],
+                expected_edited
+            );
+        }
+        let mut full_edited = clean_u16.clone();
+        crate::dust_removal::apply_dust_spots_u16(&mut full_edited, &next);
+        assert_u16_images_close(
+            item.proxy_image.as_ref().unwrap(),
+            &full_edited,
+            "working proxy edited-A non-append repair",
+        );
+
+        let next = vec![second];
+        let removed = apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &next).unwrap();
+        assert!(
+            patches_cover_pixel(&removed.patches, 60, 40),
+            "deleting A must return B's dependent dirty region: {:?}",
+            removed
+                .patches
+                .iter()
+                .map(|tile| tile.rect)
+                .collect::<Vec<_>>()
+        );
+        let removed_b = item.proxy_image.as_ref().unwrap().get_pixel(60, 40).0;
+        let expected_removed = dust_transport_sample(DustProxyEncoding::LinearSrgbU16, 0.2);
+        for channel in 0..3 {
+            assert!(
+                removed_b[channel].abs_diff(expected_removed) <= 1,
+                "deleting A must restore B's original source at (60, 40) channel {channel}: actual={} expected={}",
+                removed_b[channel],
+                expected_removed
+            );
+        }
+        let mut full_removed = clean_u16.clone();
+        crate::dust_removal::apply_dust_spots_u16(&mut full_removed, &next);
+        assert_u16_images_close(
+            item.proxy_image.as_ref().unwrap(),
+            &full_removed,
+            "working proxy removed-A non-append repair",
+        );
+    }
+
+    #[test]
+    fn prepared_proxy_non_append_updates_dependent_clone_from_edited_predecessor() {
+        let (clean_u16, first, second) = clone_dependency_scene();
+        let mut prepared = PreparedProxy {
+            transport: clean_u16.clone(),
+            prophoto_estimate: None,
+            capture_corrected: None,
+            fallback_reason: None,
+            input_domain: resolve_input_domain("clone-dependency.tif", None),
+            camera_to_display: None,
+            working_basis: WorkingBasis::ProPhotoEstimate,
+        };
+        let mut dust_clean =
+            DustWorkingProxy::new(clean_u16.clone(), DustProxyEncoding::LinearSrgbU16, None);
+        let previous = vec![first.clone(), second.clone()];
+        apply_dust_spots_to_prepared_proxy(&mut prepared, &dust_clean, &[], &previous);
+        dust_clean.applied_spots = previous.clone();
+        let mut full_previous = clean_u16.clone();
+        crate::dust_removal::apply_dust_spots_u16(&mut full_previous, &previous);
+        assert_u16_images_close(
+            &prepared.transport,
+            &full_previous,
+            "prepared proxy initial clone repair",
+        );
+        let initial_b = prepared.transport.get_pixel(60, 40).0;
+        let expected_initial = dust_transport_sample(DustProxyEncoding::LinearSrgbU16, 0.8);
+        assert!(
+            initial_b
+                .iter()
+                .all(|channel| channel.abs_diff(expected_initial) <= 1),
+            "prepared proxy spot B must initially clone A's 0.8 result: {initial_b:?}"
+        );
+
+        let mut edited_first = first.clone();
+        edited_first.opacity = 0.4;
+        let next = vec![edited_first, second.clone()];
+        apply_dust_spots_to_prepared_proxy(&mut prepared, &dust_clean, &previous, &next);
+        let edited_b = prepared.transport.get_pixel(60, 40).0;
+        let expected_edited = dust_transport_sample(DustProxyEncoding::LinearSrgbU16, 0.44);
+        for channel in 0..3 {
+            assert!(
+                edited_b[channel].abs_diff(expected_edited) <= 1,
+                "editing A through the prepared-proxy non-append path must update B at (60, 40) channel {channel}: actual={} expected={}",
+                edited_b[channel],
+                expected_edited
+            );
+        }
+        let mut full_next = clean_u16.clone();
+        crate::dust_removal::apply_dust_spots_u16(&mut full_next, &next);
+        assert_u16_images_close(
+            &prepared.transport,
+            &full_next,
+            "prepared proxy edited-A non-append repair",
+        );
+    }
+
     #[test]
     fn relative_transmission_working_proxy_does_not_overwrite_prophoto_estimate() {
         let width = 48u32;
