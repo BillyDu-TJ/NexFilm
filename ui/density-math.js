@@ -103,6 +103,7 @@
             masterExposure = 0,
             positivePreprocess = null,
             positiveToDisplay = null,
+            negativeUnmix = null,
             maxOffset = 0.5,
         } = options;
         if (!isFiniteTriple(transmission)
@@ -112,9 +113,21 @@
             return null;
         }
 
-        const sampledTransmission = [0, 1, 2].map(channel => transmission[channel]);
+        let sampledTransmission = [0, 1, 2].map(channel => transmission[channel]);
         const minimumDensity = [0, 1, 2].map(channel => dMin[channel]);
         const maximumDensity = [0, 1, 2].map(channel => dMax[channel]);
+
+        if (!isPositive
+            && !isLegacy
+            && negativeUnmix
+            && negativeUnmix.length === 9
+            && typeof negativeUnmix.every === 'function'
+            && negativeUnmix.every(Number.isFinite)) {
+            sampledTransmission = multiplyColumnMajorMatrix3(
+                negativeUnmix,
+                sampledTransmission
+            ).map(value => Math.max(value, 1e-6));
+        }
 
         if (!isPositive) {
             const span = [0, 1, 2].map(

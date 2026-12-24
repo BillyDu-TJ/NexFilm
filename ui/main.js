@@ -1731,6 +1731,8 @@ function resetWorkingLibrary() {
     currentInversionEnabled = false;
     activeFrameKeepsRollAnchorNegative = false;
     proxyPixels = null;
+    currentNegativeUnmix = IDENTITY_MAT3;
+    currentHasNegativeUnmix = false;
     proxyWidth = 0;
     proxyHeight = 0;
     currentRollViewId = null;
@@ -2417,6 +2419,8 @@ async function requestImageDeletion(ids) {
             activeProxyIsFull = false;
             hasProcessedActiveImage = false;
             proxyPixels = null;
+            currentNegativeUnmix = IDENTITY_MAT3;
+            currentHasNegativeUnmix = false;
             proxyWidth = 0;
             proxyHeight = 0;
             if (removedIds.has(missingFileId)) missingFileId = null;
@@ -4294,6 +4298,8 @@ let u_has_curve_loc;
 let u_alpha_guard_loc;
 let u_positive_to_display_loc;
 let u_camera_native_display_loc;
+let u_negative_unmix_loc;
+let u_has_negative_unmix_loc;
 // 1x1 textures that keep every sampler of the base program bound to a texture
 // of the right type. WebGL raises INVALID_OPERATION on a draw when a sampler3D
 // finds a 2D texture on its unit (or the reverse), even if the branch that
@@ -4311,6 +4317,7 @@ function baseColorFromDensity(density) {
         base_b: channel(density?.[2] || 0),
     };
 }
+const IDENTITY_MAT3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 // Standard ROMM RGB (D50) to linear sRGB (D65), including Bradford chromatic
 // adaptation, column-major as uniformMatrix3fv expects. It is the display
 // matrix of every ProPhoto-estimate proxy.
@@ -4322,6 +4329,8 @@ const PROPHOTO_TO_LINEAR_SRGB = new Float32Array([
 // The loaded proxy's positive -> linear sRGB matrix (column-major).
 let currentPositiveToDisplay = PROPHOTO_TO_LINEAR_SRGB;
 let currentCameraNativeDisplay = false;
+let currentNegativeUnmix = IDENTITY_MAT3;
+let currentHasNegativeUnmix = false;
 let proxyHasAnalyzedBase = false;
 let currentPipelineState = { contract: 'legacy_v1', density_anchors: {} };
 let currentPipelineContract = 'legacy_v1';
@@ -4678,6 +4687,9 @@ function initWebGL({ quiet = false } = {}) {
     // Flag 8 in the proxy header: the positive carries a camera-native
     // display matrix and uses the hue-preserving highlight shoulder.
     uniform int u_camera_native_display;
+    // Flag 32 in the proxy header: pre-log negative crosstalk unmixing.
+    uniform mat3 u_negative_unmix;
+    uniform int u_has_negative_unmix;
 
     const mat3 STATUS_M = mat3(
         1.0197, -0.0052, 0.0131,
@@ -5288,9 +5300,13 @@ function initWebGL({ quiet = false } = {}) {
             norm = clamp(transmission, 0.0, 16.0);
             norm = mix(vec3(0.0), norm, step(vec3(1e-7), raw_rgb));
         } else {
-            float t_r = u_capture_corrected_pipeline != 0 ? raw_rgb.r : max(raw_rgb.r, epsilon);
-            float t_g = u_capture_corrected_pipeline != 0 ? raw_rgb.g : max(raw_rgb.g, epsilon);
-            float t_b = u_capture_corrected_pipeline != 0 ? raw_rgb.b : max(raw_rgb.b, epsilon);
+            vec3 neg_rgb = raw_rgb;
+            if (u_has_negative_unmix != 0 && u_legacy_pipeline == 0 && u_capture_corrected_pipeline == 0 && u_camera_native_display == 0 && u_mode == 0) {
+                neg_rgb = max(u_negative_unmix * raw_rgb, vec3(epsilon));
+            }
+            float t_r = u_capture_corrected_pipeline != 0 ? neg_rgb.r : max(neg_rgb.r, epsilon);
+            float t_g = u_capture_corrected_pipeline != 0 ? neg_rgb.g : max(neg_rgb.g, epsilon);
+            float t_b = u_capture_corrected_pipeline != 0 ? neg_rgb.b : max(neg_rgb.b, epsilon);
 
             vec3 density = vec3(-log(t_r) / log(10.0), -log(t_g) / log(10.0), -log(t_b) / log(10.0));
 
@@ -5579,6 +5595,8 @@ function initWebGL({ quiet = false } = {}) {
     u_alpha_guard_loc = gl.getUniformLocation(shaderProgram, "u_alpha_guard");
     u_positive_to_display_loc = gl.getUniformLocation(shaderProgram, "u_positive_to_display");
     u_camera_native_display_loc = gl.getUniformLocation(shaderProgram, "u_camera_native_display");
+    u_negative_unmix_loc = gl.getUniformLocation(shaderProgram, "u_negative_unmix");
+    u_has_negative_unmix_loc = gl.getUniformLocation(shaderProgram, "u_has_negative_unmix");
     
     gl.getExtension("OES_texture_float_linear");
     probePreviewTextureSupport();
@@ -7631,6 +7649,11 @@ function applyDevelopUniforms({
         u_camera_native_display_loc,
         currentCameraNativeDisplay && mode === 0 ? 1 : 0
     );
+    baseUniformMatrix3fv(u_negative_unmix_loc, false, currentNegativeUnmix);
+    baseUniform1i(
+        u_has_negative_unmix_loc,
+        currentHasNegativeUnmix && !currentCameraNativeDisplay && currentFilmPolarity !== 'positive' && mode === 0 ? 1 : 0
+    );
     baseUniform4f(u_crop_loc, cropRect.x, cropRect.y, cropRect.width, cropRect.height);
     
     const geometryUv = NexFilmGeometry.createInverseGeometryMatrix(
@@ -8359,8 +8382,13 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
         let headerLength = dataView.byteLength >= 28 ? 28 : 24;
         let positiveToDisplay = PROPHOTO_TO_LINEAR_SRGB;
         let cameraNativeDisplay = false;
-        if ((flags & 8) !== 0 && dataView.byteLength >= 64) {
-            const rowMajor = Array.from({ length: 9 }, (_, index) => dataView.getFloat32(28 + index * 4, true));
+        let negativeUnmix = IDENTITY_MAT3;
+        let hasNegativeUnmix = false;
+        if ((flags & 8) !== 0 && dataView.byteLength >= headerLength + 36) {
+            const rowMajor = Array.from(
+                { length: 9 },
+                (_, index) => dataView.getFloat32(28 + index * 4, true)
+            );
             if (rowMajor.every(Number.isFinite)) {
                 positiveToDisplay = new Float32Array([
                     rowMajor[0], rowMajor[3], rowMajor[6],
@@ -8369,7 +8397,38 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
                 ]);
                 cameraNativeDisplay = true;
             }
-            headerLength = 64;
+            headerLength += 36;
+        } else if ((flags & 16) !== 0 && dataView.byteLength >= headerLength + 36) {
+            // Flag 16: SourceNative display matrix (including Identity).
+            const rowMajor = Array.from(
+                { length: 9 },
+                (_, index) => dataView.getFloat32(28 + index * 4, true)
+            );
+            if (rowMajor.every(Number.isFinite)) {
+                positiveToDisplay = new Float32Array([
+                    rowMajor[0], rowMajor[3], rowMajor[6],
+                    rowMajor[1], rowMajor[4], rowMajor[7],
+                    rowMajor[2], rowMajor[5], rowMajor[8]
+                ]);
+            }
+            cameraNativeDisplay = false;
+            headerLength += 36;
+        }
+        if ((flags & 32) !== 0 && dataView.byteLength >= headerLength + 36) {
+            // Flag 32: pre-log negative crosstalk unmixing matrix.
+            const rowMajor = Array.from(
+                { length: 9 },
+                (_, index) => dataView.getFloat32(headerLength + index * 4, true)
+            );
+            if (rowMajor.every(Number.isFinite)) {
+                negativeUnmix = new Float32Array([
+                    rowMajor[0], rowMajor[3], rowMajor[6],
+                    rowMajor[1], rowMajor[4], rowMajor[7],
+                    rowMajor[2], rowMajor[5], rowMajor[8]
+                ]);
+                hasNegativeUnmix = true;
+            }
+            headerLength += 36;
         }
         const pixels = new Uint16Array(arrayBuffer, byteOffset + headerLength, width * height * 4);
         const wasShowingAnalyzedPositive = currentFilmPolarity === 'positive'
@@ -8400,6 +8459,8 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
         tex = nextTexture;
         currentPositiveToDisplay = positiveToDisplay;
         currentCameraNativeDisplay = cameraNativeDisplay;
+        currentNegativeUnmix = negativeUnmix;
+        currentHasNegativeUnmix = hasNegativeUnmix;
         proxyTextureRevision += 1;
         previewMipmapDirty = false;
         previewMipmapFilterLowered = false;
@@ -12111,6 +12172,8 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
             }
         }
         proxyPixels = null;
+        currentNegativeUnmix = IDENTITY_MAT3;
+        currentHasNegativeUnmix = false;
         proxyWidth = 0;
         proxyHeight = 0;
         readyProxyIds.delete(id);
@@ -14144,6 +14207,7 @@ async function doAutoColor(targetId = activeId, generation = developOperationRev
 
     await updateBackendParams(targetId, saveCurrentState(), generation);
     if (targetId !== activeId || generation !== developOperationRevision) return false;
+    histogramReadbackReady = false;
     renderWebGL();
     return true;
 }
@@ -16243,6 +16307,7 @@ function handlePreviewCanvasClick(e) {
         positiveToDisplay: (!isLegacy && !isCaptureCorrected)
             ? currentPositiveToDisplay
             : null,
+        negativeUnmix: (!isLegacy && !isCaptureCorrected && !currentCameraNativeDisplay && currentFilmPolarity !== 'positive' && currentHasNegativeUnmix) ? currentNegativeUnmix : null,
         maxOffset: CHANNEL_CONTROL_SCALE,
     });
     if (!offsets) {
@@ -18414,6 +18479,8 @@ function resetWebGLObjectReferences({ clearProxyData = false, clearContext = fal
     }
     if (clearProxyData) {
         proxyPixels = null;
+        currentNegativeUnmix = IDENTITY_MAT3;
+        currentHasNegativeUnmix = false;
         proxyCache.clear();
         readyProxyIds.clear();
     }

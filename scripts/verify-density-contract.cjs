@@ -936,4 +936,213 @@ assert.match(
     'the preview canvas must pin a dark background behind the alpha-capable context',
 );
 
+// v1.3 Phase 3: proxy metadata for SourceNative display and pre-log negative
+// unmixing, plus the matching WebGL and eyedropper guards.
+assert.match(
+    mainSource,
+    /const IDENTITY_MAT3 = new Float32Array\(\[1, 0, 0, 0, 1, 0, 0, 0, 1\]\);/,
+    'the identity 3x3 matrix must be available for proxy defaults and resets',
+);
+assert.match(mainSource, /let currentNegativeUnmix = IDENTITY_MAT3;/);
+assert.match(mainSource, /let currentHasNegativeUnmix = false;/);
+assert.match(mainSource, /let u_negative_unmix_loc;/);
+assert.match(mainSource, /let u_has_negative_unmix_loc;/);
+
+const proxyHeaderParse = mainSource.match(
+    /let headerLength = dataView\.byteLength >= 28 \? 28 : 24;[\s\S]*?const pixels = new Uint16Array\(arrayBuffer, byteOffset \+ headerLength, width \* height \* 4\);/
+)?.[0] || '';
+assert.ok(proxyHeaderParse.length > 500, 'the proxy header parser was not found');
+assert.match(proxyHeaderParse, /let negativeUnmix = IDENTITY_MAT3;/);
+assert.match(proxyHeaderParse, /let hasNegativeUnmix = false;/);
+assert.match(
+    proxyHeaderParse,
+    /if \(\(flags & 8\) !== 0 && dataView\.byteLength >= headerLength \+ 36\) \{/
+);
+assert.match(
+    proxyHeaderParse,
+    /\} else if \(\(flags & 16\) !== 0 && dataView\.byteLength >= headerLength \+ 36\) \{/
+);
+assert.match(
+    proxyHeaderParse,
+    /if \(\(flags & 32\) !== 0 && dataView\.byteLength >= headerLength \+ 36\) \{/
+);
+assert.equal(
+    (proxyHeaderParse.match(/headerLength \+= 36;/g) || []).length,
+    3,
+    'each optional proxy matrix header must append exactly 36 bytes',
+);
+const sourceNativeHeaderBranch = proxyHeaderParse.match(
+    /else if \(\(flags & 16\) !== 0[\s\S]*?(?=\n        \}\n        if \(\(flags & 32\))/
+)?.[0] || '';
+assert.ok(
+    sourceNativeHeaderBranch.length > 100,
+    'the SourceNative proxy header branch was not found',
+);
+assert.match(
+    sourceNativeHeaderBranch,
+    /if \(rowMajor\.every\(Number\.isFinite\)\) \{\s*positiveToDisplay = new Float32Array\(\[/,
+    'flag 16 must accept any finite display matrix, including Identity',
+);
+assert.doesNotMatch(
+    sourceNativeHeaderBranch,
+    /determinant|Math\.abs/,
+    'flag 16 must not reject the Identity SourceNative matrix',
+);
+assert.match(sourceNativeHeaderBranch, /cameraNativeDisplay = false;/);
+assert.match(sourceNativeHeaderBranch, /headerLength \+= 36;/);
+const negativeUnmixHeaderBranch = proxyHeaderParse.match(
+    /if \(\(flags & 32\) !== 0[\s\S]*?headerLength \+= 36;/
+)?.[0] || '';
+assert.ok(
+    negativeUnmixHeaderBranch.length > 100,
+    'the negative unmix proxy header branch was not found',
+);
+assert.match(
+    negativeUnmixHeaderBranch,
+    /dataView\.getFloat32\(headerLength \+ index \* 4, true\)/,
+    'flag 32 must be read after the optional display matrix',
+);
+assert.match(
+    negativeUnmixHeaderBranch,
+    /rowMajor\[0\], rowMajor\[3\], rowMajor\[6\],\s*rowMajor\[1\], rowMajor\[4\], rowMajor\[7\],\s*rowMajor\[2\], rowMajor\[5\], rowMajor\[8\]/,
+    'flag 32 must transpose the row-major matrix for uniformMatrix3fv',
+);
+assert.match(negativeUnmixHeaderBranch, /hasNegativeUnmix = true;/);
+assert.match(negativeUnmixHeaderBranch, /headerLength \+= 36;/);
+assert.match(
+    mainSource,
+    /currentPositiveToDisplay = positiveToDisplay;[\s\S]{0,120}?currentCameraNativeDisplay = cameraNativeDisplay;[\s\S]{0,120}?currentNegativeUnmix = negativeUnmix;[\s\S]{0,120}?currentHasNegativeUnmix = hasNegativeUnmix;/,
+    'proxy matrices must commit atomically with the texture metadata',
+);
+const resetWebGLRefsBody = mainSource.match(
+    /function resetWebGLObjectReferences\([\s\S]*?\n\}/
+)?.[0] || '';
+assert.match(
+    resetWebGLRefsBody,
+    /if \(clearProxyData\) \{\s*proxyPixels = null;[\s\S]{0,120}?currentNegativeUnmix = IDENTITY_MAT3;[\s\S]{0,80}?currentHasNegativeUnmix = false;/,
+    'clearing proxy data must reset the negative unmix matrix',
+);
+assert.match(selectImageReset, /currentNegativeUnmix = IDENTITY_MAT3;/);
+assert.match(selectImageReset, /currentHasNegativeUnmix = false;/);
+
+const fragmentShaderSource = mainSource.match(
+    /const fsSource = `([\s\S]*?)`;\n/
+)?.[1] || '';
+assert.ok(fragmentShaderSource.length > 1000, 'the WebGL fragment shader was not found');
+assert.match(fragmentShaderSource, /uniform mat3 u_negative_unmix;/);
+assert.match(fragmentShaderSource, /uniform int u_has_negative_unmix;/);
+assert.match(
+    fragmentShaderSource,
+    /if \(u_film_polarity != 0\) \{[\s\S]*?\} else \{\s*vec3 neg_rgb = raw_rgb;\s*if \(u_has_negative_unmix != 0 && u_legacy_pipeline == 0 && u_capture_corrected_pipeline == 0 && u_camera_native_display == 0 && u_mode == 0\) \{\s*neg_rgb = max\(u_negative_unmix \* raw_rgb, vec3\(epsilon\)\);\s*\}\s*float t_r = u_capture_corrected_pipeline != 0 \? neg_rgb\.r : max\(neg_rgb\.r, epsilon\);\s*float t_g = u_capture_corrected_pipeline != 0 \? neg_rgb\.g : max\(neg_rgb\.g, epsilon\);\s*float t_b = u_capture_corrected_pipeline != 0 \? neg_rgb\.b : max\(neg_rgb\.b, epsilon\);/,
+    'negative unmixing must run only in the modern colour-negative branch before -log10',
+);
+assert.doesNotMatch(
+    stagingBranch,
+    /u_negative_unmix/,
+    'the staging negative view must never apply negative unmixing',
+);
+assert.match(
+    mainSource,
+    /u_has_negative_unmix_loc,\s*currentHasNegativeUnmix && !currentCameraNativeDisplay && currentFilmPolarity !== 'positive' && mode === 0 \? 1 : 0/,
+    'negative unmixing must be gated off for CameraNative, positives, and B&W',
+);
+assert.match(
+    wbHandler,
+    /negativeUnmix:\s*\(!isLegacy && !isCaptureCorrected && !currentCameraNativeDisplay && currentFilmPolarity !== 'positive' && currentHasNegativeUnmix\)\s*\? currentNegativeUnmix : null/,
+    'the white-balance eyedropper must use the active negative unmix matrix',
+);
+
+const autoColorDMinIndex = doAutoColorBody.indexOf('currentDMin = batchState.dmin;');
+const autoColorDMaxIndex = doAutoColorBody.indexOf('currentDMax = batchState.dmax;');
+const autoColorHistogramResetIndex = doAutoColorBody.indexOf('histogramReadbackReady = false;');
+const autoColorRenderIndex = doAutoColorBody.lastIndexOf('renderWebGL();');
+assert.ok(
+    autoColorDMinIndex >= 0
+        && autoColorDMaxIndex >= 0
+        && autoColorHistogramResetIndex > Math.max(autoColorDMinIndex, autoColorDMaxIndex)
+        && autoColorHistogramResetIndex < autoColorRenderIndex,
+    'doAutoColor must invalidate histogram readback after committing endpoints and before rendering',
+);
+
+const negativeUnmixConfig = {
+    dMin: [0.02, 0.04, 0.03],
+    dMax: [1.20, 1.40, 1.10],
+    baseDensity: [0.08, 0.10, 0.06],
+};
+const negativeUnmixColumnMajor = [
+    1.00, 0.25, 0.12,
+    0.00, 0.75, 0.08,
+    0.00, 0.00, 0.80,
+];
+const negativeUnmixInput = [0.52, 0.34, 0.21];
+const negativeUnmixTransmission = multiplyColumnMajorMatrix3(
+    negativeUnmixColumnMajor,
+    negativeUnmixInput
+).map(value => Math.max(value, 1e-6));
+const negativeUnmixOffsets = solveWhiteBalanceExposureOffsets({
+    transmission: negativeUnmixInput,
+    baseDensity: negativeUnmixConfig.baseDensity,
+    dMin: negativeUnmixConfig.dMin,
+    dMax: negativeUnmixConfig.dMax,
+    negativeUnmix: negativeUnmixColumnMajor,
+});
+assert.ok(Array.isArray(negativeUnmixOffsets), 'negative unmix white-balance solve failed');
+const negativeUnmixRendered = negativeNormalized(
+    negativeUnmixTransmission,
+    negativeUnmixConfig,
+    negativeUnmixOffsets
+);
+assert.ok(
+    valueRange(negativeUnmixRendered) < 1e-6,
+    `unmix -> -log10 -> norm stayed split: ${negativeUnmixRendered}`,
+);
+const directUnmixedOffsets = solveWhiteBalanceExposureOffsets({
+    transmission: negativeUnmixTransmission,
+    baseDensity: negativeUnmixConfig.baseDensity,
+    dMin: negativeUnmixConfig.dMin,
+    dMax: negativeUnmixConfig.dMax,
+});
+negativeUnmixOffsets.forEach((value, channel) => assertClose(
+    value,
+    directUnmixedOffsets[channel],
+    1e-12,
+    `negative unmix channel ${channel} drifted from pre-unmixed transmission`,
+));
+const negativeUnmixIgnoredRendered = negativeNormalized(
+    negativeUnmixInput,
+    negativeUnmixConfig,
+    negativeUnmixOffsets
+);
+assert.ok(
+    valueRange(negativeUnmixIgnoredRendered) > 1e-4,
+    'the negative unmix fixture must distinguish applying the matrix from ignoring it',
+);
+
+const positiveIgnoredUnmix = solveWhiteBalanceExposureOffsets({
+    transmission: positivePlainTransmission,
+    dMin: positivePlainConfig.dMin,
+    dMax: positivePlainConfig.dMax,
+    isPositive: true,
+    negativeUnmix: negativeUnmixColumnMajor,
+});
+assert.deepEqual(
+    positiveIgnoredUnmix,
+    positivePlainOffsets,
+    'isPositive must ignore negativeUnmix bit for bit',
+);
+const legacyIgnoredUnmix = solveWhiteBalanceExposureOffsets({
+    transmission: legacyTransmission,
+    baseDensity: legacyNegativeConfig.baseDensity,
+    dMin: legacyNegativeConfig.dMin,
+    dMax: legacyNegativeConfig.dMax,
+    isLegacy: true,
+    masterExposure: legacyNegativeConfig.masterExposure,
+    negativeUnmix: negativeUnmixColumnMajor,
+});
+assert.deepEqual(
+    legacyIgnoredUnmix,
+    legacyOffsets,
+    'isLegacy must ignore negativeUnmix bit for bit',
+);
+
 console.log('Density-domain white balance contract verified.');
