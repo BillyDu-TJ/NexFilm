@@ -31,7 +31,10 @@ const {
     validateContactSheetFilename,
     contactSheetExtension,
 } = window.NexFilmContactSheet;
-const { getNeutralExposureOffsets } = window.NexFilmDensity;
+const {
+    getNeutralExposureOffsets,
+    solveWhiteBalanceExposureOffsets,
+} = window.NexFilmDensity;
 const {
     getHistogramScale,
     getHistogramY,
@@ -4534,6 +4537,19 @@ function updatePolarityUI() {
         needsPrimaryAction,
     );
     updateAutoInvertAvailability();
+    updateWbEyedropperAvailability();
+}
+
+function updateWbEyedropperAvailability() {
+    if (typeof btnWbEyedropper === 'undefined' || !btnWbEyedropper) return;
+    const unavailable = !activeId
+        || currentFilmMode === 'BW'
+        || (currentFilmPolarity !== 'positive'
+            && !(currentInversionEnabled && proxyHasAnalyzedBase));
+    btnWbEyedropper.disabled = unavailable;
+    if (unavailable && isEyedropperActive) {
+        setEyedropperActive(false);
+    }
 }
 // Base analysis belongs to an image, not to the currently displayed buffer.
 // Keep it while a proxy is reloaded after Auto Invert.
@@ -4875,6 +4891,22 @@ function initWebGL({ quiet = false } = {}) {
         float excess = maximum - knee;
         float compressed = knee + (span * excess) / (span + excess);
         return rgb * (compressed / maximum);
+    }
+
+    vec3 rolloffProPhotoDisplay(vec3 rgb) {
+        float min_c = min(rgb.r, min(rgb.g, rgb.b));
+        if (min_c < 0.0) {
+            float y = max(getLuma(rgb), 0.0);
+            float denom = y - min_c;
+            if (denom > 1e-6) {
+                float t = clamp(y / denom, 0.0, 1.0);
+                rgb = vec3(y) + (rgb - vec3(y)) * t;
+            } else {
+                rgb = vec3(y);
+            }
+        }
+        rgb = max(rgb, vec3(0.0));
+        return rolloffHighlights(rgb, 0.88, 1.0);
     }
 
     float applyCameraDisplayGammaChannel(float value, float inv_gamma) {
@@ -5290,6 +5322,7 @@ function initWebGL({ quiet = false } = {}) {
         
         bool modernPipeline = u_legacy_pipeline == 0 && u_capture_corrected_pipeline == 0;
         bool cameraNativeDisplay = modernPipeline && u_mode == 0 && u_camera_native_display != 0;
+        bool proPhotoNegativeDisplay = modernPipeline && u_film_polarity == 0 && u_mode == 0 && !cameraNativeDisplay;
         vec3 work = modernPipeline ? max(norm, 0.0) : clamp(norm, 0.0, 1.0);
         if (u_film_polarity != 0) {
             if (modernPipeline && u_mode == 0) {
@@ -5319,7 +5352,9 @@ function initWebGL({ quiet = false } = {}) {
         float safe_gamma = max(u_gamma, 1e-6);
         vec3 display_linear = cameraNativeDisplay
             ? rolloffHighlights(work, 0.85, 0.990)
-            : clamp(work, 0.0, 1.0);
+            : proPhotoNegativeDisplay
+                ? rolloffProPhotoDisplay(work)
+                : clamp(work, 0.0, 1.0);
         bool hasPrintLut = u_has_lut == 1 && u_lut_stage == 1;
         vec3 base_display = u_film_polarity != 0
             ? linearSrgbToDisplay(pow(display_linear, vec3(1.0 / safe_gamma)))
@@ -8440,6 +8475,7 @@ function setMode(mode) {
         sliders.tint.el.disabled = true;
     }
     updateFilmModeButtons();
+    updateWbEyedropperAvailability();
 }
 
 function updateDMinMaxDisplay() {
@@ -9439,7 +9475,7 @@ function enableUI() {
 
     document.getElementById('btn-copy-settings').disabled = false;
     if (copiedSettings) document.getElementById('btn-paste-settings').disabled = false;
-    document.getElementById('btn-wb-eyedropper').disabled = false;
+    updateWbEyedropperAvailability();
     void renderDevelopCalibrationProfile();
     // `enableUI` runs after the active pipeline is loaded and re-enables all
     // sliders in its generic setup. Re-apply the route-specific lock here.
@@ -9485,7 +9521,9 @@ function disableUI() {
 
     document.getElementById('btn-copy-settings').disabled = true;
     document.getElementById('btn-paste-settings').disabled = true;
-    document.getElementById('btn-wb-eyedropper').disabled = true;
+    updateWbEyedropperAvailability();
+    if (isEyedropperActive) setEyedropperActive(false);
+    btnWbEyedropper.disabled = true;
     developCalibrationProfileSelect.disabled = true;
     updateLutControlAvailability();
     updateFilmModeButtons();
@@ -10724,9 +10762,11 @@ function mountVirtualLibraryGrid(items) {
                 libraryGrid.appendChild(element);
             }
             element.style.position = 'absolute';
+            element.style.left = `${column * (itemWidth + gap)}px`;
+            element.style.top = `${row * rowStride}px`;
             element.style.width = `${itemWidth}px`;
             element.style.height = `${itemHeight}px`;
-            element.style.transform = `translate3d(${column * (itemWidth + gap)}px, ${row * rowStride}px, 0)`;
+            element.style.transform = 'none';
         }
     };
 
@@ -15218,20 +15258,20 @@ function updateDevelopSamplingCursor() {
 function setSprocketPickerActive(active) {
     isSprocketPickerActive = Boolean(active);
     btnSprocketPicker.classList.toggle('bg-zinc-600', isSprocketPickerActive);
-    if (isSprocketPickerActive) {
-        isEyedropperActive = false;
-        btnWbEyedropper.classList.remove('text-white');
-    }
+    if (isSprocketPickerActive && isEyedropperActive) setEyedropperActive(false);
     updateDevelopSamplingCursor();
 }
 
 function setEyedropperActive(active) {
     isEyedropperActive = Boolean(active);
-    btnWbEyedropper.classList.toggle('text-white', isEyedropperActive);
+    btnWbEyedropper.classList.toggle('is-active', isEyedropperActive);
+    btnWbEyedropper.setAttribute('aria-pressed', String(isEyedropperActive));
     if (isEyedropperActive) {
-        isSprocketPickerActive = false;
-        btnSprocketPicker.classList.remove('bg-zinc-600');
+        if (isSprocketPickerActive) setSprocketPickerActive(false);
         if (isCropMode) setCropMode(false);
+        if (isDustMode) setDustMode(false);
+        if (isPerspectiveMode) setPerspectiveMode(false);
+        if (isCalibrationMode) exitCalibrationMode();
     }
     updateDevelopSamplingCursor();
 }
@@ -15240,7 +15280,8 @@ function clearDevelopSamplingTools() {
     isSprocketPickerActive = false;
     isEyedropperActive = false;
     btnSprocketPicker.classList.remove('bg-zinc-600');
-    btnWbEyedropper.classList.remove('text-white');
+    btnWbEyedropper.classList.toggle('is-active', isEyedropperActive);
+    btnWbEyedropper.setAttribute('aria-pressed', String(isEyedropperActive));
     updateDevelopSamplingCursor();
 }
 
@@ -16113,8 +16154,12 @@ function bindPreviewCanvasInteractions() {
 }
 
 function handlePreviewCanvasClick(e) {
-    if (!isEyedropperActive || !proxyPixels || !activeId) return;
-    
+    if (!isEyedropperActive || !proxyPixels || !activeId
+        || currentFilmMode === 'BW' || isSpacePressed || isPanning) return;
+    if (currentFilmPolarity !== 'positive'
+        && !(currentInversionEnabled && proxyHasAnalyzedBase)) return;
+    if (proxyWidth <= 0 || proxyHeight <= 0) return;
+
     const rect = previewCanvas.getBoundingClientRect();
     const displayU = (e.clientX - rect.left) / rect.width;
     const displayV = (e.clientY - rect.top) / rect.height;
@@ -16137,9 +16182,18 @@ function handlePreviewCanvasClick(e) {
         )
         : null;
     if (!sourceUv || sourceUv.some(value => !Number.isFinite(value) || value < 0 || value > 1)) return;
+
+    const isLegacy = currentPipelineContract === 'legacy_v1'
+        || currentProxyDomain === 'legacy_linear_srgb';
+    const isCaptureCorrected = currentProxyDomain === 'relative_transmission_rgb';
+    const decodeTransport = !isLegacy && !isCaptureCorrected;
+    const toTransmission = decodeTransport
+        ? sample => NexFilmColorScience.decodeProPhotoTransportSample(sample / 65535.0)
+        : sample => sample / 65535.0;
+
     const px = Math.min(proxyWidth - 1, Math.floor(sourceUv[0] * proxyWidth));
     const py = Math.min(proxyHeight - 1, Math.floor(sourceUv[1] * proxyHeight));
-    
+
     let sumR = 0, sumG = 0, sumB = 0;
     let count = 0;
     const radius = 2;
@@ -16149,58 +16203,86 @@ function handlePreviewCanvasClick(e) {
             const ny = py + dy;
             if (nx >= 0 && nx < proxyWidth && ny >= 0 && ny < proxyHeight) {
                 const idx = (ny * proxyWidth + nx) * 4;
-                sumR += proxyPixels[idx];
-                sumG += proxyPixels[idx + 1];
-                sumB += proxyPixels[idx + 2];
+                if (isCaptureCorrected) {
+                    const aNorm = proxyPixels[idx + 3] / 65535.0;
+                    if (aNorm < 0.5) continue;
+                    const alpha = Math.max(aNorm, 1e-5);
+                    sumR += toTransmission(proxyPixels[idx]) / alpha;
+                    sumG += toTransmission(proxyPixels[idx + 1]) / alpha;
+                    sumB += toTransmission(proxyPixels[idx + 2]) / alpha;
+                } else {
+                    sumR += toTransmission(proxyPixels[idx]);
+                    sumG += toTransmission(proxyPixels[idx + 1]);
+                    sumB += toTransmission(proxyPixels[idx + 2]);
+                }
                 count++;
             }
         }
     }
-    
-    if (count > 0) {
-        const avgR = sumR / count;
-        const avgG = sumG / count;
-        const avgB = sumB / count;
-        const isLegacy = currentPipelineContract === 'legacy_v1'
-            || currentProxyDomain === 'legacy_linear_srgb';
-        const isCaptureCorrected = currentProxyDomain === 'relative_transmission_rgb';
-        const decodeTransport = !isLegacy && !isCaptureCorrected;
-        const toTransmission = decodeTransport
-            ? sample => NexFilmColorScience.decodeProPhotoTransportSample(sample / 65535.0)
-            : sample => sample / 65535.0;
-        
-        const epsilon = 1e-6;
-        const tR = Math.max(toTransmission(avgR), epsilon);
-        const tG = Math.max(toTransmission(avgG), epsilon);
-        const tB = Math.max(toTransmission(avgB), epsilon);
-        
-        const rawDensity = [
-            -Math.log10(tR) - currentBaseDensity[0],
-            -Math.log10(tG) - currentBaseDensity[1],
-            -Math.log10(tB) - currentBaseDensity[2],
-        ];
-        const currentExpG = parseFloat(sliders.expg.el.value) * CHANNEL_CONTROL_SCALE;
-        const [targetExpR, , targetExpB] = getNeutralExposureOffsets(rawDensity, currentExpG);
-        const sliderExpR = Math.max(-1, Math.min(1, targetExpR / CHANNEL_CONTROL_SCALE));
-        const sliderExpB = Math.max(-1, Math.min(1, targetExpB / CHANNEL_CONTROL_SCALE));
-        
-        pushUndoState();
-        
-        sliders.expr.el.value = sliderExpR;
-        sliders.expb.el.value = sliderExpB;
-        
-        sliders.expr.val.textContent = sliderExpR.toFixed(3);
-        sliders.expb.val.textContent = sliderExpB.toFixed(3);
-        
-        updateSliderTrack(sliders.expr.el);
-        updateSliderTrack(sliders.expb.el);
-        
-        updateBackendParams();
-        requestRender();
-        
+
+    if (count === 0) {
         setEyedropperActive(false);
-        showToast("White Balance updated.", "success");
+        showToast("Unable to sample white balance from this area.", "error");
+        return;
     }
+    const avgR = sumR / count;
+    const avgG = sumG / count;
+    const avgB = sumB / count;
+    const { dMin: effectiveDMin, dMax: effectiveDMax } = effectiveDensityEndpoints();
+    const offsets = solveWhiteBalanceExposureOffsets({
+        transmission: [avgR, avgG, avgB],
+        baseDensity: currentBaseDensity,
+        dMin: effectiveDMin,
+        dMax: effectiveDMax,
+        isLegacy,
+        isPositive: currentFilmPolarity === 'positive',
+        masterExposure: parseFloat(sliders.exposure.el.value) || 0,
+        positivePreprocess: currentFilmPolarity === 'positive'
+            ? normalizePositivePreprocess(currentPositivePreprocess)
+            : null,
+        positiveToDisplay: (!isLegacy && !isCaptureCorrected)
+            ? currentPositiveToDisplay
+            : null,
+        maxOffset: CHANNEL_CONTROL_SCALE,
+    });
+    if (!offsets) {
+        setEyedropperActive(false);
+        showToast("Unable to sample white balance from this area.", "error");
+        return;
+    }
+
+    const sliderValues = offsets.map(
+        value => Math.max(-1, Math.min(1, value / CHANNEL_CONTROL_SCALE))
+    );
+    pushUndoState();
+    sliders.expr.el.value = sliderValues[0];
+    sliders.expg.el.value = sliderValues[1];
+    sliders.expb.el.value = sliderValues[2];
+    sliders.expr.val.textContent = sliderValues[0].toFixed(3);
+    sliders.expg.val.textContent = sliderValues[1].toFixed(3);
+    sliders.expb.val.textContent = sliderValues[2].toFixed(3);
+    updateSliderTrack(sliders.expr.el);
+    updateSliderTrack(sliders.expg.el);
+    updateSliderTrack(sliders.expb.el);
+
+    const sampledId = activeId;
+    const generation = developOperationRevision;
+    const paramsSnapshot = saveCurrentState();
+    histogramReadbackReady = false;
+    setEyedropperActive(false);
+    requestRender();
+    void updateBackendParams(sampledId, paramsSnapshot, generation)
+        .then(() => {
+            if (sampledId === activeId && generation === developOperationRevision) {
+                requestThumbnailSync();
+            }
+        })
+        .catch(error => {
+            if (String(error).includes('STALE_DEVELOPMENT_OPERATION')) return;
+            console.error('Failed to save white balance', error);
+            showToast('Could not save white balance: ' + error, 'error');
+        });
+    showToast("White Balance updated.", "success");
 }
 
 // Contact sheet preview and high-quality export.
@@ -17715,7 +17797,10 @@ document.addEventListener('click', event => {
     if (!event.target.closest('#native-menu-bar .menu-group')) closeApplicationMenus();
 });
 document.addEventListener('keydown', event => {
-    if (event.key === 'Escape') closeApplicationMenus({ restoreFocus: true });
+    if (event.key === 'Escape') {
+        if (isEyedropperActive) setEyedropperActive(false);
+        closeApplicationMenus({ restoreFocus: true });
+    }
 });
 
 document.getElementById('menu-view-library')?.addEventListener('click', () => {

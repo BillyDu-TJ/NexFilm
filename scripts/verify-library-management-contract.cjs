@@ -41,7 +41,7 @@ assert.match(
 // the batch leaves them out instead of developing the leader as a photograph.
 assert.match(
     main,
-    /rollCalibrationFramePaths\(rollId\)[\s\S]*frame => !calibrationPaths\.has\(normalizePath\(frame\.file_path\)\)/,
+    /const developmentFrames = fetchedFrameItems\.filter\([\s\S]{0,80}?frame => !isRollCalibrationFrame\(rollId, frame\)/,
     'Roll auto invert must skip the frames the Roll was calibrated from',
 );
 assert.match(
@@ -211,6 +211,29 @@ assert.doesNotMatch(
     pipelineRequiresFilmArea,
     /isLooseImportRoll/,
     'Loose imports must not bypass Film Area when a density endpoint is missing',
+);
+
+const mountVirtualLibraryGrid = main.match(
+    /function mountVirtualLibraryGrid\(items\) \{[\s\S]*?\n\}/
+)?.[0] || '';
+assert.ok(
+    mountVirtualLibraryGrid.length > 500,
+    'mountVirtualLibraryGrid body was not found'
+);
+assert.match(
+    mountVirtualLibraryGrid,
+    /element\.style\.left = `\$\{column \* \(itemWidth \+ gap\)\}px`;/,
+    'Virtual Library cards must be positioned horizontally with left'
+);
+assert.match(
+    mountVirtualLibraryGrid,
+    /element\.style\.top = `\$\{row \* rowStride\}px`;/,
+    'Virtual Library cards must be positioned vertically with top'
+);
+assert.doesNotMatch(
+    mountVirtualLibraryGrid,
+    /element\.style\.transform = `translate3d\(/,
+    'Virtual Library cards must not position with a transform'
 );
 
 assert.match(main, /libDiv\.onmousedown = event =>[\s\S]*?clearNativeSelection\(event\)/);
