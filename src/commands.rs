@@ -358,6 +358,37 @@ mod user_bugfix_v13_phase_a_tests {
     }
 
     #[test]
+    fn camera_native_base_keeps_the_legacy_channel_tail_clamp() {
+        let mut image = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(64, 64);
+        for (_, y) in (0..64).enumerate() {
+            for x in 0..64 {
+                let pixel = if y < 19 {
+                    [0.85, 0.85, 0.10]
+                } else {
+                    [0.25, 0.35, 0.85]
+                };
+                image.put_pixel(x as u32, y, Rgb(pixel));
+            }
+        }
+        let geom = full_frame_geometry();
+        let (source_native_base, _) = compute_auto_base_f32(&image, &geom).unwrap();
+        assert!(
+            (source_native_base[2] - 1.0).abs() < 1.0e-3,
+            "SourceNative must keep the co-sited luma tail: {source_native_base:?}"
+        );
+        let (camera_native_base, _) =
+            compute_auto_base_f32_with_channel_clamp(&image, &geom, true).unwrap();
+        let legacy = -(0.85f32).log10();
+        for channel in 0..3 {
+            assert!(
+                (camera_native_base[channel] - legacy).abs() < 1.0e-3,
+                "CameraNative base channel {channel} must keep the legacy per-channel clamp: \
+                 {camera_native_base:?}"
+            );
+        }
+    }
+
+    #[test]
     fn content_limits_raise_d_max_to_the_channel_high_percentile() {
         // Highest luma-density pixels are red/green dense but blue clear; the
         // frame's real blue d_max lives in a separate low-luma pixel group.
@@ -652,10 +683,13 @@ mod phase2_source_native_tests {
             true,
         );
         let flags = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
-        assert_eq!(flags & (8 | 16 | 32), 8 | 32);
-        assert_eq!(bytes.len(), 100 + 2 * 8);
+        assert_eq!(
+            flags & (8 | 16 | 32),
+            8,
+            "CameraNative must not advertise negative unmix or SourceNative display"
+        );
+        assert_eq!(bytes.len(), 64 + 2 * 8);
         assert_eq!(parse_header_matrix(&bytes, 28), NIKON_CAMERA_TO_SRGB);
-        assert_eq!(parse_header_matrix(&bytes, 64), TEST_UNMIX);
 
         // An unmix-only header places the matrix at offset 28 and yields a
         // 64-byte header (28 fixed + 36 matrix).
@@ -817,15 +851,34 @@ mod phase2_source_native_tests {
         working_to_display: [f32; 9],
         unmix: [f32; 9],
     ) -> (ImageBuffer<Rgb<u16>, Vec<u16>>, AutoColorLimits) {
-        let base = estimate_film_base_f32_with_unmix(proxy, geom, true);
+        let (limits, state) =
+            analyze_abnormal_source_native(proxy, geom, working_to_display, unmix);
+        let mut params = negative_color_params();
+        params.density.d_min = limits.d_min;
+        params.density.d_max = limits.d_max;
+        let base_color = base_color_from_density([0.0; 3]);
+        let rendered =
+            render_f32_shader_equivalent(proxy, None, &params, geom, &base_color, &state, None);
+        (rendered, limits)
+    }
+
+    fn analyze_abnormal_source_native(
+        proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        geom: &GeometryState,
+        working_to_display: [f32; 9],
+        unmix: [f32; 9],
+    ) -> (AutoColorLimits, PipelineState) {
+        let unmixed = apply_negative_unmix_to_buffer(proxy, unmix);
+        let base = estimate_film_base_f32_with_unmix(&unmixed, geom, true, false);
         assert_eq!(base.state, FilmBaseState::ContentFallback);
         let base_density = [0.0; 3];
         let mut limits = compute_content_limits_f32_with_bounds_for_source(
-            proxy,
+            &unmixed,
             None,
             geom,
             base_density,
             None,
+            true,
             true,
         )
         .unwrap();
@@ -835,19 +888,13 @@ mod phase2_source_native_tests {
             base_density,
             true,
         );
-        let mut params = negative_color_params();
-        params.density.d_min = limits.d_min;
-        params.density.d_max = limits.d_max;
         let mut state = source_native_negative_state();
         state.processing_report.working_to_display = Some(working_to_display);
         state.processing_report.negative_unmix_matrix = Some(unmix);
         state.render_mapping.mode = RenderMode::PreserveTone;
         state.render_mapping.density_low = limits.d_min;
         state.render_mapping.density_high = limits.d_max;
-        let base_color = base_color_from_density(base_density);
-        let rendered =
-            render_f32_shader_equivalent(proxy, None, &params, geom, &base_color, &state, None);
-        (rendered, limits)
+        (limits, state)
     }
 
     fn render_abnormal_legacy_prophoto(
@@ -880,7 +927,7 @@ mod phase2_source_native_tests {
         geom: &GeometryState,
         working_to_display: Option<[f32; 9]>,
     ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
-        let base_est = estimate_film_base_f32_with_unmix(proxy, geom, false);
+        let base_est = estimate_film_base_f32_with_unmix(proxy, geom, false, false);
         let base_density = if base_est.is_trusted() {
             base_est.density
         } else {
@@ -894,6 +941,7 @@ mod phase2_source_native_tests {
             base_density,
             None,
             prefer_achromatic,
+            false,
         )
         .unwrap();
         let spans = [
@@ -965,6 +1013,17 @@ mod phase2_source_native_tests {
         let means = sums.map(|value| value / total);
         let luma = (means[0] * 0.2126 + means[1] * 0.7152 + means[2] * 0.0722).max(1.0e-6);
         means.map(|value| value / luma)
+    }
+
+    fn mean_rgb(image: &ImageBuffer<Rgb<u16>, Vec<u16>>) -> [f64; 3] {
+        let mut sums = [0.0f64; 3];
+        for pixel in image.pixels() {
+            for channel in 0..3 {
+                sums[channel] += pixel.0[channel] as f64 / 65535.0;
+            }
+        }
+        let total = image.pixels().len().max(1) as f64;
+        sums.map(|value| value / total)
     }
 
     fn channel_clip_rate(image: &ImageBuffer<Rgb<u16>, Vec<u16>>, channel: usize) -> f64 {
@@ -1089,10 +1148,21 @@ mod phase2_source_native_tests {
             let after_red_clip = channel_clip_rate(&after, 0);
             let before_dark = dark_chroma(&before);
             let after_dark = dark_chroma(&after);
+            let before_mean = mean_rgb(&before);
+            let after_mean = mean_rgb(&after);
             println!(
-                "[Lucky v1.3] {name}: unmix={unmix:?} limits={:?}/{:?} red_clip={before_red_clip:.4}->{after_red_clip:.4} dark_chroma={before_dark:.4}->{after_dark:.4}",
+                "[Lucky v1.3] {name}: unmix={unmix:?} limits={:?}/{:?} mean={before_mean:?}->{after_mean:?} red_clip={before_red_clip:.4}->{after_red_clip:.4} dark_chroma={before_dark:.4}->{after_dark:.4}",
                 limits.d_min, limits.d_max
             );
+            if matches!(
+                name,
+                "000947900001.tif" | "000947900022.tif" | "000947900026.tif" | "000947900034.tif"
+            ) {
+                assert!(
+                    after_mean[1] <= after_mean[0] + 0.002,
+                    "{name}: overall green cast remains: mean RGB {after_mean:?}"
+                );
+            }
             assert!(
                 after_red_clip <= 0.20,
                 "{name}: excessive red clipping after root fix: {after_red_clip:.4}"
@@ -1212,6 +1282,7 @@ mod phase2_source_native_tests {
             base_density,
             None,
             true,
+            false,
         )
         .unwrap();
         let (_, _) =
@@ -4805,6 +4876,8 @@ fn build_response_buffer_from_proxy_with_state_and_params(
         .flatten()
         .filter(|matrix| is_valid_display_matrix(*matrix));
     let negative_unmix = ((flags & 2 != 0)
+        && camera_to_display.is_none()
+        && pipeline_state.processing_report.camera_to_display.is_none()
         && !params.film_polarity.is_positive()
         && params.film_mode == FilmMode::Color)
         .then_some(pipeline_state.processing_report.negative_unmix_matrix)
@@ -5111,6 +5184,14 @@ fn compute_auto_base_f32(
     proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
     geom: &GeometryState,
 ) -> Result<([f32; 3], f32), &'static str> {
+    compute_auto_base_f32_with_channel_clamp(proxy, geom, false)
+}
+
+fn compute_auto_base_f32_with_channel_clamp(
+    proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    geom: &GeometryState,
+    clamp_channels_to_p1: bool,
+) -> Result<([f32; 3], f32), &'static str> {
     // Smart Auto estimates a display-base candidate only from the selected
     // film geometry. It is never promoted to a physical anchor.
     if geom.calibration_points.is_none() {
@@ -5153,7 +5234,25 @@ fn compute_auto_base_f32(
             sum[channel] += -sample[channel].log10();
         }
     }
-    let density = sum.map(|value| value / tail as f32);
+    let density = std::array::from_fn(|channel| {
+        let mean = sum[channel] / tail as f32;
+        if clamp_channels_to_p1 {
+            // CameraNative RAWs keep the pre-v1.3 Phase A chimeric-tail guard
+            // so removing it for SourceNative scans cannot change RAW output.
+            let mut channel_density: Vec<f32> = values
+                .iter()
+                .map(|sample| -sample[channel].log10())
+                .collect();
+            let index = ((channel_density.len() as f64 * 0.01).floor() as usize)
+                .min(channel_density.len() - 1);
+            let low_p1 = *channel_density
+                .select_nth_unstable_by(index, |left, right| left.total_cmp(right))
+                .1;
+            mean.min(low_p1)
+        } else {
+            mean
+        }
+    });
     let confidence =
         (values.len() as f32 / (proxy.width() * proxy.height()).max(1) as f32).clamp(0.0, 1.0);
     Ok((density, confidence))
@@ -5385,13 +5484,14 @@ fn estimate_film_base_f32(
     proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
     geom: &GeometryState,
 ) -> FilmBaseEstimate {
-    estimate_film_base_f32_with_unmix(proxy, geom, false)
+    estimate_film_base_f32_with_unmix(proxy, geom, false, false)
 }
 
 fn estimate_film_base_f32_with_unmix(
     proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
     geom: &GeometryState,
     negative_unmix_applied: bool,
+    preserve_camera_native_channel_clamp: bool,
 ) -> FilmBaseEstimate {
     let invalid = |fallback_reason: &'static str| FilmBaseEstimate {
         density: [0.0; 3],
@@ -5432,29 +5532,33 @@ fn estimate_film_base_f32_with_unmix(
             Some(median_channel_density(&mut base_band))
         };
         // 2. Lowest-density tail inside the Film Area.
-        let (tail_density, tail_confidence, tail_usable) = match compute_auto_base_f32(proxy, geom)
-        {
-            Ok((density, confidence)) => {
-                let samples =
-                    (confidence * (proxy.width() * proxy.height()).max(1) as f32).round() as usize;
-                match validate_film_base_candidate(
-                    density,
-                    samples,
-                    FILM_BASE_TAIL_MIN_SAMPLES,
-                    FilmBaseCandidateKind::FilmAreaTail,
-                ) {
-                    Ok(()) => (density, confidence, true),
-                    Err(reason) => {
-                        gate_failure = Some(reason);
-                        (density, confidence, false)
+        let (tail_density, tail_confidence, tail_usable) =
+            match compute_auto_base_f32_with_channel_clamp(
+                proxy,
+                geom,
+                preserve_camera_native_channel_clamp && !negative_unmix_applied,
+            ) {
+                Ok((density, confidence)) => {
+                    let samples = (confidence * (proxy.width() * proxy.height()).max(1) as f32)
+                        .round() as usize;
+                    match validate_film_base_candidate(
+                        density,
+                        samples,
+                        FILM_BASE_TAIL_MIN_SAMPLES,
+                        FilmBaseCandidateKind::FilmAreaTail,
+                    ) {
+                        Ok(()) => (density, confidence, true),
+                        Err(reason) => {
+                            gate_failure = Some(reason);
+                            (density, confidence, false)
+                        }
                     }
                 }
-            }
-            Err(reason) => {
-                gate_failure = Some(reason);
-                ([0.0; 3], 0.0, false)
-            }
-        };
+                Err(reason) => {
+                    gate_failure = Some(reason);
+                    ([0.0; 3], 0.0, false)
+                }
+            };
 
         if let Some(band_density) = band_density {
             let validation = validate_film_base_candidate(
@@ -6034,6 +6138,7 @@ fn compute_content_limits_f32_with_bounds(
         base_density,
         physical_span,
         false,
+        false,
     )
 }
 
@@ -6044,6 +6149,7 @@ fn compute_content_limits_f32_with_bounds_for_source(
     base_density: [f32; 3],
     physical_span: Option<[f32; 3]>,
     prefer_achromatic: bool,
+    negative_unmix_applied: bool,
 ) -> Result<AutoColorLimits, String> {
     let samples = content_density_samples(proxy, quality, geom, base_density, physical_span);
     if samples.len() < 8 {
@@ -6065,7 +6171,7 @@ fn compute_content_limits_f32_with_bounds_for_source(
         .flatten();
     let (low, mut high) = match achromatic {
         Some(bounds) => bounds,
-        None => co_sited_density_extremes(samples)
+        None => co_sited_density_extremes(samples.clone())
             .ok_or_else(|| "The selected film area has no usable density range.".to_string())?,
     };
     for channel in 0..3 {
@@ -6075,6 +6181,10 @@ fn compute_content_limits_f32_with_bounds_for_source(
             high[channel] = high[channel].max(channel_high_p985[channel]);
         }
     }
+    let mut low = low;
+    if negative_unmix_applied {
+        balance_collapsed_green_shadow_floor(&samples, &mut low, &mut high);
+    }
     Ok(AutoColorLimits {
         d_min: low,
         d_max: high,
@@ -6082,6 +6192,77 @@ fn compute_content_limits_f32_with_bounds_for_source(
         pipeline_state: None,
         positive_preprocess: None,
     })
+}
+
+/// After unmixing a severely non-co-sited scan, the green channel can retain a
+/// compressed response span. Per-channel co-sited normalization then lifts
+/// neutral midtones toward green. Measure that residual bias only on low-chroma
+/// midtone samples and close it by lifting the green shadow floor, preserving
+/// the green white point and every red highlight endpoint.
+fn balance_collapsed_green_shadow_floor(
+    samples: &[[f32; 3]],
+    low: &mut [f32; 3],
+    high: &mut [f32; 3],
+) {
+    const MIN_NEUTRAL_SAMPLES: usize = 128;
+    const MAX_GREEN_FLOOR_SHIFT: f32 = 0.20;
+    let spans = [high[0] - low[0], high[1] - low[1], high[2] - low[2]];
+    if spans
+        .iter()
+        .any(|span| !span.is_finite() || *span < MINIMUM_USABLE_CONTENT_SPAN)
+    {
+        return;
+    }
+    let mut green_levels = Vec::new();
+    let mut red_sum = 0.0f64;
+    for sample in samples {
+        let normalized: [f32; 3] = std::array::from_fn(|channel| {
+            ((sample[channel] - low[channel]) / spans[channel]).clamp(0.0, 1.0)
+        });
+        let maximum = normalized[0].max(normalized[1]).max(normalized[2]);
+        let minimum = normalized[0].min(normalized[1]).min(normalized[2]);
+        let luma = density_luma(normalized);
+        if luma < 0.12 || luma > 0.88 || maximum - minimum > 0.38 {
+            continue;
+        }
+        green_levels.push(normalized[1]);
+        red_sum += f64::from(normalized[0]);
+    }
+    if green_levels.len() < MIN_NEUTRAL_SAMPLES {
+        return;
+    }
+    let count = green_levels.len() as f64;
+    let mean_green = green_levels
+        .iter()
+        .map(|value| f64::from(*value))
+        .sum::<f64>()
+        / count;
+    let target_green = red_sum / count;
+    if mean_green <= target_green + 0.004 {
+        return;
+    }
+    let mut lower = 0.0f32;
+    let mut upper = MAX_GREEN_FLOOR_SHIFT;
+    for _ in 0..20 {
+        let middle = (lower + upper) * 0.5;
+        let adjusted_mean = green_levels
+            .iter()
+            .map(|value| {
+                if *value > middle {
+                    (*value - middle) / (1.0 - middle)
+                } else {
+                    0.0
+                }
+            })
+            .sum::<f32>()
+            / green_levels.len() as f32;
+        if adjusted_mean > target_green as f32 {
+            lower = middle;
+        } else {
+            upper = middle;
+        }
+    }
+    low[1] += upper * spans[1];
 }
 
 /// Sample the frame's content into per-channel densities relative to the film
@@ -7168,7 +7349,7 @@ fn measure_complete_roll_frame_parameters(
     state: &PipelineState,
     geom: &GeometryState,
 ) -> Option<CompleteRollFrameMeasurement> {
-    measure_complete_roll_frame_parameters_with_unmix(proxy, state, geom, false)
+    measure_complete_roll_frame_parameters_with_unmix(proxy, state, geom, false, false)
 }
 
 fn measure_complete_roll_frame_parameters_with_unmix(
@@ -7176,6 +7357,7 @@ fn measure_complete_roll_frame_parameters_with_unmix(
     state: &PipelineState,
     geom: &GeometryState,
     negative_unmix_applied: bool,
+    preserve_camera_native_channel_clamp: bool,
 ) -> Option<CompleteRollFrameMeasurement> {
     if state.contract != ProcessingContract::RollAnchoredProPhotoV11 {
         return None;
@@ -7184,7 +7366,12 @@ fn measure_complete_roll_frame_parameters_with_unmix(
     if !anchor_base.iter().all(|value| *value > 0.0) {
         return None;
     }
-    let estimate = estimate_film_base_f32_with_unmix(proxy, geom, negative_unmix_applied);
+    let estimate = estimate_film_base_f32_with_unmix(
+        proxy,
+        geom,
+        negative_unmix_applied,
+        preserve_camera_native_channel_clamp,
+    );
     let highlight = estimate.is_trusted().then(|| {
         roll_physical_density_span(&state.density_anchors, anchor_base)
             .and_then(|span| detect_frame_highlight_fraction(proxy, estimate.density, span))
@@ -7216,7 +7403,7 @@ fn complete_roll_frame_base_decision(
     state: &PipelineState,
     geom: &GeometryState,
 ) -> Option<CompleteRollFrameBaseDecision> {
-    complete_roll_frame_base_decision_with_unmix(proxy, state, geom, false)
+    complete_roll_frame_base_decision_with_unmix(proxy, state, geom, false, false)
 }
 
 fn complete_roll_frame_base_decision_with_unmix(
@@ -7224,6 +7411,7 @@ fn complete_roll_frame_base_decision_with_unmix(
     state: &PipelineState,
     geom: &GeometryState,
     negative_unmix_applied: bool,
+    preserve_camera_native_channel_clamp: bool,
 ) -> Option<CompleteRollFrameBaseDecision> {
     let anchor_base = pipeline_base_density(state, &BaseColor::default());
     if !anchor_base.iter().all(|value| *value > 0.0) {
@@ -7245,6 +7433,7 @@ fn complete_roll_frame_base_decision_with_unmix(
         state,
         geom,
         negative_unmix_applied,
+        preserve_camera_native_channel_clamp,
     )?;
     if !measurement.estimate.is_trusted() {
         return Some(fallback());
@@ -16705,6 +16894,7 @@ async fn prepare_proxy_core(
                 &analysis_state,
                 &analysis_geometry,
                 prepared_unmix.is_some(),
+                prepared.working_basis == WorkingBasis::CameraNative,
             )
         });
         let (detected_base, detected_highlight) = if let Some(measurement) = roll_measurement {
@@ -17169,6 +17359,7 @@ pub async fn analyze_proxy_base_color(
                         &effective,
                         &item.geom,
                         negative_unmix_matrix.is_some(),
+                        smart_auto_working_basis(&item.file_path) == WorkingBasis::CameraNative,
                     )
                     .ok_or_else(|| "complete_roll_analysis_unavailable".to_string())?;
                     roll_frame_base = decision.frame_base;
@@ -17190,6 +17381,7 @@ pub async fn analyze_proxy_base_color(
                         input,
                         &item.geom,
                         negative_unmix_matrix.is_some(),
+                        smart_auto_working_basis(&item.file_path) == WorkingBasis::CameraNative,
                     );
                     pending_base_fallback = estimate.fallback_reason;
                     pending_base_state = estimate.state;
@@ -17221,6 +17413,7 @@ pub async fn analyze_proxy_base_color(
                                 [0.0; 3],
                                 None,
                                 prefer_achromatic,
+                                negative_unmix_matrix.is_some(),
                             )?
                             .d_min,
                             0.8,
@@ -17534,6 +17727,7 @@ fn measure_frame_film_base(item: &FilmItem) -> Option<FilmBaseEstimate> {
         measured,
         &item.geom,
         unmix.is_some(),
+        smart_auto_working_basis(&item.file_path) == WorkingBasis::CameraNative,
     ))
     .filter(FilmBaseEstimate::is_trusted)
 }
@@ -17787,6 +17981,7 @@ pub async fn analyze_proxy_density_limits(
                 base,
                 physical_span,
                 prefer_achromatic,
+                negative_unmix_matrix.is_some(),
             )?;
             observed_content_range = Some((estimated.d_min, estimated.d_max));
             let spans = [
@@ -18278,6 +18473,7 @@ pub async fn auto_invert_roll(
                     &pipeline,
                     &item.geom,
                     batch_unmix.is_some(),
+                    smart_auto_working_basis(&item.file_path) == WorkingBasis::CameraNative,
                 )
                 .ok_or_else(|| "complete_roll_anchors_required".to_string())?;
                 let frame_base = decision.frame_base;
@@ -24495,8 +24691,12 @@ fn inherited_export_render_state(
     .filter(|matrix| is_valid_unmix_matrix(*matrix));
     let unmixed_proxy = export_unmix.map(|matrix| apply_negative_unmix_to_buffer(&proxy, matrix));
     let measured_proxy = unmixed_proxy.as_ref().unwrap_or(&proxy);
-    let estimate =
-        estimate_film_base_f32_with_unmix(measured_proxy, &snapshot.geom, export_unmix.is_some());
+    let estimate = estimate_film_base_f32_with_unmix(
+        measured_proxy,
+        &snapshot.geom,
+        export_unmix.is_some(),
+        smart_auto_working_basis(&snapshot.file_path) == WorkingBasis::CameraNative,
+    );
     if !estimate.is_trusted() {
         return None;
     }
@@ -48233,7 +48433,7 @@ mod export_readonly_contract_tests {
             None,
         );
         let measured_density =
-            super::estimate_film_base_f32_with_unmix(&proxy, &snapshot.geom, false).density;
+            super::estimate_film_base_f32_with_unmix(&proxy, &snapshot.geom, false, false).density;
         let expected_mapping =
             inherited_film_base_render_mapping(&first_open_state, measured_density, None)
                 .expect("the first open derives the Roll mapping from the new base");
