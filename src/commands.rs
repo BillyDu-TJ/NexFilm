@@ -17239,6 +17239,7 @@ pub async fn sync_thumbnail_buffer(
         }
         let mut item = write_lock(&item_arc);
         ensure_current_development_generation(&epoch, generation)?;
+        flush_dust_spots_persist_queue();
         persist_rendered_thumbnail(&item.id, &new_thumbnail)?;
         item.rendered_thumbnail_base64 = Some(new_thumbnail);
         Ok(())
@@ -17257,13 +17258,10 @@ pub async fn set_thumbnail_data(
     let epoch = claim_development_generation(&state, &id, generation)?;
     let item_arc = state.items.get(&id).ok_or("Image ID not found")?.clone();
     tokio::task::spawn_blocking(move || {
-        let frame_id = {
-            let item = read_lock(&item_arc);
-            ensure_current_development_generation(&epoch, generation)?;
-            item.id.clone()
-        };
-        persist_rendered_thumbnail(&frame_id, &thumbnail)?;
         let mut item = write_lock(&item_arc);
+        ensure_current_development_generation(&epoch, generation)?;
+        flush_dust_spots_persist_queue();
+        persist_rendered_thumbnail(&item.id, &thumbnail)?;
         ensure_current_development_generation(&epoch, generation)?;
         item.rendered_thumbnail_base64 = Some(thumbnail);
         Ok(())
@@ -17284,6 +17282,7 @@ pub async fn clear_invalid_rendered_thumbnail(
         if item.rendered_thumbnail_base64.as_deref() != Some(expected_thumbnail.as_str()) {
             return Ok(());
         }
+        flush_dust_spots_persist_queue();
         let connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open image database: {error}"))?;
         let changed = connection
@@ -17344,6 +17343,7 @@ pub async fn update_geometry(
         // Geometry and the analysis state that depends on it form one record.
         // A single transaction keeps a failed write from leaving new geometry
         // beside the old completion marks after a restart.
+        flush_dust_spots_persist_queue();
         persist_geometry_and_pipeline(&item.id, &geom, &next_pipeline)?;
         item.geom = geom;
         item.pipeline_state = next_pipeline;
@@ -18477,6 +18477,7 @@ pub async fn batch_copy_settings(
     app_handle: tauri::AppHandle,
 ) -> Result<BatchCopyResult, String> {
     let commit = tokio::task::spawn_blocking(move || {
+        flush_dust_spots_persist_queue();
         let mut connection = persistence::open_connection()
             .map_err(|error| format!("Failed to open state database: {error}"))?;
         crate::batch_settings::copy_settings_transaction(
@@ -18958,20 +18959,22 @@ fn apply_dust_spots_to_working_proxy(
                 update_transport_region(image, &patch, encoding, rect);
             }
         }
-        if matches!(
-            encoding,
-            DustProxyEncoding::ProPhotoLinear | DustProxyEncoding::RelativeTransmission
-        ) {
-            if let Some(image) = item.prophoto_estimate_proxy.as_mut() {
-                if image.dimensions() == (width, height) {
-                    copy_f32_region(&patch, image, rect);
+        match encoding {
+            DustProxyEncoding::ProPhotoLinear => {
+                if let Some(image) = item.prophoto_estimate_proxy.as_mut() {
+                    if image.dimensions() == (width, height) {
+                        copy_f32_region(&patch, image, rect);
+                    }
                 }
             }
-            if let Some(image) = item.relative_transmission_proxy.as_mut() {
-                if image.dimensions() == (width, height) {
-                    copy_f32_region(&patch, image, rect);
+            DustProxyEncoding::RelativeTransmission => {
+                if let Some(image) = item.relative_transmission_proxy.as_mut() {
+                    if image.dimensions() == (width, height) {
+                        copy_f32_region(&patch, image, rect);
+                    }
                 }
             }
+            DustProxyEncoding::LinearSrgbU16 => {}
         }
         let bytes = encode_dust_patch_pixels(
             &patch,
@@ -26381,6 +26384,210 @@ mod image_deletion_tests {
     }
 }
 
+#[derive(Clone)]
+struct PreparedImageDeletion {
+    deleted_frame_ids: HashSet<String>,
+    legacy_keys: Vec<(String, String)>,
+    updated_rolls: Vec<Roll>,
+    removed_from_rolls: usize,
+    removed_rolls: usize,
+    source_paths: HashMap<String, String>,
+    ids_to_remove: Vec<String>,
+    orphan_parent_ids: Vec<String>,
+}
+
+fn prepare_image_deletion(state: &EngineState, images: &[ImageKey]) -> PreparedImageDeletion {
+    let deleted_keys = images
+        .iter()
+        .map(|image| (image.roll_id.clone(), normalize_path(&image.file_path)))
+        .collect::<HashSet<_>>();
+    let deleted_frame_ids = images
+        .iter()
+        .filter_map(|image| image.frame_id.clone())
+        .collect::<HashSet<_>>();
+    let legacy_keys = images
+        .iter()
+        .map(|image| (image.roll_id.clone(), image.file_path.clone()))
+        .collect::<Vec<_>>();
+    // Only paths proven to exist in NexFilm state are eligible for physical deletion.
+    let mut updated_rolls = read_lock(&state.rolls).clone();
+    let (removed_from_rolls, removed_rolls, mut source_paths) =
+        prune_deleted_images_from_rolls(&mut updated_rolls, &deleted_frame_ids, &deleted_keys);
+    let mut ids_to_remove = Vec::new();
+    let mut parent_candidates = HashSet::new();
+    for entry in state.items.iter() {
+        let item = entry.value().read();
+        let Ok(item) = item else {
+            continue;
+        };
+        if deleted_frame_ids.contains(&item.id)
+            || (deleted_frame_ids.is_empty()
+                && deleted_keys.contains(&(item.roll_id.clone(), normalize_path(&item.file_path))))
+        {
+            source_paths
+                .entry(normalize_path(&item.file_path))
+                .or_insert_with(|| item.file_path.clone());
+            ids_to_remove.push(entry.key().clone());
+            if let Some(parent_id) = item
+                .params
+                .source_region
+                .as_ref()
+                .and_then(|region| region.parent_frame_id.clone())
+            {
+                parent_candidates.insert(parent_id);
+            }
+        }
+    }
+    let removed_ids = ids_to_remove.iter().cloned().collect::<HashSet<_>>();
+    let orphan_parent_ids = parent_candidates
+        .into_iter()
+        .filter(|parent_id| {
+            !removed_ids.contains(parent_id)
+                && state.items.contains_key(parent_id)
+                && !state.items.iter().any(|entry| {
+                    if removed_ids.contains(entry.key()) {
+                        return false;
+                    }
+                    read_lock(entry.value())
+                        .params
+                        .source_region
+                        .as_ref()
+                        .and_then(|region| region.parent_frame_id.as_deref())
+                        == Some(parent_id.as_str())
+                })
+        })
+        .collect::<Vec<_>>();
+    for parent_id in &orphan_parent_ids {
+        if let Some(entry) = state.items.get(parent_id) {
+            let item = read_lock(entry.value());
+            source_paths
+                .entry(normalize_path(&item.file_path))
+                .or_insert_with(|| item.file_path.clone());
+        }
+    }
+    PreparedImageDeletion {
+        deleted_frame_ids,
+        legacy_keys,
+        updated_rolls,
+        removed_from_rolls,
+        removed_rolls,
+        source_paths,
+        ids_to_remove,
+        orphan_parent_ids,
+    }
+}
+
+fn delete_images_records_with_connection(
+    prepared: &PreparedImageDeletion,
+    connection: &mut rusqlite::Connection,
+) -> Result<usize, String> {
+    let removed = if !prepared.deleted_frame_ids.is_empty() {
+        let frame_ids = prepared
+            .deleted_frame_ids
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        persistence::delete_frame_ids_and_update_rolls(
+            connection,
+            &frame_ids,
+            &prepared.updated_rolls,
+        )
+        .map_err(|error| format!("Failed to delete virtual frames: {error}"))?
+    } else {
+        persistence::delete_images_and_update_rolls(
+            connection,
+            &prepared.legacy_keys,
+            &prepared.updated_rolls,
+        )
+        .map_err(|error| format!("Failed to delete images: {error}"))?
+    };
+    if !prepared.orphan_parent_ids.is_empty() {
+        persistence::delete_frame_ids_and_update_rolls(
+            connection,
+            &prepared.orphan_parent_ids,
+            &prepared.updated_rolls,
+        )
+        .map_err(|error| format!("Failed to remove an empty strip parent: {error}"))?;
+    }
+    Ok(removed)
+}
+
+fn apply_image_deletion(
+    state: &EngineState,
+    prepared: &PreparedImageDeletion,
+) -> Result<(), String> {
+    *write_lock(&state.rolls) = prepared.updated_rolls.clone();
+    clear_strip_parent_decode_cache(state);
+    let removed_ids = prepared
+        .ids_to_remove
+        .iter()
+        .cloned()
+        .collect::<HashSet<_>>();
+    for id in &prepared.ids_to_remove {
+        state.items.remove(id);
+        state.strip_candidate_cache.remove(id);
+        state.dust_work_proxies.remove(id);
+    }
+    state
+        .item_order
+        .write()
+        .map_err(|error| error.to_string())?
+        .retain(|id| !removed_ids.contains(id));
+    state
+        .proxy_loaded_order
+        .write()
+        .map_err(|error| error.to_string())?
+        .retain(|id| !removed_ids.contains(id));
+    {
+        let mut active_id = state.active_id.write().map_err(|error| error.to_string())?;
+        if active_id
+            .as_ref()
+            .is_some_and(|id| removed_ids.contains(id))
+        {
+            *active_id = None;
+        }
+    }
+    for parent_id in &prepared.orphan_parent_ids {
+        state.strip_candidate_cache.remove(parent_id);
+        state.dust_work_proxies.remove(parent_id);
+        state.items.remove(parent_id);
+    }
+    if !prepared.orphan_parent_ids.is_empty() {
+        state
+            .item_order
+            .write()
+            .map_err(|error| error.to_string())?
+            .retain(|id| !prepared.orphan_parent_ids.contains(id));
+        state
+            .proxy_loaded_order
+            .write()
+            .map_err(|error| error.to_string())?
+            .retain(|id| !prepared.orphan_parent_ids.contains(id));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn delete_images_with_connection(
+    state: &EngineState,
+    images: &[ImageKey],
+    connection: &mut rusqlite::Connection,
+) -> Result<DeleteRollsResult, String> {
+    let prepared = prepare_image_deletion(state, images);
+    let removed_state_count = delete_images_records_with_connection(&prepared, connection)?;
+    apply_image_deletion(state, &prepared)?;
+    let removed_records = prepared.ids_to_remove.len() + prepared.orphan_parent_ids.len();
+    Ok(DeleteRollsResult {
+        removed_rolls: prepared.removed_rolls,
+        removed_images: prepared
+            .removed_from_rolls
+            .max(removed_state_count)
+            .max(removed_records),
+        removed_records,
+        ..DeleteRollsResult::default()
+    })
+}
+
 #[tauri::command]
 pub async fn delete_images(
     images: Vec<ImageKey>,
@@ -26402,177 +26609,37 @@ pub async fn delete_images(
         return Ok(DeleteRollsResult::default());
     }
 
-    let deleted_keys = images
-        .iter()
-        .map(|image| (image.roll_id.clone(), normalize_path(&image.file_path)))
-        .collect::<HashSet<_>>();
-    let deleted_frame_ids = images
-        .iter()
-        .filter_map(|image| image.frame_id.clone())
-        .collect::<HashSet<_>>();
-    // Only paths proven to exist in NexFilm state are eligible for physical deletion.
-    let mut source_paths = HashMap::new();
+    let _mutation = state.roll_mutation.lock().await;
+    let prepared = prepare_image_deletion(state.inner(), &images);
+    let db_prepared = prepared.clone();
+    let removed_state_count = tokio::task::spawn_blocking(move || {
+        flush_dust_spots_persist_queue();
+        let mut connection = persistence::open_connection()
+            .map_err(|error| format!("Failed to open image database: {error}"))?;
+        let removed = delete_images_records_with_connection(&db_prepared, &mut connection)?;
+        update_rolls_compatibility_mirror(&db_prepared.updated_rolls);
+        Ok::<_, String>(removed)
+    })
+    .await
+    .map_err(|error| format!("Image deletion worker failed: {error}"))??;
+    apply_image_deletion(state.inner(), &prepared)?;
 
-    let (updated_rolls, removed_from_rolls, removed_rolls, removed_state_count) = {
-        let _mutation = state.roll_mutation.lock().await;
-        let mut updated = read_lock(&state.rolls).clone();
-        let (removed_from_rolls, removed_rolls, roll_source_paths) =
-            prune_deleted_images_from_rolls(&mut updated, &deleted_frame_ids, &deleted_keys);
-        source_paths.extend(roll_source_paths);
-
-        let image_keys = images.clone();
-        let frame_ids = deleted_frame_ids.iter().cloned().collect::<Vec<_>>();
-        let persisted_rolls = updated.clone();
-        let removed_state_count = tokio::task::spawn_blocking(move || {
-            let mut connection = persistence::open_connection()
-                .map_err(|error| format!("Failed to open image database: {error}"))?;
-            let removed = if !frame_ids.is_empty() {
-                persistence::delete_frame_ids_and_update_rolls(
-                    &mut connection,
-                    &frame_ids,
-                    &persisted_rolls,
-                )
-                .map_err(|error| format!("Failed to delete virtual frames: {error}"))?
-            } else {
-                let legacy_keys = image_keys
-                    .iter()
-                    .map(|image| (image.roll_id.clone(), image.file_path.clone()))
-                    .collect::<Vec<_>>();
-                persistence::delete_images_and_update_rolls(
-                    &mut connection,
-                    &legacy_keys,
-                    &persisted_rolls,
-                )
-                .map_err(|error| format!("Failed to delete images: {error}"))?
-            };
-            update_rolls_compatibility_mirror(&persisted_rolls);
-            Ok::<_, String>(removed)
-        })
-        .await
-        .map_err(|error| format!("Image deletion worker failed: {error}"))??;
-        *write_lock(&state.rolls) = updated.clone();
-        (
-            updated,
-            removed_from_rolls,
-            removed_rolls,
-            removed_state_count,
-        )
-    };
-    clear_strip_parent_decode_cache(&state);
-
-    let ids_to_remove = state
-        .items
-        .iter()
-        .filter_map(|entry| {
-            let item = entry.value().read().ok()?;
-            if deleted_frame_ids.contains(&item.id)
-                || (deleted_frame_ids.is_empty()
-                    && deleted_keys
-                        .contains(&(item.roll_id.clone(), normalize_path(&item.file_path))))
-            {
-                source_paths
-                    .entry(normalize_path(&item.file_path))
-                    .or_insert_with(|| item.file_path.clone());
-                Some(entry.key().clone())
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    let parent_candidates = ids_to_remove
-        .iter()
-        .filter_map(|id| {
-            state.items.get(id).and_then(|entry| {
-                let item = read_lock(entry.value());
-                item.params
-                    .source_region
-                    .as_ref()
-                    .and_then(|region| region.parent_frame_id.clone())
-            })
-        })
-        .collect::<HashSet<_>>();
-    let removed_ids = ids_to_remove.iter().cloned().collect::<HashSet<_>>();
-    for id in &ids_to_remove {
-        state.items.remove(id);
-        state.strip_candidate_cache.remove(id);
-    }
-    state
-        .item_order
-        .write()
-        .map_err(|error| error.to_string())?
-        .retain(|id| !removed_ids.contains(id));
-    state
-        .proxy_loaded_order
-        .write()
-        .map_err(|error| error.to_string())?
-        .retain(|id| !removed_ids.contains(id));
-    {
-        let mut active_id = state.active_id.write().map_err(|error| error.to_string())?;
-        if active_id
-            .as_ref()
-            .is_some_and(|id| removed_ids.contains(id))
-        {
-            *active_id = None;
-        }
-    }
-    let orphan_parent_ids = parent_candidates
-        .into_iter()
-        .filter(|parent_id| {
-            state.items.get(parent_id).is_some()
-                && !state.items.iter().any(|entry| {
-                    read_lock(entry.value())
-                        .params
-                        .source_region
-                        .as_ref()
-                        .and_then(|region| region.parent_frame_id.as_deref())
-                        == Some(parent_id.as_str())
-                })
-        })
-        .collect::<Vec<_>>();
-    for parent_id in &orphan_parent_ids {
-        state.strip_candidate_cache.remove(parent_id);
-        if let Some((_, entry)) = state.items.remove(parent_id) {
-            let item = read_lock(&entry);
-            source_paths
-                .entry(normalize_path(&item.file_path))
-                .or_insert_with(|| item.file_path.clone());
-        }
-    }
-    let orphan_parent_count = orphan_parent_ids.len();
-    if !orphan_parent_ids.is_empty() {
-        state
-            .item_order
-            .write()
-            .map_err(|error| error.to_string())?
-            .retain(|id| !orphan_parent_ids.contains(id));
-        state
-            .proxy_loaded_order
-            .write()
-            .map_err(|error| error.to_string())?
-            .retain(|id| !orphan_parent_ids.contains(id));
-        let updated_rolls_for_cleanup = updated_rolls.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut connection = persistence::open_connection()
-                .map_err(|error| format!("Failed to open image database: {error}"))?;
-            persistence::delete_frame_ids_and_update_rolls(
-                &mut connection,
-                &orphan_parent_ids,
-                &updated_rolls_for_cleanup,
-            )
-            .map_err(|error| format!("Failed to remove an empty strip parent: {error}"))?;
-            update_rolls_compatibility_mirror(&updated_rolls_for_cleanup);
-            Ok::<_, String>(())
-        })
-        .await
-        .map_err(|error| format!("Strip parent cleanup worker failed: {error}"))??;
-    }
-
+    let PreparedImageDeletion {
+        source_paths,
+        updated_rolls,
+        removed_from_rolls,
+        removed_rolls,
+        ids_to_remove,
+        orphan_parent_ids,
+        ..
+    } = prepared;
+    let removed_records = ids_to_remove.len() + orphan_parent_ids.len();
     let mut result = DeleteRollsResult {
         removed_rolls,
         removed_images: removed_from_rolls
             .max(removed_state_count)
-            .max(ids_to_remove.len() + orphan_parent_count),
-        removed_records: ids_to_remove.len() + orphan_parent_count,
+            .max(removed_records),
+        removed_records,
         deleted_source_files: 0,
         missing_source_files: 0,
         protected_source_files: 0,
@@ -48719,6 +48786,258 @@ mod dust_persistence_tests {
             .unwrap();
         let column_spots: Vec<DustSpot> = serde_json::from_str(&column).unwrap();
         assert_eq!(column_spots, first.dust_spots);
+    }
+
+    fn f32_proxy(
+        width: u32,
+        height: u32,
+        base: f32,
+        span_x: f32,
+        span_y: f32,
+    ) -> ImageBuffer<Rgb<f32>, Vec<f32>> {
+        ImageBuffer::from_fn(width, height, |x, y| {
+            let value = base + x as f32 / width as f32 * span_x + y as f32 / height as f32 * span_y;
+            Rgb([value, value * 0.92, value * 0.84])
+        })
+    }
+
+    fn u16_proxy_from_f32(
+        source: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+    ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
+        ImageBuffer::from_fn(source.width(), source.height(), |x, y| {
+            let pixel = source.get_pixel(x, y).0;
+            Rgb([
+                dust_transport_sample(DustProxyEncoding::LinearSrgbU16, pixel[0]),
+                dust_transport_sample(DustProxyEncoding::LinearSrgbU16, pixel[1]),
+                dust_transport_sample(DustProxyEncoding::LinearSrgbU16, pixel[2]),
+            ])
+        })
+    }
+
+    fn encoding_probe_spot() -> DustSpot {
+        DustSpot {
+            id: "encoding-probe".to_string(),
+            kind: DustSpotKind::Spot,
+            mode: DustSpotMode::Clone,
+            source: DustSpotSource::Manual,
+            points: vec![[0.5, 0.5]],
+            radius: 0.09,
+            feather: 0.2,
+            opacity: 1.0,
+            source_offset: [0.15, 0.05],
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn relative_transmission_working_proxy_does_not_overwrite_prophoto_estimate() {
+        let width = 48u32;
+        let height = 40u32;
+        let clean_u16 = u16_proxy_from_f32(&f32_proxy(width, height, 0.24, 0.18, 0.08));
+        let prophoto_clean = f32_proxy(width, height, 0.20, 0.16, 0.06);
+        let relative_clean = f32_proxy(width, height, 0.30, 0.12, 0.10);
+        let mut item = dust_test_item();
+        item.proxy_image = Some(clean_u16.clone());
+        item.prophoto_estimate_proxy = Some(prophoto_clean.clone());
+        item.relative_transmission_proxy = Some(relative_clean.clone());
+        let mut proxy = DustWorkingProxy::new(
+            clean_u16.clone(),
+            DustProxyEncoding::RelativeTransmission,
+            None,
+        );
+
+        apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &[encoding_probe_spot()]).unwrap();
+
+        assert_ne!(
+            item.relative_transmission_proxy.as_ref().unwrap().as_raw(),
+            relative_clean.as_raw(),
+            "the matching relative transmission proxy must receive the repair"
+        );
+        assert_eq!(
+            item.prophoto_estimate_proxy.as_ref().unwrap().as_raw(),
+            prophoto_clean.as_raw(),
+            "relative transmission repairs must leave the ProPhoto estimate untouched"
+        );
+        assert_ne!(
+            item.proxy_image.as_ref().unwrap(),
+            &clean_u16,
+            "the transport proxy must still receive the repair"
+        );
+    }
+
+    #[test]
+    fn prophoto_working_proxy_does_not_overwrite_relative_transmission() {
+        let width = 48u32;
+        let height = 40u32;
+        let clean_u16 = u16_proxy_from_f32(&f32_proxy(width, height, 0.24, 0.18, 0.08));
+        let prophoto_clean = f32_proxy(width, height, 0.20, 0.16, 0.06);
+        let relative_clean = f32_proxy(width, height, 0.30, 0.12, 0.10);
+        let mut item = dust_test_item();
+        item.proxy_image = Some(clean_u16.clone());
+        item.prophoto_estimate_proxy = Some(prophoto_clean.clone());
+        item.relative_transmission_proxy = Some(relative_clean.clone());
+        let mut proxy =
+            DustWorkingProxy::new(clean_u16.clone(), DustProxyEncoding::ProPhotoLinear, None);
+
+        apply_dust_spots_to_working_proxy(&mut item, &mut proxy, &[encoding_probe_spot()]).unwrap();
+
+        assert_ne!(
+            item.prophoto_estimate_proxy.as_ref().unwrap().as_raw(),
+            prophoto_clean.as_raw(),
+            "the matching ProPhoto estimate proxy must receive the repair"
+        );
+        assert_eq!(
+            item.relative_transmission_proxy.as_ref().unwrap().as_raw(),
+            relative_clean.as_raw(),
+            "ProPhoto repairs must leave the relative transmission proxy untouched"
+        );
+        assert_ne!(
+            item.proxy_image.as_ref().unwrap(),
+            &clean_u16,
+            "the transport proxy must still receive the repair"
+        );
+    }
+
+    #[test]
+    fn deleting_a_subframe_removes_its_orphan_parent_and_both_dust_work_proxies() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&root).unwrap();
+        let database_path = root.join(format!(
+            "dust-phase-d-delete-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mut connection = Connection::open(&database_path).unwrap();
+        persistence::init_schema(&connection).unwrap();
+        insert_frame(&connection, "strip-parent", &TuningParams::default());
+        insert_frame(&connection, "strip-child", &TuningParams::default());
+
+        let state = EngineState::new();
+        let mut parent = dust_test_item();
+        parent.id = "strip-parent".to_string();
+        parent.file_path = "strip.tif".to_string();
+        let parent_id = parent.id.clone();
+        state
+            .items
+            .insert(parent_id.clone(), Arc::new(RwLock::new(parent)));
+        let mut child = dust_test_item();
+        child.id = "strip-child".to_string();
+        child.file_path = "strip.tif".to_string();
+        child.params.source_region = Some(SourceRegion {
+            x: 0.5,
+            y: 0.0,
+            width: 0.5,
+            height: 1.0,
+            angle_degrees: 0.0,
+            parent_frame_id: Some(parent_id.clone()),
+            frame_index: Some(2),
+        });
+        let child_id = child.id.clone();
+        state
+            .items
+            .insert(child_id.clone(), Arc::new(RwLock::new(child)));
+        *write_lock(&state.rolls) = vec![Roll {
+            roll_id: "roll-a".to_string(),
+            date: "2026-01-01".to_string(),
+            format: "135".to_string(),
+            film_stock: "Test".to_string(),
+            camera: "Camera".to_string(),
+            notes: String::new(),
+            image_paths: vec!["strip.tif".to_string()],
+            frame_ids: vec![child_id.clone()],
+            film_polarity: crate::app_state::FilmPolarity::Negative,
+            density_anchors: Default::default(),
+            calibration_profile_id: None,
+            scanner_profile_id: None,
+        }];
+        state
+            .dust_work_proxies
+            .insert(child_id.clone(), Arc::new(RwLock::new(None)));
+        state
+            .dust_work_proxies
+            .insert(parent_id.clone(), Arc::new(RwLock::new(None)));
+
+        let result = delete_images_with_connection(
+            &state,
+            &[ImageKey {
+                frame_id: Some(child_id.clone()),
+                roll_id: "roll-a".to_string(),
+                file_path: "strip.tif".to_string(),
+            }],
+            &mut connection,
+        )
+        .unwrap();
+
+        assert_eq!(result.removed_records, 2);
+        assert!(!state.items.contains_key(&child_id));
+        assert!(!state.items.contains_key(&parent_id));
+        assert!(
+            !state.dust_work_proxies.contains_key(&child_id),
+            "the deleted subframe working proxy must be released"
+        );
+        assert!(
+            !state.dust_work_proxies.contains_key(&parent_id),
+            "the orphaned strip parent working proxy must be released"
+        );
+        let remaining_rows: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM image_states WHERE frame_id IN (?1, ?2)",
+                rusqlite::params![child_id, parent_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_rows, 0);
+
+        drop(connection);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", database_path.display()));
+        }
+    }
+
+    #[test]
+    fn persistence_writes_flush_the_dust_persist_queue_first() {
+        let source = include_str!("commands.rs");
+        for (function, marker) in [
+            (
+                "pub async fn sync_thumbnail_buffer(",
+                "persist_rendered_thumbnail(&item.id, &new_thumbnail)",
+            ),
+            (
+                "pub async fn set_thumbnail_data(",
+                "persist_rendered_thumbnail(&item.id, &thumbnail)",
+            ),
+            (
+                "pub async fn clear_invalid_rendered_thumbnail(",
+                "let connection = persistence::open_connection()",
+            ),
+            (
+                "pub async fn update_geometry(",
+                "persist_geometry_and_pipeline(&item.id, &geom, &next_pipeline)",
+            ),
+            (
+                "pub async fn batch_copy_settings(",
+                "crate::batch_settings::copy_settings_transaction(",
+            ),
+            (
+                "pub async fn delete_images(",
+                "delete_images_records_with_connection(&db_prepared, &mut connection)",
+            ),
+        ] {
+            let start = source
+                .find(function)
+                .unwrap_or_else(|| panic!("{function} is missing"));
+            let body = &source[start..];
+            let flush = body
+                .find("flush_dust_spots_persist_queue()")
+                .unwrap_or_else(|| panic!("{function} must flush queued dust writes"));
+            let write = body
+                .find(marker)
+                .unwrap_or_else(|| panic!("{function} must contain {marker}"));
+            assert!(
+                flush < write,
+                "{function} must flush queued dust writes before {marker}"
+            );
+        }
     }
 }
 
