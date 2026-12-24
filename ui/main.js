@@ -632,6 +632,7 @@ let dustViewportMapping = null;
 let dustPointer = null;
 let dustPainting = null;
 let dustPendingSourceOffset = null;
+let dustStickyCloneOffset = null;
 let dustPatchRevision = 0;
 let currentImageWidth = 1;
 let currentImageHeight = 1;
@@ -3215,6 +3216,21 @@ function dustSpotCanvasRadius(spot) {
     return Math.max(1, (horizontal + vertical) * 0.5);
 }
 
+function drawDustSourceCrosshair(sourceUv, alpha = 0.72) {
+    const point = dustSourceUvToCanvasPoint(sourceUv);
+    if (!point || !dustOverlayCtx) return;
+    const ctx = dustOverlayCtx;
+    ctx.strokeStyle = `rgba(255,255,255,${alpha})`;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(point[0] - 5, point[1]);
+    ctx.lineTo(point[0] + 5, point[1]);
+    ctx.moveTo(point[0], point[1] - 5);
+    ctx.lineTo(point[0], point[1] + 5);
+    ctx.stroke();
+}
+
 function drawDustEllipse(center, horizontal, vertical, feather = 0) {
     if (!center || !horizontal || !vertical || !dustOverlayCtx) return;
     const mapped = dustSourceUvToCanvasPoint(center);
@@ -3348,17 +3364,18 @@ function drawDustOverlay() {
         }
     }
     if (dustPendingSourceOffset && !dustPainting) {
-        const pending = dustSourceUvToCanvasPoint(dustPendingSourceOffset);
-        if (pending) {
-            ctx.strokeStyle = 'rgba(255,255,255,.72)';
-            ctx.lineWidth = 1;
-            ctx.setLineDash([]);
-            ctx.beginPath();
-            ctx.moveTo(pending[0] - 5, pending[1]);
-            ctx.lineTo(pending[0] + 5, pending[1]);
-            ctx.moveTo(pending[0], pending[1] - 5);
-            ctx.lineTo(pending[0], pending[1] + 5);
-            ctx.stroke();
+        drawDustSourceCrosshair(dustPendingSourceOffset);
+    }
+    if (dustMode === 'clone'
+        && !dustPendingSourceOffset
+        && Array.isArray(dustStickyCloneOffset)
+        && dustPointer) {
+        const sourceUv = [
+            dustPointer[0] + dustStickyCloneOffset[0],
+            dustPointer[1] + dustStickyCloneOffset[1],
+        ];
+        if (sourceUv.every(value => Number.isFinite(value) && value >= 0 && value <= 1)) {
+            drawDustSourceCrosshair(sourceUv, 0.48);
         }
     }
 }
@@ -3441,6 +3458,10 @@ function setDustMode(enabled) {
         return;
     }
     if (isDustMode === next) {
+        if (!next) {
+            dustStickyCloneOffset = null;
+            syncDustOverlayCursorClasses({ space: false, alt: false });
+        }
         updateDustPanelState();
         return;
     }
@@ -3456,6 +3477,7 @@ function setDustMode(enabled) {
         settleAllDustActiveGestures();
         dustPainting = null;
         dustPendingSourceOffset = null;
+        dustStickyCloneOffset = null;
         dustPointer = null;
         histogramReadbackReady = false;
     }
@@ -3464,9 +3486,20 @@ function setDustMode(enabled) {
     dustPanel?.classList.toggle('hidden', !isDustMode);
     dustPanel?.setAttribute('aria-hidden', String(!isDustMode));
     dustOverlay?.classList.toggle('is-active', isDustMode);
+    syncDustOverlayCursorClasses();
     updateDustPanelState();
     updateCanvasTransform();
     requestRender();
+}
+
+function syncDustOverlayCursorClasses({ space = isSpacePressed, alt = false } = {}) {
+    if (!dustOverlay) return;
+    const panning = Boolean(isDustMode && (isPanning || space));
+    dustOverlay.classList.toggle('is-panning', panning);
+    dustOverlay.classList.toggle(
+        'is-source-picker',
+        Boolean(isDustMode && !isPanning && !space && alt)
+    );
 }
 
 function decodeBase64Bytes(value) {
@@ -3882,6 +3915,7 @@ function cancelDustGesture() {
     settleAllDustActiveGestures();
     dustPainting = null;
     dustPendingSourceOffset = null;
+    dustStickyCloneOffset = null;
     dustPointer = null;
     drawDustOverlay();
 }
@@ -3898,28 +3932,35 @@ function handleDustMouseDown(event) {
         isPanning = true;
         startPanX = event.clientX - panX;
         startPanY = event.clientY - panY;
-        dustOverlay.classList.add('is-panning');
+        syncDustOverlayCursorClasses({ alt: Boolean(event.altKey) });
         return;
     }
     const sourceUv = dustEventSourceUv(event);
     if (!sourceUv) return;
     if (event.altKey) {
         dustPendingSourceOffset = sourceUv;
-        dustOverlay.classList.add('is-source-picker');
+        if (dustMode === 'clone') dustStickyCloneOffset = null;
+        syncDustOverlayCursorClasses({ alt: true });
         scheduleDustOverlayDraw();
         return;
     }
-    dustOverlay.classList.remove('is-source-picker');
+    syncDustOverlayCursorClasses({ alt: false });
     const settleGesture = beginDustGestureCompletion();
     const gestureOrder = reserveDustGestureOrder();
     const pendingSourceOffset = dustPendingSourceOffset;
     dustPendingSourceOffset = null;
+    const stickyOffset = dustMode === 'clone'
+        && !pendingSourceOffset
+        && Array.isArray(dustStickyCloneOffset)
+        ? dustStickyCloneOffset
+        : null;
     const id = dustSpotId();
     dustPainting = {
         id,
         points: [sourceUv],
         startSourceUv: sourceUv,
         sourceOffset: pendingSourceOffset,
+        stickyOffset,
         gestureRevision: dustGestureRevision,
         settleGesture,
         gestureOrder,
@@ -3929,7 +3970,10 @@ function handleDustMouseDown(event) {
 
 function handleDustMouseMove(event) {
     if (!isDustMode) return;
-    dustOverlay?.classList.toggle('is-source-picker', Boolean(event.altKey));
+    syncDustOverlayCursorClasses({
+        alt: Boolean(event.altKey),
+        space: isSpacePressed,
+    });
     if (!isPanning) {
         const sourceUv = dustEventSourceUv(event);
         if (sourceUv) dustPointer = sourceUv;
@@ -3972,6 +4016,16 @@ async function finishDustGesture() {
             : painting.points;
         const points = simplified.length > 1 ? simplified : [simplified[0]];
         const kind = points.length > 1 ? 'stroke' : 'spot';
+        const hasPendingSourceOffset = Array.isArray(painting.sourceOffset);
+        const hasStickyOffset = Array.isArray(painting.stickyOffset);
+        const sourceOffset = hasPendingSourceOffset
+            ? [
+                painting.sourceOffset[0] - points[0][0],
+                painting.sourceOffset[1] - points[0][1],
+            ]
+            : hasStickyOffset
+                ? [painting.stickyOffset[0], painting.stickyOffset[1]]
+                : [0, 0];
         const spot = {
             id: painting.id,
             kind,
@@ -3981,17 +4035,12 @@ async function finishDustGesture() {
             radius: dustRadiusNormalized(),
             feather: dustFeatherPercent / 100,
             opacity: dustOpacityPercent / 100,
-            source_offset: painting.sourceOffset
-                ? [
-                    painting.sourceOffset[0] - points[0][0],
-                    painting.sourceOffset[1] - points[0][1],
-                ]
-                : [0, 0],
+            source_offset: sourceOffset,
             enabled: true,
         };
         if (dustMode === 'clone'
-            && !spot.source_offset[0]
-            && !spot.source_offset[1]) {
+            && !hasPendingSourceOffset
+            && !hasStickyOffset) {
             suggested = await suggestDustSource(spot);
             if (targetId !== activeId || token !== currentImageRequestToken
                 || painting.gestureRevision !== dustGestureRevision) {
@@ -4008,6 +4057,9 @@ async function finishDustGesture() {
             return;
         }
         if (suggested) spot.source_offset = suggested;
+        if (dustMode === 'clone' && hasPendingSourceOffset) {
+            dustStickyCloneOffset = [spot.source_offset[0], spot.source_offset[1]];
+        }
         pushUndoState();
         currentDustSpots = [...currentDustSpots, spot];
         updateDustPanelState();
@@ -4049,6 +4101,7 @@ btnDust?.addEventListener('click', () => setDustMode(!isDustMode));
 btnCloseDust?.addEventListener('click', () => setDustMode(false));
 btnDustHeal?.addEventListener('click', () => {
     dustMode = 'heal';
+    dustStickyCloneOffset = null;
     updateDustPanelState();
 });
 btnDustClone?.addEventListener('click', () => {
@@ -4098,6 +4151,10 @@ window.addEventListener('keydown', event => {
         return;
     }
     if (!isDustMode) return;
+    if (event.key === 'Alt') {
+        syncDustOverlayCursorClasses({ alt: true });
+        return;
+    }
     const bracketLeft = event.code === 'BracketLeft'
         || event.key === '['
         || event.key === '{';
@@ -4133,6 +4190,10 @@ window.addEventListener('keydown', event => {
             setDustMode(false);
         }
     }
+});
+window.addEventListener('keyup', event => {
+    if (event.key !== 'Alt' || !isDustMode) return;
+    syncDustOverlayCursorClasses({ alt: false });
 });
 
 // ==========================================
@@ -17463,12 +17524,20 @@ window.addEventListener('keydown', e => {
         // browser's implicit Space click while Space-dragging the canvas.
         e.preventDefault();
         isSpacePressed = true;
+        syncDustOverlayCursorClasses({ space: true, alt: Boolean(e.altKey) });
     }
 });
 window.addEventListener('keyup', e => {
-    if (e.code === 'Space') isSpacePressed = false;
+    if (e.code === 'Space') {
+        isSpacePressed = false;
+        syncDustOverlayCursorClasses({ space: false, alt: Boolean(e.altKey) });
+    }
 });
-window.addEventListener('blur', () => { isSpacePressed = false; });
+window.addEventListener('blur', () => {
+    isSpacePressed = false;
+    isPanning = false;
+    syncDustOverlayCursorClasses({ space: false, alt: false });
+});
 
 previewViewport.addEventListener('mousedown', e => {
     if (isSprocketPickerActive) {
@@ -17543,11 +17612,18 @@ window.addEventListener('mousemove', e => {
     panY = e.clientY - startPanY;
     updateCanvasTransform();
 });
-window.addEventListener('mouseup', () => {
+window.addEventListener('mouseup', event => {
+    const wasPanning = isPanning;
     isPanning = false;
+    if (wasPanning) {
+        syncDustOverlayCursorClasses({
+            space: isSpacePressed,
+            alt: Boolean(event.altKey),
+        });
+    }
 });
 previewViewport.addEventListener('dblclick', e => {
-    if (!activeId || isCropMode || isPerspectiveMode) return;
+    if (!activeId || isCropMode || isPerspectiveMode || isDustMode) return;
     if (isCalibrationMode && e.target.closest?.('.calib-handle, .calib-edge-handle')) return;
     e.preventDefault();
     resetDevelopViewTransform();
@@ -17561,6 +17637,7 @@ document.getElementById('menu-lang-toggle').addEventListener('click', () => {
 if (i18n) {
     i18n.onChange(() => {
         i18n.apply();
+        updateDustModeAvailability();
         updateLibrarySelectionUI();
         renderDensityCalibrationState();
         renderCalibrationWorkspace();

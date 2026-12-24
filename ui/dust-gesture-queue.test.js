@@ -28,11 +28,24 @@ globalThis.__dustHarness = {
 ].join('\n');
 
 function mockElement() {
+    const classes = new Set();
     return {
         disabled: false,
         title: '',
         attributes: {},
-        classList: { add() {}, remove() {}, toggle() {} },
+        classList: {
+            add(name) { classes.add(name); },
+            remove(name) { classes.delete(name); },
+            toggle(name, force) {
+                const enabled = force === undefined
+                    ? !classes.has(name)
+                    : Boolean(force);
+                if (enabled) classes.add(name);
+                else classes.delete(name);
+                return enabled;
+            },
+            contains(name) { return classes.has(name); },
+        },
         setAttribute(name, value) {
             this.attributes[name] = value;
         },
@@ -53,6 +66,7 @@ function createHarness() {
         currentDustSpots: [],
         dustPainting: null,
         dustPendingSourceOffset: null,
+        dustStickyCloneOffset: null,
         dustPointer: null,
         histogramReadbackReady: false,
         proxyWidth: 1000,
@@ -61,6 +75,7 @@ function createHarness() {
         dustFeatherPercent: 50,
         dustOpacityPercent: 100,
         isSpacePressed: false,
+        isPanning: false,
         panX: 0,
         panY: 0,
         isCropMode: false,
@@ -157,10 +172,169 @@ async function runScenario(cancelWithModeToggle) {
     assert.equal(context.__dustHarness.pendingOrderCount, 0);
 }
 
+function mouseDownEvent(overrides = {}) {
+    return {
+        button: 0,
+        clientX: 0,
+        clientY: 0,
+        altKey: false,
+        preventDefault() {},
+        stopPropagation() {},
+        ...overrides,
+    };
+}
+
+function setDustSourceUv(context, uv) {
+    context.dustEventSourceUv = () => uv.slice();
+}
+
+function assertArrayEqual(actual, expected, message) {
+    assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected, message);
+}
+
+async function completeDustStroke(context) {
+    const finish = context.finishDustGesture();
+    await withTimeout(context.flushDustCommitQueue(), 'flushDustCommitQueue');
+    await withTimeout(finish, 'finishDustGesture');
+}
+
+async function runStickyCloneScenario() {
+    const { context } = createHarness();
+    const mouseDown = mouseDownEvent();
+    const suggestCalls = [];
+    context.dustMode = 'clone';
+    context.suggestDustSource = async spot => {
+        suggestCalls.push(JSON.parse(JSON.stringify(spot)));
+        return [0.11, 0.22];
+    };
+
+    // Automatic source selection must never become a sticky clone offset.
+    setDustSourceUv(context, [0.25, 0.25]);
+    context.handleDustMouseDown(mouseDown);
+    assert.equal(context.dustPainting.sourceOffset, null);
+    assert.equal(context.dustPainting.stickyOffset, null);
+    await completeDustStroke(context);
+    assert.equal(suggestCalls.length, 1, 'Clone without a source should request a suggestion');
+    assertArrayEqual(context.currentDustSpots.at(-1).source_offset, [0.11, 0.22]);
+    assert.equal(
+        context.dustStickyCloneOffset,
+        null,
+        'an automatic suggestion must not populate the sticky clone offset'
+    );
+
+    // Explicit Alt+Click locks the offset on the first Clone stroke.
+    setDustSourceUv(context, [0.75, 0.5]);
+    context.handleDustMouseDown(mouseDownEvent({ altKey: true }));
+    assertArrayEqual(context.dustPendingSourceOffset, [0.75, 0.5]);
+    assert.equal(context.dustStickyCloneOffset, null);
+    setDustSourceUv(context, [0.25, 0.125]);
+    context.handleDustMouseDown(mouseDown);
+    assertArrayEqual(context.dustPainting.sourceOffset, [0.75, 0.5]);
+    assert.equal(context.dustPainting.stickyOffset, null);
+    await completeDustStroke(context);
+    assertArrayEqual(context.currentDustSpots.at(-1).source_offset, [0.5, 0.375]);
+    assertArrayEqual(context.dustStickyCloneOffset, [0.5, 0.375]);
+    assert.equal(suggestCalls.length, 1, 'explicit Clone sources must skip source suggestions');
+
+    // Later Clone strokes reuse the locked relative offset without Alt.
+    setDustSourceUv(context, [0.125, 0.25]);
+    context.handleDustMouseDown(mouseDown);
+    assert.equal(context.dustPainting.sourceOffset, null);
+    assertArrayEqual(context.dustPainting.stickyOffset, [0.5, 0.375]);
+    await completeDustStroke(context);
+    assertArrayEqual(context.currentDustSpots.at(-1).source_offset, [0.5, 0.375]);
+    assert.equal(suggestCalls.length, 1, 'sticky Clone strokes must not invoke the suggestion fallback');
+
+    // Choosing a new source drops the old sticky offset until that stroke commits.
+    setDustSourceUv(context, [0.875, 0.5]);
+    context.handleDustMouseDown(mouseDownEvent({ altKey: true }));
+    assertArrayEqual(context.dustPendingSourceOffset, [0.875, 0.5]);
+    assert.equal(context.dustStickyCloneOffset, null);
+    setDustSourceUv(context, [0.375, 0.5]);
+    context.handleDustMouseDown(mouseDown);
+    await completeDustStroke(context);
+    assertArrayEqual(context.currentDustSpots.at(-1).source_offset, [0.5, 0]);
+    assertArrayEqual(context.dustStickyCloneOffset, [0.5, 0]);
+
+    context.cancelDustGesture();
+    assert.equal(context.dustStickyCloneOffset, null, 'cancelDustGesture must clear sticky Clone');
+
+    setDustSourceUv(context, [0.75, 0.5]);
+    context.handleDustMouseDown(mouseDownEvent({ altKey: true }));
+    setDustSourceUv(context, [0.25, 0.125]);
+    context.handleDustMouseDown(mouseDown);
+    await completeDustStroke(context);
+    assertArrayEqual(context.dustStickyCloneOffset, [0.5, 0.375]);
+    context.setDustMode(false);
+    assert.equal(context.isDustMode, false);
+    assert.equal(context.dustStickyCloneOffset, null, 'setDustMode(false) must clear sticky Clone');
+
+    // Heal keeps an Alt+Click source single-use and never becomes sticky.
+    context.setDustMode(true);
+    context.dustMode = 'heal';
+    setDustSourceUv(context, [0.75, 0.5]);
+    context.handleDustMouseDown(mouseDownEvent({ altKey: true }));
+    setDustSourceUv(context, [0.25, 0.125]);
+    context.handleDustMouseDown(mouseDown);
+    assertArrayEqual(context.dustPainting.sourceOffset, [0.75, 0.5]);
+    assert.equal(context.dustPainting.stickyOffset, null);
+    await completeDustStroke(context);
+    assertArrayEqual(context.currentDustSpots.at(-1).source_offset, [0.5, 0.375]);
+    assert.equal(context.dustStickyCloneOffset, null);
+    const suggestionsBeforeHealStroke = suggestCalls.length;
+    setDustSourceUv(context, [0.125, 0.25]);
+    context.handleDustMouseDown(mouseDown);
+    await completeDustStroke(context);
+    assertArrayEqual(context.currentDustSpots.at(-1).source_offset, [0, 0]);
+    assert.equal(context.dustStickyCloneOffset, null);
+    assert.equal(suggestCalls.length, suggestionsBeforeHealStroke);
+}
+
+function runCursorSyncScenario() {
+    const { context } = createHarness();
+    const overlay = context.dustOverlay.classList;
+    context.isDustMode = true;
+
+    context.isPanning = false;
+    context.isSpacePressed = false;
+    context.syncDustOverlayCursorClasses({ space: false, alt: true });
+    assert.equal(overlay.contains('is-panning'), false);
+    assert.equal(overlay.contains('is-source-picker'), true);
+
+    context.syncDustOverlayCursorClasses({ space: true, alt: true });
+    assert.equal(overlay.contains('is-panning'), true, 'Space must show the panning cursor');
+    assert.equal(
+        overlay.contains('is-source-picker'),
+        false,
+        'panning must take priority over Alt source picking'
+    );
+
+    context.isPanning = true;
+    context.syncDustOverlayCursorClasses({ space: false, alt: true });
+    assert.equal(overlay.contains('is-panning'), true);
+    assert.equal(
+        overlay.contains('is-source-picker'),
+        false,
+        'active panning must take priority over Alt source picking'
+    );
+
+    context.isPanning = false;
+    context.syncDustOverlayCursorClasses({ space: false, alt: true });
+    assert.equal(overlay.contains('is-panning'), false);
+    assert.equal(overlay.contains('is-source-picker'), true);
+
+    context.isDustMode = false;
+    context.syncDustOverlayCursorClasses({ space: true, alt: true });
+    assert.equal(overlay.contains('is-panning'), false);
+    assert.equal(overlay.contains('is-source-picker'), false);
+}
+
 runScenario(false)
     .then(() => runScenario(true))
+    .then(runStickyCloneScenario)
+    .then(() => runCursorSyncScenario())
     .then(() => {
-        console.log('Dust gesture cancellation queue tests passed.');
+        console.log('Dust gesture queue and sticky Clone tests passed.');
     })
     .catch(error => {
         console.error(error);
