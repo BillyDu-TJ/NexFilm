@@ -1,4 +1,4 @@
-use crate::core_math::{density_luma, status_m_crosstalk_matrix};
+use crate::core_math::{apply_matrix_3x3, density_luma, status_m_crosstalk_matrix};
 use nalgebra::{Matrix3, Vector3};
 
 use crate::app_state::{BaseColor, FilmMode, PipelineState, ProcessingContract};
@@ -184,6 +184,22 @@ impl FilmPipeline {
     }
 }
 
+/// Apply the optional pre-log transmittance unmixing matrix and keep every
+/// channel finite and strictly positive before density conversion.
+#[inline]
+pub fn apply_negative_unmix(linear_rgb: [f32; 3], unmix: Option<[f32; 9]>) -> [f32; 3] {
+    let Some(matrix) = unmix else {
+        return linear_rgb;
+    };
+    apply_matrix_3x3(linear_rgb, matrix).map(|value| {
+        if value.is_finite() {
+            value.max(1.0e-6)
+        } else {
+            1.0e-6
+        }
+    })
+}
+
 #[inline]
 fn density_from_u16(value: u16) -> f32 {
     -(value as f32 / 65535.0).max(1e-6).log10()
@@ -259,7 +275,7 @@ pub(crate) fn base_is_frame_measurement(source: &str, base_color: &BaseColor) ->
 
 #[cfg(test)]
 mod tests {
-    use super::FilmPipeline;
+    use super::{apply_negative_unmix, FilmPipeline};
     use crate::app_state::{
         BaseColor, DensityAnchor, DensityAnchorConfidence, DensityAnchorScope, DensityAnchorSource,
         DensityAnchors, FilmMode, PipelineState, ProcessingContract,
@@ -479,5 +495,33 @@ mod tests {
         );
         let density = pipeline.compute_true_density(&[-1.0, 2.0, f32::NAN]);
         assert!(density.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn negative_unmix_none_is_bit_identical() {
+        for input in [
+            [0.0, -0.0, 0.25],
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            [0.05, 0.4, 0.9],
+        ] {
+            let output = apply_negative_unmix(input, None);
+            assert_eq!(output.map(f32::to_bits), input.map(f32::to_bits));
+        }
+    }
+
+    #[test]
+    fn negative_unmix_preserves_neutral_gray_and_positive_floor() {
+        let unmix = [1.0, 0.0, 0.0, 0.1, 0.9, 0.0, 0.05, 0.05, 0.9];
+        for value in [0.05_f32, 0.25, 0.6, 0.9] {
+            let output = apply_negative_unmix([value; 3], Some(unmix));
+            for channel in output {
+                assert!((channel - value).abs() < 1e-6);
+            }
+        }
+        let clamped = apply_negative_unmix([0.0, 0.0, 0.0], Some(unmix));
+        assert_eq!(clamped, [1.0e-6; 3]);
+        let protected =
+            apply_negative_unmix([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], Some(unmix));
+        assert_eq!(protected, [1.0e-6; 3]);
     }
 }
