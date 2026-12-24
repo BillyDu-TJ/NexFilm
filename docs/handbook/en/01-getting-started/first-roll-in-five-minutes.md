@@ -41,7 +41,7 @@ When NexFilm opens, it displays the darkroom-inspired **Library** workspace by d
     </tbody>
 </table>
 
-When choosing **Import by Roll**, fill in the format (for example, `135`), camera, film stock (for example, `Kodak Portra 400`), and date in the **Roll Metadata** window. Click **Select Images** in the lower-right corner, choose the scans for this roll in the system file chooser, and confirm the selection. NexFilm then catalogs the files in the local SQLite database (`nexfilm_user.db`). Import only creates lightweight previews and metadata records. Your original files stay read-only and are not moved, renamed, or duplicated.
+When choosing **Import by Roll**, fill in the format (for example, `135`), camera, film stock (for example, `Kodak Portra 400`), and date in the **Roll Metadata** window. For 1×N strip scans, check **Strip scan** to open the split workbench automatically after import. Click **Select Images**, pick the scans, and confirm. NexFilm indexes the roll in `nexfilm_user.db` and conservatively auto-detects unmistakable positive/slide frames. Original files remain strictly read-only.
 
 ## Step 2: Entering Develop and On-Demand Proxy Generation {#proxy-generation}
 
@@ -59,7 +59,7 @@ For viewport interaction, use the mouse wheel over the canvas to zoom smoothly i
 
 Within the Develop workspace, the most influential step governing inversion quality is establishing the **Film Area**. In the right-hand inspector panel, expand the "Geometry and Area" panel and select the **Set Film Area** button. Four corner handles and bounding border lines will appear over the negative preview.
 
-Click **Auto Area** in the toolbar. The edge-detection algorithm scans the frame boundaries and fits an initial rectangular crop against the dark rebate. Human visual confirmation is essential at this juncture.
+Click **Auto Area** in the toolbar. Local AI three-stage film-gate detection (135 sprocket priors, corner neural verifier, and gradient/contour fallback) aligns EXIF orientation automatically and fits the initial bounding quad. You can lock aspect ratios (`3:2`, `1:1`, `6:7`, or `Free`) and drag inside the box to translate it. Always confirm visually.
 
 <div class="doc-callout doc-callout-warn">
     <div class="doc-callout-title">The Optical Consequence of Including Light Panels and Sprockets</div>
@@ -96,7 +96,7 @@ Once the boundary rectangle is confirmed to hug the exposed image area, click **
 
 ## Step 4: Executing Auto Invert and Batch Applying Area {#auto-invert-and-batch}
 
-With the film area confirmed, click the **Auto Invert** button in the inspector. NexFilm processes the frame in milliseconds:
+With the film area confirmed, negatives remain in their uninverted decoded preview (`Decode ≠ Develop`) until you click **Auto Invert**. For positive/slide frames, skip inversion and click **Preprocess** to optimize physical transmission dynamic range. Negative Auto Invert processes the frame in milliseconds:
 
 1. The engine samples the unexposed orange base rebate located outside the crop line (or from pre-calibrated base markers) to calculate the negative base density vector $(D_{\min}^R, D_{\min}^G, D_{\min}^B)$.
 2. It executes logarithmic transformation and matrix density subtraction across all pixels enclosed within the crop boundary, mapping the image into calibrated optical density space.
@@ -119,8 +119,8 @@ NexFilm reproduces this darkroom methodology in the **Printer Lights** inspector
 To prevent accidental parameter shifts, slider interaction includes intentional focus requirements: scrolling the mouse wheel over a slider produces no change until you **click the slider once with the left mouse button to give it focus**. Once focused, the mouse wheel steps values with precision. When evaluating sharpening, holding down the keyboard <kbd>Alt</kbd> key while adjusting **Amount**, **Radius**, or **Detail** temporarily renders a high-contrast grayscale edge mask on the canvas, reverting to full-color preview when released.
 
 <div class="doc-callout">
-    <div class="doc-callout-title">Non-Destructive History and Universal Shortcuts</div>
-    <div class="doc-callout-body">Every adjustment in NexFilm is recorded non-destructively in local memory. Press <kbd>Ctrl</kbd>+<kbd>Z</kbd> (<kbd>⌘</kbd>+<kbd>Z</kbd> on macOS) to undo the last change. Press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> or <kbd>Ctrl</kbd>+<kbd>Y</kbd> to redo it. With the filmstrip visible, use <kbd>←</kbd> and <kbd>→</kbd> to move between frames. Adjustments are saved to the local database in the background, so there is no save dialog to worry about.</div>
+    <div class="doc-callout-title">Non-Destructive History, Dust Repair, and Shortcuts</div>
+    <div class="doc-callout-body">Every edit is non-destructive. Press <kbd>Q</kbd> / <kbd>J</kbd> before exporting to open <strong>Dust &amp; Scratch</strong> for source-linear Heal / Clone repairs. Use <kbd>Ctrl</kbd>+<kbd>Z</kbd> (<kbd>⌘</kbd>+<kbd>Z</kbd> on macOS) to undo, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> or <kbd>Ctrl</kbd>+<kbd>Y</kbd> to redo, and <kbd>←</kbd> / <kbd>→</kbd> to step frames. See the full <a href="/en/docs/shortcuts-and-gestures/">Keyboard Shortcuts, Modifiers &amp; Mouse Gestures Reference</a>.</div>
 </div>
 
 ## Step 6: Single-Frame Proof Export and Full-Roll Output {#export-and-verification}

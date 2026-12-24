@@ -4,11 +4,11 @@ import { withBase } from '../../utils/urls';
 import { renderMathInHtml } from '../../utils/math';
 
 const categories = [
-  { id: 'all', name: '全部问题', nameEn: 'All Questions', count: 21 },
+  { id: 'all', name: '全部问题', nameEn: 'All Questions', count: 25 },
   { id: 'setup', name: '安装与系统放行', nameEn: 'Setup & Security', count: 4 },
   { id: 'formats', name: '翻拍设备与格式', nameEn: 'Scanning & Formats', count: 4 },
-  { id: 'calibration', name: '标定与避坑指南', nameEn: 'Calibration & Workflow', count: 4 },
-  { id: 'develop', name: '显色工作台调色', nameEn: 'Develop & Grading', count: 4 },
+  { id: 'calibration', name: '标定与避坑指南', nameEn: 'Calibration & Workflow', count: 6 },
+  { id: 'develop', name: '显色工作台调色', nameEn: 'Develop & Grading', count: 6 },
   { id: 'export', name: '格式导出与交付', nameEn: 'Export & Color Space', count: 3 },
   { id: 'privacy', name: '数据安全与隐私', nameEn: 'Data & Privacy', count: 2 },
 ];
@@ -33,7 +33,7 @@ const faqs = [
   {
     category: 'setup',
     q: '升级到新版本时，已保存的胶卷工程和调色历史会被覆盖吗？',
-    a: `不会。NexFilm 采用架构分离设计，应用程序二进制文件与用户工程数据相互独立。你的所有胶卷索引、调色历史与裁切框完整保存在系统的 <code>nexfilm_user.db</code> 中，直接覆盖安装新版本会平滑无缝读取既有数据。详见 <a href="${withBase('/zh/docs/troubleshooting-and-appendix/#data-storage-and-backup')}" class="text-accent underline">数据存储目录与备份方案 →</a>`
+    a: `不会。NexFilm 采用架构分离设计，应用程序二进制文件与用户工程数据相互独立，所有索引、调色历史与裁切框保存在 <code>nexfilm_user.db</code> 中。自 <strong>v1.2.2</strong> 起，应用内更新（<strong>帮助 → 检查更新</strong>）会在安装前自动备份数据库；<code>v1.2.1</code> 及更早版本手动安装一次 <code>v1.3.0</code> 后即可启用应用内更新。详见 <a href="${withBase('/zh/docs/troubleshooting-and-appendix/#data-storage-and-backup')}" class="text-accent underline">数据存储目录与备份方案 →</a>`
   },
 
   // Category 2: Scanning & Formats
@@ -79,6 +79,16 @@ const faqs = [
     q: '翻拍底片边缘有轻微漏光或蓝边，会破坏色彩计算吗？',
     a: `会产生一定干扰。边缘蓝边通常来自片夹边缘的反光或镜头暗角。建议在“设置胶片范围”中拖拽黄色四角手柄，适当往内收缩裁剪框，只框选纯净感光区域，确保分析数据纯粹。详见 <a href="${withBase('/zh/docs/film-area-and-geometry/#framing-pitfalls')}" class="text-accent underline">常见框选错误后果与光学机理 →</a>`
   },
+  {
+    category: 'calibration',
+    q: '为什么 v1.3 导入负片后默认没有自动反相（Decode ≠ Develop）？',
+    a: `这是 v1.3 的有意设计：NexFilm 明确区分<strong>解码（Decode）</strong>与<strong>显影（Develop）</strong>。负片导入后先展示未反相的源解码状态，只有点击 <strong>自动反相（Auto Invert）</strong> 才会进入负片显影流程；未反相原片也可以直接预览或导出。详见 <a href="${withBase('/zh/docs/density-grading-and-curves/#mode-invert-and-batch')}" class="text-accent underline">画面模式与自动反相 →</a>`
+  },
+  {
+    category: 'calibration',
+    q: '如何把 1×N 长条扫描无损拆成单张画面？会改动原始文件吗？',
+    a: `不会改动原始扫描文件。导入时勾选<strong>长条扫描</strong>，或从顶部 <strong>Tools → Strip Auto-Crop</strong> / Library 右键打开拆帧工作台，自动识别并校正画幅、倾角与输出方向，点击 <strong>Confirm Split</strong> 即可生成共享母片的虚拟子帧（<code>source_region</code>）；如需回退可随时使用 <strong>Restore Original</strong>。详见 <a href="${withBase('/zh/docs/film-area-and-geometry/#auto-area-workflow')}" class="text-accent underline">长条自动拆帧工作台 →</a>`
+  },
 
   // Category 4: Develop & Grading
   {
@@ -99,7 +109,17 @@ const faqs = [
   {
     category: 'develop',
     q: '黑白胶片 (B&W) 反相有什么特别的调整技巧？',
-    a: `在右侧面板开启 B&W 模式后，软件会自动切换为单色光学反相通道，关闭彩色色罩逻辑，杜绝彩斑污染。配合内置的 7 款 Ilford MGFB 00~5 号经典银盐相纸 LUT，可还原纯正暗房可变反差相纸阶调。详见 <a href="${withBase('/zh/docs/print-film-emulation/#bw-darkroom-workflow')}" class="text-accent underline">纯粹银盐黑白暗房工作流 →</a>`
+    a: `在右侧检查器顶部的 <strong>负片 | 正片 | 黑白</strong> 三态胶囊中切换至 <strong>黑白</strong>，软件会保留当前帧的胶片极性并将三通道并入单色密度域，停用彩色色罩逻辑。配合内置的 7 款 Ilford MGFB 00~5 号经典银盐相纸 LUT，可还原纯正暗房可变反差相纸阶调。详见 <a href="${withBase('/zh/docs/print-film-emulation/#bw-darkroom-workflow')}" class="text-accent underline">纯粹银盐黑白暗房工作流 →</a>`
+  },
+  {
+    category: 'develop',
+    q: 'NexFilm 支持反转片 / 正片吗？导入时会自动识别吗？',
+    a: `支持。v1.3 导入时会保守地自动检测明显的彩色反转片并设为<strong>正片</strong>极性（也可在 Library 右键菜单随时切换）。正片跳过负片反相，直接走物理透射密度路径，并提供单帧 <strong>Preprocess</strong> 与整卷 <strong>Preprocess Roll</strong> 预处理（底雾扣除、有界白平衡、阴影提亮与高光余量）。详见 <a href="${withBase('/zh/docs/density-grading-and-curves/#mode-invert-and-batch')}" class="text-accent underline">正片与负片双路径说明 →</a>`
+  },
+  {
+    category: 'develop',
+    q: '手动除尘与划痕修复是无损的吗？有哪些快捷键？',
+    a: `完全非破坏性。修复点以归一化源坐标保存在 <code>dust_spots</code> 中，在源线性域作用于预览、16-bit 导出与接触印样，不会修改原始文件。常用快捷键：<code>Q</code>/<code>J</code> 开关除尘、<code>[</code>/<code>]</code> 调整笔刷大小（加 <code>Shift</code> 调羽化）、<code>A</code> 切换污点检视、<code>Alt</code> 点击拾取仿制源、<code>Esc</code> 取消笔触或退出。完整列表见 <a href="${withBase('/zh/docs/shortcuts-and-gestures/#dust-and-scratch-shortcuts')}" class="text-accent underline">快捷键与鼠标手势速查全表 →</a>`
   },
 
   // Category 5: Export & Color Space
@@ -144,7 +164,7 @@ const faqs = [
       <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-darkroom-line bg-darkroom-panel text-xs font-mono text-accent">
         <span>FAQ & TROUBLESHOOTING</span>
         <span>•</span>
-        <span>21 QUESTIONS</span>
+        <span>25 QUESTIONS</span>
       </div>
       <h1 class="text-3xl sm:text-5xl font-sans font-bold text-text-primary tracking-tight leading-tight">
         常见问题与解答

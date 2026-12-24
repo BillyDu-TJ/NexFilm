@@ -20,18 +20,27 @@ src/
 ├── main.rs & lib.rs             # Tauri 2 运行时装配与应用启动入口
 ├── commands.rs                  # 前端 IPC 命令编排中心与跨模块调用中枢
 ├── app_state.rs                 # 核心数据结构、管线配置与状态契约
+├── capability_resolver.rs       # 帧/源能力判定与子帧导出约束
 ├── core_math.rs                 # 基础数学库、nalgebra 矩阵与亮度度量
 ├── pipeline.rs                  # 负片密度反相数学管线
+├── polarity_detect.rs           # 导入时保守正片/反转片极性自动检测
+├── positive_preprocess.rs       # 正片物理透射密度与线性域预处理
 ├── color_science.rs             # 线性色彩空间变换、原色色度与 ICC 生成
+├── lut_catalog.rs               # 23 款内置分组 33³ LUT 逻辑 ID 与路由清单
 ├── raw_backend.rs               # LibRaw 0.22+ 绑定与 C++ 马赛克垫片
 ├── rawler_backend.rs            # 纯 Rust RAW 解码后端与机型兼容支持
 ├── calibration_fit.rs           # SVD 奇异值分解通道分离拟合与条件数守卫
 ├── dng_opcode.rs                # DNG Stage-2 OpcodeList2 逆色调映射执行器
 ├── dng_writer.rs                # 极简单 IFD 线性与马赛克 DNG 编码器
+├── dust_removal.rs              # 源线性域多尺度内容感知 Heal / Clone 除尘
 ├── scanner_profile.rs           # 扫描仪机型配置表与容器属性解析
 ├── io_processor.rs              # 流式分行图像读取与条带化内存管理
+├── source_region.rs             # 虚拟子帧 source_region 映射与校验
+├── strip_split.rs               # 1×N 长条扫描自动检测与拆帧算法
 ├── film_border.rs & geometry.rs # 自动片门轮廓检测与四边形投影算法
-├── batch_settings.rs            # 整卷批处理参数广播与合并逻辑
+├── film_border_verifier_weights.rs # 嵌入式本地 AI 片门四角验证权重
+├── batch_settings.rs            # 整卷批处理参数广播与极性保护合并
+├── updater.rs                   # 签名应用内更新检查与安装前自动备份
 └── persistence.rs               # SQLite 本地工程数据库存储与模式迁移
 ```
 
@@ -94,6 +103,9 @@ NexFilm 前端摒弃了复杂的第三方状态库，通过清晰的功能模块
 - **`ui/geometry.js`（片门几何手柄与透视矫正）**：实现四角手柄拖拽微调，结合后端自动检测算法标注有效底片成像区域，绘制透视网格线与旋转参考标尺。
 - **`ui/contact-sheet.js`（经典接触印样排版系统）**：管理多帧胶卷按行网格排版、底片边框渲染、黑白/彩色印样纸基模拟以及 EXIF 元数据排版打印。
 - **`ui/density-math.js`（前端密度辅助计算）**：提供轻量级的前端密度坐标转换工具，辅助直方图波形图与高光阴影警告的计算。
+- **`ui/strip-workbench.js`（1×N 长条拆帧工作台）**：管理横/竖向检测、画幅增删、引导线、输出方向实时预览与虚拟子帧拆分提交。
+- **`ui/develop-interactions.js` / `ui/selection.js`**：统一处理滚轮归一化、精密旋转拖动、图库与底片条的范围多选。
+- **`ui/settings-copy.js` / `ui/export-settings.js` / `ui/import-controls.js`**：承载带极性保护的 10 组 / 27 项参数复制、导出选项与导入下拉交互。
 
 下表总结了 NexFilm 核心模块的职责分布与交互契约：
 

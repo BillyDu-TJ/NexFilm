@@ -58,7 +58,7 @@ NexFilm 的 **Auto Area** 完全在本机运行，权重嵌入应用，不访问
 
 ### 1×N 长条自动拆帧工作台
 
-从顶部 **Tools → Strip Auto-Crop** 或 **Library** 右键菜单进入长条拆帧工作台，可同时处理一条或多条 1×N 扫描。工作台会调用 **Detect Frames** 自动识别长条画幅，也支持 **Add Frame**、**Delete Frame** 与 **Clear** 手工校正；可开启引导线并调整画幅比例、安全内缩与倾角，固定扫描可将布局 **Apply to the other strips in this roll**。确认前可选择把每个子帧另存为 16-bit TIFF；点击 **Confirm Split** 后，系统为每条长条生成共享源文件的虚拟子帧（`source_region`），每帧独立保存几何、调色与除尘，原始长条文件保持不变。需要回退时使用 **Restore Original** 恢复原长条及其子帧关系。
+从顶部 **Tools → Strip Auto-Crop**、**Library** 右键菜单、长条建议横幅，或按卷导入时勾选 **长条扫描（Strip scan）** 即可进入重构后的长条拆帧工作台，同时处理一条或多条 1×N 扫描。工作台支持横向与竖向长条自动识别（**Detect Frames**），也支持 **Add Frame**、**Delete Frame**（快捷键 <kbd>Delete</kbd>/<kbd>Backspace</kbd>）与 **Clear** 手工校正；可开启引导线并调整画幅比例、安全内缩与倾角，固定扫描可将布局 **Apply to the other strips in this roll**。右侧提供 **输出方向（Output Orientation）实时预览**（支持 `0°`、向右 `90°`、`180°`、向左 `90°`、左转/右转 `90°`、重置及一键将方向与倾角应用到本条全部子帧）。确认前可选择把每个子帧另存为 16-bit TIFF；点击 **Confirm Split** 后生成共享源文件的虚拟子帧（`source_region`），新建子帧进入工作台时会自动提示确认胶片范围，每帧独立保存几何、调色与除尘而原始长条文件保持不变。需要回退时使用 **Restore Original** 恢复原长条。
 
 ### 脱敏胶片范围标注导出
 

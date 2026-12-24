@@ -25,7 +25,7 @@ NexFilm Engine 面向胶片数字化全流程构建，旨在打破相机数码�
     <tbody>
         <tr><td><strong>相机原始 RAW / DNG</strong></td><td><code>.dng</code>, <code>.nef</code>, <code>.cr2</code>, <code>.cr3</code>, <code>.arw</code>, <code>.raf</code>, <code>.rw2</code>, <code>.orf</code>, <code>.pef</code>, <code>.3fr</code>, <code>.iiq</code> 等主流格式</td><td>12-bit / 14-bit / 16-bit 拜耳马赛克或 LinearRaw 传感器数据</td><td>相机翻拍与全景拼接的理想输入源。绕过机内显示曲线，保留完整动态范围；自 <strong>v1.2.1</strong> 起同时完整支持 IFD0 / SubIFD 结构的压缩 LinearRaw 与 Lightroom 拼接合并 DNG（含 Stage-2 <code>OpcodeList2</code> 逆映射与双光源色彩矩阵解析）。</td></tr>
         <tr><td><strong>哈苏 Flextight / Imacon</strong></td><td><code>.fff</code></td><td>16-bit 线性扫描仪原始传感器数据</td><td>自 <strong>v1.1.0</strong> 起，NexFilm 重构了解码判定逻辑，直接按扫描仪流式线性光学密度解算，不再强依赖 FlexColor 的专有设备识别字符串，解决了将扫描仪文件误判为相机 RAW 的历史问题。</td></tr>
-        <tr><td><strong>工业扫描仪 TIFF</strong></td><td><code>.tif</code>, <code>.tiff</code></td><td>8-bit / 16-bit 整型或 <code>f32</code> / <code>f64</code> 浮点格式</td><td>支持 Epson、Noritsu、Frontier、Plustek 等扫描仪输出的单通道黑白与三通道彩色正片 TIFF；通过 <code>moxcms</code> 解析内嵌 ICC 并处理 EXIF 方向，支持按行流式解码百兆乃至 GB 级高分辨率大画幅图像。</td></tr>
+        <tr><td><strong>工业扫描仪 TIFF</strong></td><td><code>.tif</code>, <code>.tiff</code></td><td>8-bit / 16-bit 整型或 <code>f32</code> / <code>f64</code> 浮点格式</td><td>支持 Epson、Noritsu、Frontier、Plustek 等扫描仪输出的单通道灰度/黑白与三通道彩色 TIFF（自 <strong>v1.2.3</strong> 起完整支持 8/16 位灰度 TIFF、灰度 ICC 解析与多页扫描预览保护）；通过 <code>moxcms</code> 解析内嵌 ICC 并处理 EXIF 方向，支持按行流式解码百兆乃至 GB 级大画幅图像。</td></tr>
         <tr><td><strong>标准位图格式（JPEG / PNG）</strong></td><td><code>.png</code>, <code>.jpg</code>, <code>.jpeg</code></td><td>8-bit / 16-bit 内嵌 ICC、Display P3 或 sRGB</td><td>自 <strong>v1.2.1</strong> 起直通 32 位浮点线性 ProPhoto 管线，不再经过 16 位线性 sRGB 中转，并配合无片基内容兜底保留各通道暗部信息；<strong>常规扫描仪导出的 JPEG 亦可直接获得稳定可靠的自动反相效果</strong>。</td></tr>
     </tbody>
 </table>
@@ -123,7 +123,7 @@ NexFilm 重构了这种传统模型，全面采用**双阶有界代理架构（T
   - 120 中画幅全系列：`120 (645)`、`120 (6x6)`、`120 (6x7)`、`120 (6x9)`、`120 (6x12)`、`120 (6x17)`；
   - 大画幅座机：`4x5`、`5x7`、`8x10`。
 - **设备与乳剂档案注入**：选择或输入拍摄机身（如 Leica M6、Hasselblad 503CW）与胶卷型号（内置柯达 Gold 200、Portra 系列、富士 C200、伊尔福 HP5 Plus、电影卷 5219 等全系参数，并支持添加自定义型号）。
-- **时间与胶卷备注（Roll Notes）**：录入拍摄日期与自由文本备注（例如“第 03 卷、E100 增感一档、黄昏棚拍”）。这些信息将成为后续批量重命名模板与导出 Exif 标签的物理源。
+- **时间、胶卷备注与长条/正片识别**：录入拍摄日期与自由文本备注；若是 1×N 长条扫描，可勾选 **长条扫描（Strip scan）** 在导入后自动打开拆帧工作台。导入完成时，NexFilm 会保守自动检测明显的彩色反转片并标记为正片极性（提示自动检测数量，后续可在 Library 右键菜单随时切换）。
 
 ### 2. 散张导入
 适用于单张扫描排查、临时镜头测试片或不希望归入特定胶卷项目的散落底片：
@@ -157,9 +157,8 @@ NexFilm 始终践行轻量化与非破坏性设计原则：**软件不会复制�
 - 画面卡片上会出现明显的警告图标，提示“文件路径未找到”。
 - 得益于有界代理机制，画面的本地缓存缩略图依然可以正常浏览，但无法进行全分辨率导出或重新计算反相。
 
-**断链修复流程（Locate File）**：
-1. 选中处于脱机状态的画面，点击界面上弹出的 **定位文件** 操作按钮。
-2. 在系统文件浏览窗口中，定位至该文件当前所在的新路径并点击确认。
-3. NexFilm 底层引擎会自动校正该记录的绝对路径，并智能探测同目录下其他同样处于脱机状态的相邻画面。若文件名与序列匹配，引擎将自动批量修复整卷的路径关联，无需用户逐张手动重新查找。
+**断链修复流程（Locate File / Relocate Folder）**：
+1. **单张或同目录快速重连（Locate File）**：选中处于脱机状态的画面，点击 **定位文件** 并在系统窗口中指向新路径，引擎会同步探测并修复同目录下其他匹配的脱机帧。
+2. **整卷文件夹批量重定位（Relocate Folder）**：在 **Rolls → 胶卷详情** 顶部点击 **重定位文件夹**，选择移动后的新目录，先预览匹配结果再一键批量更新整卷路径关联，所有编辑历史与虚拟子帧均完整保留。
 
 通过严密的格式矩阵支持、零内存压力的代理架构以及稳健的档案管理机制，NexFilm 为严肃胶片摄影师构筑了一套值得长期信赖的数字化资产基石。

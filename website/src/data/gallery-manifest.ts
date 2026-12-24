@@ -27,12 +27,12 @@ export interface GallerySample {
   };
   format: '135' | '120';
   camera: string;
-  scanner: string;
+  scanner?: string;
   gear: {
     zh: string;
     en: string;
   };
-  inputDomain: string;
+  inputDomain?: string;
   positiveSrc: string;
   width: number;
   height: number;
@@ -144,6 +144,33 @@ export const galleryManifest: GallerySample[] = [
     desc: {
       zh: '地下通道混合光源实拍（荧光灯顶光与红黄墙面照明）。密度反相完整保留了 5219 特有的青黄绿冷暖层次与红灯柔和晕光，顶灯高光与暗部通道过渡自然，保留完整片边与齿孔。',
       en: 'Underground transit corridor under mixed fluorescent and tungsten illumination. Density inversion preserves the signature teal-green shadows, warm tile midtones, gentle highlight bloom around lamps, and natural 5219 grain with full film borders.',
+    },
+  },
+  {
+    slug: 'kodak-gold-200-120',
+    filmStock: 'Kodak Gold 200',
+    filmType: {
+      zh: '120 中画幅彩色负片 (C-41)',
+      en: '120 Medium Format Color Negative (C-41)',
+    },
+    format: '120',
+    camera: 'Rolleiflex 2.8E',
+    scanner: 'Nikon D810',
+    gear: {
+      zh: 'Rolleiflex 2.8E 拍摄 · Nikon D810 翻拍',
+      en: 'Shot on Rolleiflex 2.8E · Scanned with Nikon D810',
+    },
+    inputDomain: 'sRGB',
+    positiveSrc: withBase('/gallery/kodak-gold-200-120-pos.webp'),
+    width: 1920,
+    height: 1923,
+    title: {
+      zh: 'Kodak Gold 200 · 120 (6×6) 彩色负片',
+      en: 'Kodak Gold 200 · 120 (6×6) Color Negative',
+    },
+    desc: {
+      zh: '禄来 2.8E（Rolleiflex 2.8E）中画幅 6×6 实拍古刹庭院（KODAK 200 · 120）。经对数光学密度反相处理，晴空下飞檐斗拱与高光檐瓦层次清晰，前景绿叶通透自然、暗部木构纹理扎实，并完整保留 120 片边编码。',
+      en: 'Traditional temple courtyard captured on 120 medium format (6×6) Kodak Gold 200 with a Rolleiflex 2.8E. Logarithmic optical density inversion preserves highlight detail across sunlit eaves and roof tiles, clean foliage greens, rich wooden shadow texture, and full 120 film rebate markings.',
     },
   },
 ];

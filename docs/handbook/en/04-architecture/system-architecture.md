@@ -137,6 +137,13 @@ The diagram below presents the comprehensive system architecture and module topo
 
 In photographic digitization, crop shapes, printer lights, and tone curves represent real creative work. NexFilm follows a non-destructive editing policy: **the software does not alter the binary contents of original RAW captures, TIFF scans, or master files on disk**.
 
+In `v1.3`, five major subsystems join the core architecture:
+- **Local AI three-stage film-gate detection**: Embedded weights (`film_border_verifier_weights.rs`) combine 135 sprocket priors, a corner verifier, and gradient/contour fallback with EXIF orientation alignment;
+- **Isolated source-linear dust proxies**: Manual dust/scratch removal (`dust_removal.rs`) runs on isolated proxies with serialized persistence, multi-scale content-aware healing, and dependent-spot dirty-region propagation;
+- **`source_region` virtual subframes**: 1×N strip splitting (`strip_split.rs` / `source_region.rs`) gives each subframe independent edit state and stable export suffixes without modifying the parent scan;
+- **WebGL2 / CPU tetrahedral 3D LUT parity**: `lut_catalog.rs` manages logical IDs and Cineon print-fork vs Display sRGB routing for all 23 bundled 33³ `.cube.gz` LUTs;
+- **Signed in-app updater**: `updater.rs` verifies release signatures, checks busy state, and backs up `nexfilm_user.db` automatically before installing.
+
 All session metadata and grading parameters are recorded as lightweight declarative state records in a local SQLite database (`nexfilm_user.db`). The persistence architecture (`src/persistence.rs`) is built upon three structural safeguards:
 
 1. **Versioned Schema Migrations**: The database tracks explicit integer revisions for `MATH_VERSION` and `RAW_DECODE_VERSION`. When optical models evolve (such as the removal of legacy `legacy_linear_srgb` approximations in v1.1.0), the database executes idempotent migrations via `migrate_retired_density_recipe`. Older session records are updated transparently while preserving audit histories.

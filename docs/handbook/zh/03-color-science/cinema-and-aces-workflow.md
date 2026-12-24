@@ -51,7 +51,7 @@ NexFilm 核心处理流水线
    该格式面向具有极高归档严谨度的档案馆与摄影机构。系统在导出时不进行任何解马赛克、色彩插值或非线性运算，而是将数码相机采集到的拜尔或 X-Trans CFA 原生光电采样点，原汁原味地重封装为标准 DNG 容器（`PhotometricInterpretation = 32803`）。原始硬件元数据、黑电平与白平衡乘数完整保留，为未来数十年后的算法复现提供不可替代的一手数字底片。
 
 > [!IMPORTANT]
-> 导出 16-bit 线性 TIFF 或 LinearRaw DNG 时，NexFilm 界面中设定的对比度滑块、阴影高光滑块以及相纸 3D LUT 将被自动旁路。导出的图像在普通图像查看器中观察时会呈现极度灰暗与低反差的外观，这属于线性辐射数据的正常物理表现。
+> 导出 16-bit 线性 TIFF 或 LinearRaw DNG 时，NexFilm 界面中设定的对比度滑块、阴影高光滑块以及相纸 3D LUT 将被自动旁路；**源线性域的手动除尘与划痕修复（`dust_spots`）会在反相与母带导出前生效**。由长条拆帧产生的虚拟子帧（`source_region`）可正常导出为 **16-bit 线性 TIFF** 或 **LinearRaw DNG**，但不支持 Camera RAW DNG（仅限未拆分的原生相机 RAW）。线性文件在普通图像查看器中呈现灰暗低反差属于正常物理表现。
 
 ## DaVinci Resolve 色彩管理系统配置全流程 {#davinci-resolve-color-management}
 

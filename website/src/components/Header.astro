@@ -1,5 +1,5 @@
 ---
-import { getLatestRelease } from '../utils/github-releases';
+import { getLatestRelease, getRepoStars } from '../utils/github-releases';
 import { withBase, isRouteActive } from '../utils/urls';
 
 interface Props {
@@ -11,6 +11,8 @@ const { lang, switchLangPath } = Astro.props;
 const currentPath = Astro.url.pathname;
 
 const latestRelease = await getLatestRelease();
+const repoStars = await getRepoStars();
+const formattedStars = repoStars >= 1000 ? `${(repoStars / 1000).toFixed(1)}k` : `${repoStars}`;
 const latestTag = latestRelease?.tagName || 'v1.1.0';
 const latestUrl = latestRelease?.htmlUrl || `https://github.com/BillyDu-TJ/NexFilm/releases/tag/${latestTag}`;
 
@@ -152,7 +154,7 @@ const isCommunityActive = communityNav.some(item => isRouteActive(currentPath, i
           data-github-stars 
           class="px-1.5 py-0.5 rounded bg-darkroom-canvas border border-darkroom-line text-[10px] font-mono text-text-secondary"
         >
-          110
+          {formattedStars}
         </span>
       </a>
 
@@ -251,7 +253,7 @@ const isCommunityActive = communityNav.some(item => isRouteActive(currentPath, i
           <path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.75.75 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/>
         </svg>
         <span>GitHub Star</span>
-        <span data-github-stars class="px-1.5 py-0.5 rounded bg-darkroom-canvas border border-darkroom-line text-[10px]">110</span>
+        <span data-github-stars class="px-1.5 py-0.5 rounded bg-darkroom-canvas border border-darkroom-line text-[10px]">{formattedStars}</span>
       </a>
 
       <a 

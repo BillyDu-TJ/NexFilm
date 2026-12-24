@@ -10,7 +10,7 @@ import { withBase } from '../../utils/urls';
       <span class="text-xs font-mono uppercase tracking-widest text-accent block mb-2">Film Inversion Showcase</span>
       <h1 class="text-3xl sm:text-5xl font-extrabold text-white tracking-tight">Authentic Film Results Gallery</h1>
       <p class="text-text-secondary text-base mt-4 leading-relaxed">
-        Every frame below is an authentic film photograph digitized on camera RAW and inverted directly inside NexFilm, presented uncropped with full sprockets and rebate edges. For an interactive negative-vs-positive split comparison, check out the
+        Every frame below is an authentic film photograph inverted directly inside NexFilm, presented uncropped with full film borders, sprockets, or rebate markings. For an interactive negative-vs-positive split comparison, check out the
         <a href={withBase('/en/')} class="text-accent hover:underline underline-offset-4">Fuji 400 showcase on the home page →</a>
       </p>
     </div>
@@ -21,7 +21,7 @@ import { withBase } from '../../utils/urls';
         <article class="space-y-4">
           <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-2 border-b border-darkroom-line pb-3">
             <div class="min-w-0">
-              <span class="text-xs font-mono text-accent">0{idx + 1} / SAMPLE</span>
+              <span class="text-xs font-mono text-accent">{String(idx + 1).padStart(2, '0')} / SAMPLE</span>
               <h2 class="text-xl font-bold text-white mt-0.5">{item.title.en}</h2>
             </div>
             <div class="flex items-center gap-2 text-xs font-mono text-text-muted sm:shrink-0 sm:whitespace-nowrap">
@@ -36,6 +36,8 @@ import { withBase } from '../../utils/urls';
               width={item.width}
               height={item.height}
               loading={idx === 0 ? 'eager' : 'lazy'}
+              fetchpriority={idx === 0 ? 'high' : undefined}
+              decoding="async"
               class="w-full h-auto block select-none"
             />
           </div>
@@ -44,9 +46,10 @@ import { withBase } from '../../utils/urls';
             <p>{item.desc.en}</p>
             <div class="text-xs font-mono text-text-muted flex flex-wrap gap-x-5 gap-y-1.5 pt-2 border-t border-darkroom-line">
               <span>Stock Type: <strong class="text-text-primary">{item.filmType.en}</strong></span>
+              <span>Format: <strong class="text-text-primary">{item.format === '120' ? '120 (6×6)' : '135'}</strong></span>
               <span>Camera: <strong class="text-text-primary">{item.camera}</strong></span>
-              <span>Scanner: <strong class="text-text-primary">{item.scanner}</strong></span>
-              <span>Domain: <strong class="text-accent">{item.inputDomain}</strong></span>
+              {item.scanner && <span>Scanner: <strong class="text-text-primary">{item.scanner}</strong></span>}
+              {item.inputDomain && <span>Domain: <strong class="text-accent">{item.inputDomain}</strong></span>}
             </div>
           </div>
         </article>

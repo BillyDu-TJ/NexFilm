@@ -10,7 +10,7 @@ import { withBase } from '../../utils/urls';
       <span class="text-xs font-mono uppercase tracking-widest text-accent block mb-2">Film Inversion Showcase</span>
       <h1 class="text-3xl sm:text-5xl font-extrabold text-white tracking-tight">真实样片成品画廊</h1>
       <p class="text-text-secondary text-base mt-4 leading-relaxed">
-        所有展示作品均为实拍胶卷经相机翻拍 RAW 后，直接在 NexFilm 中完成密度域反相输出的原始正片结果（保留完整片边与齿孔）。如需体验负片原貌与正片成片的交互滑块对比，请查看
+        所有展示作品均为实拍胶卷经 NexFilm 完成密度域反相输出的真实正片结果（保留完整片边与齿孔/编码）。如需体验负片原貌与正片成片的交互滑块对比，请查看
         <a href={withBase('/zh/')} class="text-accent hover:underline underline-offset-4">首页 Fuji 400 实拍对比 →</a>
       </p>
     </div>
@@ -21,7 +21,7 @@ import { withBase } from '../../utils/urls';
         <article class="space-y-4">
           <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-2 border-b border-darkroom-line pb-3">
             <div class="min-w-0">
-              <span class="text-xs font-mono text-accent">0{idx + 1} / 实拍样片</span>
+              <span class="text-xs font-mono text-accent">{String(idx + 1).padStart(2, '0')} / 实拍样片</span>
               <h2 class="text-xl font-bold text-white mt-0.5">{item.title.zh}</h2>
             </div>
             <div class="flex items-center gap-2 text-xs font-mono text-text-muted sm:shrink-0 sm:whitespace-nowrap">
@@ -36,6 +36,8 @@ import { withBase } from '../../utils/urls';
               width={item.width}
               height={item.height}
               loading={idx === 0 ? 'eager' : 'lazy'}
+              fetchpriority={idx === 0 ? 'high' : undefined}
+              decoding="async"
               class="w-full h-auto block select-none"
             />
           </div>
@@ -44,9 +46,10 @@ import { withBase } from '../../utils/urls';
             <p>{item.desc.zh}</p>
             <div class="text-xs font-mono text-text-muted flex flex-wrap gap-x-5 gap-y-1.5 pt-2 border-t border-darkroom-line">
               <span>片种: <strong class="text-text-primary">{item.filmType.zh}</strong></span>
+              <span>画幅: <strong class="text-text-primary">{item.format === '120' ? '120 (6×6)' : '135'}</strong></span>
               <span>拍摄机身: <strong class="text-text-primary">{item.camera}</strong></span>
-              <span>翻拍设备: <strong class="text-text-primary">{item.scanner}</strong></span>
-              <span>输入域: <strong class="text-accent">{item.inputDomain}</strong></span>
+              {item.scanner && <span>翻拍设备: <strong class="text-text-primary">{item.scanner}</strong></span>}
+              {item.inputDomain && <span>输入域: <strong class="text-accent">{item.inputDomain}</strong></span>}
             </div>
           </div>
         </article>

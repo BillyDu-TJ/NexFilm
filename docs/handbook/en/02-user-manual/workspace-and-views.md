@@ -20,7 +20,7 @@ The application menu bar handles system-wide environment preferences and diagnos
 - **Preferences**: Allows instant, on-the-fly switching between interface languages (Simplified Chinese `zh-CN` and English `en`) as well as between Darkroom Dark and Light UI themes. Theme and language switches take effect immediately without requiring an engine restart, preserving all active slider positions, curve control points, and canvas viewport coordinates.
 - **View**: Offers direct routing commands across the four core application views alongside the reset view command.
 - **Tools**: Provides three fixed entries—**Strip Auto-Crop** (strip-splitting workbench), **Calibrate Film** (film base / leader calibration), and **Export Annotations** (sanitized annotation export for confirmed film areas). In Develop the active frame takes priority; otherwise Library selection is used, and an empty selection asks the backend to export every confirmed frame in the library.
-- **Help**: Provides version and about information for NexFilm Engine.
+- **Help**: Displays version details, license info, and **Check for Updates** (showing a top-bar update pill when a new signed release is available, with automatic pre-install database backup).
 
 Anchored to the right side of the primary header, three global asynchronous task triggers remain permanently accessible across all application screens:
 1. **Import Roll**: Opens the multi-format ingestion modal to import new camera RAW capture folders or scanner directories into the project catalog.
@@ -48,7 +48,7 @@ The core capabilities of the software are segmented into four orthogonal views. 
 
 State transitions between views operate with instantaneous reactive synchronisation. Double-clicking any thumbnail in the Library opens the Develop view focused directly on that frame. Conversely, any printer light tweak, curve modification, or crop adjustment made in the Develop view is committed immediately to the local database and reflected in the thumbnail displays across the Library and Filmstrip.
 
-The **Library** right-click menu exposes **Switch to Negative**, **Switch to Positive**, **Strip Auto-Crop**, and **Calibrate Film** for the clicked frame or current multi-selection. In **Develop**, the **Dust & Scratch** button in the top geometry toolbar opens an exclusive manual repair panel and exits Crop, Straighten, and Film Area edit modes. Closing the panel, switching frames, or starting an export drains active strokes and pending commits first.
+The **Library** right-click menu exposes **Switch to Negative**, **Switch to Positive**, **Strip Auto-Crop**, and **Calibrate Film** for the clicked frame or current multi-selection; when long strips are detected, a Library suggestion banner offers one-click access to the split workbench. **Rolls → Roll Contents** provides **Relocate Folder** to re-link an entire moved roll directory. In **Develop**, the **Dust & Scratch** button in the top geometry toolbar opens an exclusive manual repair panel and exits Crop, Straighten, and Film Area edit modes. Closing the panel, switching frames, or starting an export drains active strokes and pending commits first.
 
 ## Filmstrip Architecture and Multi-Frame Comparison {#filmstrip-navigation}
 
@@ -65,7 +65,7 @@ The inspector situated on the right side of the Develop view serves as the contr
 
 1. **Scopes**: Real-time signal analysis toggling between Histogram and Waveform modes, displaying composite RGB, individual Red/Green/Blue channels, or Luminance Y, equipped with clipping warning overlays.
 2. **Actions**: Houses the single-frame Auto Invert routine, the physically anchored Auto Invert Roll batch processor, and the color Reset trigger.
-3. **Mode**: Switches seamlessly between Color (three-channel subtractive dye coupling) and B&W (pure single-channel optical density conversion).
+3. **Polarity / Mode (Negative | Positive | B&W)**: Routes negatives (explicit Auto Invert under `Decode ≠ Develop`), positives/slides (physical transmission density and preprocessing, with auto-detection on import), or B&W (monochrome optical density while preserving underlying polarity).
 4. **Density Limits**: Direct controls for Master D-Min (shadow density anchor) and Master D-Max (highlight density anchor) to govern contrast span.
 5. **Printer Lights**: Logarithmic exposure controls for Red (Cyan/Red), Green (Magenta/Green), and Blue (Yellow/Blue) channels alongside an optical neutral grey balance dropper.
 6. **Tone Curve**: Four-channel control point spline editor (composite RGB plus independent R, G, and B curves) backed by live histogram displays.
@@ -80,7 +80,7 @@ To keep adjustments precise and reduce accidental changes, the inspector follows
 - **Activation Lock on Sliders**: Scrolling the mouse wheel over empty inspector space scrolls the panel list vertically. To adjust a numeric slider using the mouse wheel, the slider handle must first be clicked directly. This explicit activation lock prevents inadvertent modifications while browsing long panels.
 - **Direct Numeric Editing**: Every slider value readout can be clicked to engage keyboard entry. Users can type precise floating-point values, pressing <kbd>Enter</kbd> to confirm or <kbd>Esc</kbd> to dismiss and restore the prior setting.
 
-The main canvas supports panning by holding <kbd>Space</kbd> while dragging with the mouse. Scrolling the wheel directly on the canvas performs smooth, continuous zooming centered precisely at the cursor location. The application maintains an exhaustive non-destructive undo stack: outside of text fields, pressing <kbd>⌘</kbd>+<kbd>Z</kbd> (<kbd>Ctrl</kbd>+<kbd>Z</kbd> on Windows) reverts actions, while <kbd>Shift</kbd>+<kbd>⌘</kbd>+<kbd>Z</kbd> (<kbd>Ctrl</kbd>+<kbd>Y</kbd> on Windows) reapplies them.
+The main canvas supports panning by holding <kbd>Space</kbd> while dragging with the mouse. Scrolling the wheel directly on the canvas performs smooth, continuous zooming centered precisely at the cursor location. The application maintains an exhaustive non-destructive undo stack: outside of text fields, pressing <kbd>⌘</kbd>+<kbd>Z</kbd> (<kbd>Ctrl</kbd>+<kbd>Z</kbd> on Windows) reverts actions, while <kbd>Shift</kbd>+<kbd>⌘</kbd>+<kbd>Z</kbd> (<kbd>Ctrl</kbd>+<kbd>Y</kbd> on Windows) reapplies them. See the dedicated [Keyboard Shortcuts, Modifiers & Mouse Gestures Reference](/en/docs/shortcuts-and-gestures/) for the full list.
 
 ## Complete Darkroom and Engine Terminology {#terminology-glossary}
 
@@ -102,6 +102,8 @@ To foster precise communication and consistency with classical darkroom physics,
         <tr><td><strong>Orange Mask</strong></td><td>Film Mask</td><td>The inherent orange coloration generated by color coupler byproducts in color negative emulsions. Mask neutralization deducts this baseline optical density across all channels.</td></tr>
         <tr><td><strong>Contact Sheet</strong></td><td>Contact Sheet</td><td>A scaled, sequential darkroom index print generated by exposing negative strips directly against photographic paper. NexFilm reproduces authentic perforations and frame edge codes.</td></tr>
         <tr><td><strong>Input Domain</strong></td><td>Input Domain</td><td>The mathematical and physical representation of raw pixel values upon decoding (such as camera linear sensor RAW, scanner transmittance space, or display gamma spaces).</td></tr>
+        <tr><td><strong>Virtual Subframe</strong></td><td>Virtual Subframe</td><td>A logical frame created by 1×N Strip Auto-Crop referencing a shared source scan via <code>source_region</code>, keeping independent geometry, grade, and dust repairs without modifying the original scan.</td></tr>
+        <tr><td><strong>Positive Preprocess</strong></td><td>Positive Preprocess</td><td>A linear-light optimization step for slide/positive film combining black floor subtraction, bounded WB gain, exposure EV, and shadow lift while preserving highlight headroom.</td></tr>
     </tbody>
 </table>
 

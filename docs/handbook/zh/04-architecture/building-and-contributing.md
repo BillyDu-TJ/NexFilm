@@ -91,19 +91,11 @@ cargo tauri dev
 
 NexFilm 奉行“契约先行、机器守门”的软件工程文化。在 `scripts/` 目录下部署了 10 余项独立的自动化契约断言脚本，全方位拦截功能回归：
 
-1. **底层 Rust 数学单元测试**：  
-   执行 `cargo test --locked --lib`。全套 224 项单元测试覆盖了 `core_math` 矩阵运算、`color_science` 色适应变换、`pipeline` 跨度响应以及 `persistence` 数据库模式升级。
-2. **桌面端自动化契约防御网**：  
-   每次代码变动均可通过以下命令实现秒级全量自检：
-   - `node scripts/verify-density-contract.cjs`：断言有片基时通道原点为零，并且不包含未对齐的逐通道显示曲线。
-   - `node scripts/verify-webgl-shaders.cjs`：核验 GLSL 着色器语法有效性与前后端 Uniform 变量映射契约。
-   - `node scripts/verify-contact-sheet.cjs`：断言接触印样排版网格计算与文件名导出规则。
-   - `node scripts/verify-develop-detail-ui.cjs`：验证工作台视图、色调曲线面板与 WebGL 渲染通道链。
-   - `node scripts/verify-i18n-contract.cjs`：校验 278 个多语言词条在中英双语配置中的对称性。
-   - `node scripts/verify-runtime-assets.cjs`：核对运行时所需的相纸 LUT、图标与着色器资源完整性。
-   - `node scripts/verify-ui-startup-order.cjs`：断言 `index.html` 中前端脚本标签的声明加载依赖顺序。
-   - `node scripts/verify-slider-contract.cjs`：断言滑块范围、步长与默认值的一致性。
-3. **官网手册对称性验证**：`node scripts/verify-handbook-sync.cjs` 确保 `docs/handbook/{zh,en}/` 中的 19 对双语 Markdown 手册在文件名、元数据与小节锚点上严格对称。
+1. **底层 Rust 数学与子系统测试**：  
+   执行 `cargo test --locked --lib` 与 `cargo test --manifest-path tools/film_gate_eval/Cargo.toml --locked --offline`，覆盖 `core_math`、`color_science`、`pipeline`、`polarity_detect`、`positive_preprocess`、`strip_split`、`dust_removal`、`persistence` 与片门评估工具。
+2. **前端单元与桌面端自动化契约防御网**：  
+   运行 `node --test ui/*.test.js`、`node --test scripts/sync-release-to-r2.test.mjs` 与 `scripts/verify-*.cjs`（含 `verify-density-contract.cjs`、`verify-webgl-shaders.cjs`、`verify-contact-sheet.cjs`、`verify-develop-detail-ui.cjs`、`verify-i18n-contract.cjs`、`verify-polarity-contract.cjs`、`verify-strip-split-contract.cjs`、`verify-lut-contract.cjs`、`verify-lut-parity.cjs`、`verify-luts.cjs`、`verify-film-gate-contract.cjs`、`verify-updater-contract.cjs`、`verify-updater-ui.cjs` 等）。
+3. **官网手册对称性验证**：`node scripts/verify-handbook-sync.cjs` 确保 `docs/handbook/{zh,en}/` 中的 20 对双语 Markdown 手册在文件名、元数据与小节锚点上严格对称。
 
 > [!IMPORTANT]
 > 任何 Pull Request 在提交前都应保证上述本地测试套件全部通过。不要修改契约脚本来迁就存在缺陷的代码实现。
@@ -113,21 +105,22 @@ NexFilm 奉行“契约先行、机器守门”的软件工程文化。在 `scri
 项目的持续集成与发布工作流维护于 `.github/workflows/release.yml` 文件中。流水线分为严谨的两阶段门禁：
 
 ```text
-触发：发布标签推送 (如 v1.1.0) 或手动派发
+触发：手动派发 workflow_dispatch（例如输入标签 v1.3.0）
   │
   ├─> 阶段一：源码统一验证
-  │     - 运行环境：macos-14 纯净云端镜像
-  │     - 步骤：检出代码 -> 安装 pkg-config & libraw 0.22+
-  │     - 检验：cargo fmt --check（格式严格对齐）
-  │     - 检验：cargo test --locked --lib（全量数学单元测试）
-  │     - 检验：node --check ui/*.js & node scripts/verify-*.cjs
-  │     - 门禁判定：仅当上述验证全部 100% 通过，才放行第二阶段
+  │     - 运行环境：macos-15 纯净云端镜像
+  │     - 步骤：检出代码 -> 安装 pkg-config & libraw
+  │     - 检验：cargo fmt --check（主仓库与 tools/film_gate_eval）
+  │     - 检验：cargo test --locked --lib & film_gate_eval 测试
+  │     - 检验：node --check ui/*.js、node --test ui/*.test.js & 全部 verify-*.cjs
+  │     - 门禁判定：仅当上述验证全部通过，才放行第二阶段
   │
-  └─> 阶段二：矩阵并发跨平台构建
-        ├─> 构建 Windows (x64) 安装包 (windows-latest -> NSIS)
-        ├─> 构建 macOS Apple Silicon 安装包 (macos-15 -> DMG)
-        ├─> 构建 macOS Intel 安装包 (macos-15-intel -> DMG)
-        └─> 自动汇聚产物并发布至 GitHub Releases 资产库
+  ├─> 阶段二：矩阵并发跨平台构建与签名发布
+  │     - Windows (x64 -> NSIS)、macOS Apple Silicon (DMG)、macOS Intel (DMG)
+  │     - 校验更新签名私钥并发布正式 GitHub Release
+  │
+  └─> 阶段三：mirror-release.yml 同步 R2 镜像
+        - 发布安装包与 latest.json / updater.json 更新清单
 ```
 
 这种两阶段设计避免了在代码存在基础语法错误或契约破坏时浪费宝贵的跨平台云端编译时长，确保了对外发布的每一个二进制资产均经过严密检验。

@@ -25,7 +25,7 @@ The matrix below provides complete specifications for all supported input file f
     <tbody>
         <tr><td><strong>Camera RAW / DNG</strong></td><td><code>.dng</code>, <code>.nef</code>, <code>.cr2</code>, <code>.cr3</code>, <code>.arw</code>, <code>.raf</code>, <code>.rw2</code>, <code>.orf</code>, <code>.pef</code>, <code>.3fr</code>, <code>.iiq</code>, etc.</td><td>12-bit, 14-bit, or 16-bit Bayer mosaic or LinearRaw data</td><td>Ideal for camera scanning and stitched merges. Preserves full linear dynamic range for accurate base subtraction; since <strong>v1.2.1</strong>, IFD0 &amp; SubIFD compressed LinearRaw and Lightroom stitched DNGs are decoded with full Stage-2 <code>OpcodeList2</code> inverse mapping and dual-illuminant matrices.</td></tr>
         <tr><td><strong>Hasselblad Flextight / Imacon</strong></td><td><code>.fff</code></td><td>16-bit linear optical scanner transmission data</td><td>Since <strong>v1.1.0</strong>, the engine decodes <code>.fff</code> files as scanner transmission data without relying on the old FlexColor hardware ID string. That fixes the old problem where these scans could be mistaken for camera RAW files.</td></tr>
-        <tr><td><strong>Production Scanner TIFF</strong></td><td><code>.tif</code>, <code>.tiff</code></td><td>8-bit/16-bit integer or <code>f32</code>/<code>f64</code> floating-point TIFF</td><td>Handles single-channel monochrome and three-channel positive TIFFs from Noritsu, Frontier, Epson, and Plustek scanners, with <code>moxcms</code> ICC parsing, EXIF orientation handling, and low-memory scanline streaming for multi-gigabyte files.</td></tr>
+        <tr><td><strong>Production Scanner TIFF</strong></td><td><code>.tif</code>, <code>.tiff</code></td><td>8-bit/16-bit integer or <code>f32</code>/<code>f64</code> floating-point TIFF</td><td>Handles single-channel grayscale/B&amp;W and three-channel color TIFFs (with full 8/16-bit grayscale TIFF, Gray ICC parsing, and multi-page scan preview protection since <strong>v1.2.3</strong>) from Noritsu, Frontier, Epson, and Plustek scanners, using <code>moxcms</code> ICC parsing, EXIF orientation handling, and low-memory scanline streaming.</td></tr>
         <tr><td><strong>Standard Bitmap Files (JPEG / PNG)</strong></td><td><code>.png</code>, <code>.jpg</code>, <code>.jpeg</code></td><td>8-bit or 16-bit embedded ICC, Display P3, or sRGB</td><td>Since <strong>v1.2.1</strong>, direct RGB images linearize straight into 32-bit float ProPhoto RGB without intermediate 16-bit sRGB truncation, paired with borderless content fallback—so <strong>normal scanner JPEGs invert cleanly and reliably out of the box</strong>.</td></tr>
     </tbody>
 </table>
@@ -123,7 +123,7 @@ The primary workflow for cataloging whole rolls captured or scanned in unified b
   - 120 Medium Format range: `120 (645)`, `120 (6x6)`, `120 (6x7)`, `120 (6x9)`, `120 (6x12)`, `120 (6x17)`;
   - Large Format Sheet Film: `4x5`, `5x7`, `8x10`.
 - **Hardware and Emulation Data**: Assign or enter the camera body (e.g., Leica M6, Pentax 67) and emulsion profile (including Kodak Portra, Gold 200, Fujifilm C200, Ilford HP5 Plus, and Kodak Vision3 cinema stocks).
-- **Date and Roll Notes**: Record capture dates and freeform context notes (e.g., "Roll 03, E100 pushed +1 stop, studio session"). These attributes feed batch file renaming templates and output Exif fields.
+- **Date, Roll Notes, Strip Flag &amp; Positive Detection**: Record capture dates and freeform notes. For 1×N strip scans, check **Strip scan** to open the split workbench immediately after import. NexFilm conservatively auto-detects unmistakable color reversal (slide) frames on import (switchable anytime in the Library context menu).
 
 ### 2. Loose Import
 Intended for single-frame test shots, scanner calibration targets, or isolated frames not tied to a specific roll:
@@ -157,9 +157,8 @@ If folders are renamed, rearranged, or disconnected on external storage drives, 
 - An offline indicator icon appears on the frame thumbnail, noting that the source file could not be resolved at its recorded path.
 - Thanks to local cached proxies, thumbnails remain viewable, but full-resolution exports and new inversions are temporarily disabled.
 
-**Broken Link Recovery Procedure (Locate File)**:
-1. Select the offline frame and click the **Locate File** button on the interface.
-2. In the native system file picker, browse to the new location of the file and select it.
-3. NexFilm updates the file path reference and scans the directory for other offline frames belonging to the same roll. If relative paths and filenames match, the engine automatically reconnects the entire roll in a single step.
+**Broken Link Recovery (Locate File / Relocate Folder)**:
+1. **Locate File**: Select an offline frame, click **Locate File**, and pick the new file location; matching offline frames in the same directory reconnect automatically.
+2. **Relocate Folder (whole roll)**: Inside **Rolls → Roll Contents**, click **Relocate Folder**, choose the moved roll directory, preview the match count, and apply in one step to restore every frame and virtual subframe without losing edits.
 
 With robust format decoding, lightweight proxy memory management, and secure asset cataloging, NexFilm provides a dependable foundation for serious analog archival workflows.

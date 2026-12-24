@@ -17,7 +17,7 @@ sinceVersion: "v1.1.0"
 
 NexFilm 引擎在 v1.1.0 确立了统一密度管线核心原则：**输入格式仅决定输入域，密度数学全局唯一**。
 
-扫描仪高位深度 LinearRaw DNG（支持 IFD0 / SubIFD 结构及 `OpcodeList2` 逆映射）、封装专有元数据的 FFF 容器，以及带有或缺少 ICC 配置文件的 TIFF / PNG / JPEG（自 `v1.2.1` 起不再经由 16 位线性 sRGB 中转，并支持 `f32`/`f64` 浮点 TIFF），都会由解码器识别输入域并直接投射到 32 位浮点 Linear ProPhoto Estimate。LibRaw / `rawler` 解码的相机拜耳 RAW 保留 NormalizedAsShot Camera Native RGB 进入密度阶段，camera→sRGB 矩阵延后到正片显示，因此不会在橙色色罩的蓝通道上先施加矩阵和 gamut 压缩。除这个有记录的工作基分叉外，片基扣除、端点推导和正片管线仍使用同一套密度数学。
+扫描仪高位深度 LinearRaw DNG（支持 IFD0 / SubIFD 结构及 `OpcodeList2` 逆映射）、封装专有元数据的 FFF 容器，以及带有或缺少 ICC 配置文件的 TIFF / PNG / JPEG（自 `v1.2.1` 起不再经由 16 位线性 sRGB 中转，支持 `f32`/`f64` 浮点 TIFF；自 `v1.2.3` 起完整支持 8/16 位灰度 TIFF 与灰度 ICC 解析），都会由解码器识别输入域并直接投射到 32 位浮点 Linear ProPhoto Estimate。LibRaw / `rawler` 解码的相机拜耳 RAW 保留 NormalizedAsShot Camera Native RGB 进入密度阶段，camera→sRGB 矩阵延后到正片显示，因此不会在橙色色罩的蓝通道上先施加矩阵和 gamut 压缩。在 `v1.3` 中，正片/反转片共享同一套解码后的线性输入域，并在进入数学阶段时分流至物理透射密度路径（跳过负片反相与色罩扣除）。
 
 ```text
 输入文件（RAW / FFF / TIFF / DNG / JPEG）

@@ -38,7 +38,7 @@ const fallbackData = JSON.stringify({
         </h1>
 
         <p class="hero-reveal delay-160 text-base sm:text-lg text-text-secondary leading-relaxed max-w-2xl mx-auto font-sans">
-          Engineered for camera scanning and film scanners. Built on physical optical density inversion to eliminate cross-channel distortion, with roll-wide calibration and darkroom printer lights — entirely offline.
+          Built for negative and positive film scans. Grounded in optical transmission density physics with 1×N strip auto-splitting, print-fork 3D LUTs, non-destructive dust repair, and roll-wide calibration — entirely offline.
         </p>
 
         <div class="hero-reveal delay-240 pt-2 flex flex-col sm:flex-row items-center justify-center gap-4">
@@ -108,9 +108,9 @@ const fallbackData = JSON.stringify({
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M4 6h16M4 10h16M4 14h16M4 18h16M7 6v12M17 6v12" />
             </svg>
           </div>
-          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">Instant Inversion & Shift-Free Batch</h4>
+          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">Negative, Positive & Roll Calibration</h4>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Instant base color detection and single-frame inversion; roll-wide benchmark sampling with shared white points to batch-invert 36 frames with zero color shifts.
+            Three-state Negative / Positive / B&W polarity with automatic positive detection on import; roll-wide shared white points and positive roll preprocessing keep colors consistent across entire rolls.
           </p>
         </div>
 
@@ -121,9 +121,9 @@ const fallbackData = JSON.stringify({
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
             </svg>
           </div>
-          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">Roll Archive & Contact Sheets</h4>
+          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">Roll Archive, Strip Split & Contact Sheets</h4>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Intuitive 3-way import with multi-format filtering (135, APS, 120 645-6x17, large format), camera & date tags, and one-click realistic contact sheet generation.
+            Filter across 135/120/large formats and relocate moved roll folders; built-in 1×N strip auto-splitting creates virtual subframes without touching source scans, plus JPEG / PNG contact sheets with border toggles.
           </p>
         </div>
 
@@ -134,9 +134,9 @@ const fallbackData = JSON.stringify({
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
             </svg>
           </div>
-          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">60fps Printer Lights & Print LUTs</h4>
+          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">60fps Darkroom, LUTs & Dust Repair</h4>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Faithful optical enlarger additive RGB printer light sliders; 4-channel tone curve, live waveform with clipping warning, and 23 grouped 33³ paper, cinema-print, B&W, and creative LUTs.
+            Additive RGB printer lights, 4-channel tone curves, 23 grouped 33³ print/cinema/style LUTs (Cineon print fork), and non-destructive source-linear Heal / Clone dust & scratch repair.
           </p>
         </div>
 
@@ -147,9 +147,9 @@ const fallbackData = JSON.stringify({
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
             </svg>
           </div>
-          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">Optical Density Foundation & Air-Gap</h4>
+          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">Local AI Gate Detection & Offline Safety</h4>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Logarithmic optical density pipeline D = -log₁₀(T) with unified RAW/TIFF math; native Rust + local SQLite, strictly read-only source files, and zero cloud lock-in.
+            Three-stage local AI film-gate detection with EXIF orientation alignment and zero cloud dependency; native Rust + SQLite, read-only source files, and signed in-app updates with automatic backup.
           </p>
         </div>
       </div>
@@ -189,7 +189,7 @@ const fallbackData = JSON.stringify({
             <ul class="space-y-3 text-sm text-text-secondary font-sans mb-4">
               <li class="flex items-start gap-2">
                 <span class="font-mono text-accent font-medium min-w-[100px]">Camera RAW:</span>
-                <span>DNG, ARW/SR2, CR2/CR3, NEF, RAF, RW2, ORF, PEF, 3FR, IIQ</span>
+                <span>DNG (incl. LinearRaw), ARW/SR2, CR2/CR3, NEF, RAF, RW2, ORF, PEF, 3FR, IIQ</span>
               </li>
               <li class="flex items-start gap-2">
                 <span class="font-mono text-accent font-medium min-w-[100px]">Scanner Native:</span>
@@ -197,7 +197,7 @@ const fallbackData = JSON.stringify({
               </li>
               <li class="flex items-start gap-2">
                 <span class="font-mono text-accent font-medium min-w-[100px]">Raster Scans:</span>
-                <span>16-bit / 8-bit TIFF, PNG, JPEG</span>
+                <span>16/8-bit color & grayscale TIFF (with Gray ICC), PNG, JPEG</span>
               </li>
             </ul>
           </div>
@@ -219,15 +219,15 @@ const fallbackData = JSON.stringify({
             <ul class="space-y-3 text-sm text-text-secondary font-sans mb-4">
               <li class="flex items-start gap-2">
                 <span class="font-mono text-accent font-medium min-w-[100px]">Master Archival:</span>
-                <span>16-bit linear TIFF, linear DNG, repackaged camera RAW DNG</span>
+                <span>16/8-bit TIFF, 16-bit PNG, linear TIFF, linear DNG, RAW DNG & uninverted originals</span>
               </li>
               <li class="flex items-start gap-2">
                 <span class="font-mono text-accent font-medium min-w-[100px]">Color Profiles:</span>
-                <span>Embedded sRGB, Display P3, Adobe RGB, Rec.2020, ProPhoto, ACEScg</span>
+                <span>Embedded sRGB, Display P3, Adobe RGB, Rec.2020, ProPhoto, ACEScg, ACES2065-1</span>
               </li>
               <li class="flex items-start gap-2">
                 <span class="font-mono text-accent font-medium min-w-[100px]">Roll Proofing:</span>
-                <span>High-res JPEG Contact Sheets with camera & exposure EXIF injection</span>
+                <span>JPEG / PNG Contact Sheets (dust-synced, border toggle) with EXIF metadata</span>
               </li>
             </ul>
           </div>

@@ -2,6 +2,7 @@
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import { withBase } from '../../utils/urls';
 import { renderBlockMath, renderInlineMath } from '../../utils/math';
+import 'katex/dist/katex.min.css';
 
 const formulaDensity = renderBlockMath('D = -\\log_{10}(T) \\quad \\Longleftrightarrow \\quad T = 10^{-D}');
 const formulaBase = renderInlineMath('T_{\\text{norm}} = \\frac{T - T_{\\text{base}}}{1 - T_{\\text{base}}}');
@@ -16,7 +17,7 @@ const categoryNav = [
 
 <BaseLayout 
   title="Features & Darkroom Architecture · 4 Core Pillars · NexFilm Engine" 
-  description="Engineered around film photographers' real workflows: Auto Invert & roll-wide white point calibration, multi-format archive & contact sheets, 60fps WebGL printer lights, 23 grouped 33³ LUTs & optical density foundation."
+  description="Complete NexFilm v1.3 feature matrix: Negative/Positive/B&W polarity & Decode ≠ Develop, roll calibration, 1×N strip auto-splitting, local AI film-gate detection, 60fps printer lights & 23 grouped 33³ LUTs, and source-linear dust repair."
   lang="en"
 >
   <!-- Hero Section -->
@@ -76,15 +77,15 @@ const categoryNav = [
         </p>
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
         <!-- Feature 1.1 -->
         <div class="p-6 rounded-2xl border border-darkroom-line bg-darkroom-panel hover:border-accent/40 transition-all shadow-darkroom-card">
           <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-sky-400 flex items-center justify-center mb-4 font-mono font-bold text-sm">
             01
           </div>
-          <h3 class="text-base font-bold text-text-primary mb-2">Single-Frame Auto Invert</h3>
+          <h3 class="text-base font-bold text-text-primary mb-2">Negative / Positive / B&amp;W &amp; Decode ≠ Develop</h3>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Instantly detects emulsion boundaries, samples the unexposed orange base mask, and calculates effective density span. Converts RAW negative to natural positive color in milliseconds without cross-channel color skew.
+            Imports stay in their uninverted decoded state until you explicitly click <strong>Auto Invert</strong>. Clear slide/positive frames are conservatively auto-detected on import and routed through physical transmission density with single-frame <strong>Preprocess</strong> and <strong>Preprocess Roll</strong> (black floor removal, bounded WB gain, shadow lift, highlight headroom).
           </p>
         </div>
 
@@ -93,7 +94,7 @@ const categoryNav = [
           <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-accent flex items-center justify-center mb-4 font-mono font-bold text-sm">
             02
           </div>
-          <h3 class="text-base font-bold text-text-primary mb-2">Roll Calibration & Batch Inversion</h3>
+          <h3 class="text-base font-bold text-text-primary mb-2">Roll Calibration &amp; Batch Inversion</h3>
           <p class="text-xs text-text-secondary leading-relaxed">
             Samples the roll's clear film base and fully-exposed film leader to lock chemical density bounds. Analyzes the roll's brightest scene for a shared white point (auto-skipping calibration frames) to batch-invert 36 frames with zero color hops via Auto Invert Roll.
           </p>
@@ -101,12 +102,23 @@ const categoryNav = [
 
         <!-- Feature 1.3 -->
         <div class="p-6 rounded-2xl border border-darkroom-line bg-darkroom-panel hover:border-accent/40 transition-all shadow-darkroom-card">
-          <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-emerald-400 flex items-center justify-center mb-4 font-mono font-bold text-sm">
+          <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-amber-300 flex items-center justify-center mb-4 font-mono font-bold text-sm">
             03
           </div>
-          <h3 class="text-base font-bold text-text-primary mb-2">Selective Copy Settings & Batch Framing</h3>
+          <h3 class="text-base font-bold text-text-primary mb-2">1×N Strip Auto-Crop &amp; Virtual Subframes</h3>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Dialog presets offer "All / Tone & Color Only / Geometry Only", or selective checkmarks across 10 granular parameter groups (density, printer lights, curves, detail, transforms, LUTs, sprockets); push framing to all frames in one click.
+            Dedicated <strong>Strip Auto-Crop</strong> workbench with horizontal/vertical detection, guides, safe inset, tilt, live output orientation preview (<code>0°</code> / <code>90°</code> / <code>180°</code>), and apply-to-other-strips batching. Confirming creates non-destructive <code>source_region</code> virtual subframes (optional 16-bit TIFF copies) with Restore Original anytime.
+          </p>
+        </div>
+
+        <!-- Feature 1.4 -->
+        <div class="p-6 rounded-2xl border border-darkroom-line bg-darkroom-panel hover:border-accent/40 transition-all shadow-darkroom-card">
+          <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-emerald-400 flex items-center justify-center mb-4 font-mono font-bold text-sm">
+            04
+          </div>
+          <h3 class="text-base font-bold text-text-primary mb-2">Polarity-Safe Copy Settings &amp; Batch Framing</h3>
+          <p class="text-xs text-text-secondary leading-relaxed">
+            Quick presets ("All / Tone &amp; Color / Geometry Only") and 10 groups / 27 granular toggles. Cross-polarity paste or batch apply automatically protects film base, density limits, and inversion state; push framing across fixed-rig scans in one click.
           </p>
         </div>
       </div>
@@ -139,9 +151,9 @@ const categoryNav = [
           <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-accent flex items-center justify-center mb-4 font-mono font-bold text-sm">
             01
           </div>
-          <h3 class="text-base font-bold text-text-primary mb-2">3-Way Import & 40+ Film Stock Library</h3>
+          <h3 class="text-base font-bold text-text-primary mb-2">3-Way Import, Strip Flag &amp; Positive Detection</h3>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Aligned with analog photography instincts: "Import by Roll", "Loose Import" for quick single frames, and "Continue Roll" for appending new scans. Built-in dictionary covering 40+ color negative, B&W, slide, and motion picture stocks (Portra, Tri-X, HP5+, 5219, etc.) with automatic memory for user gear.
+            "Import by Roll", "Loose Import", and "Continue Editing Roll" with a 40+ stock dictionary. Includes a "Strip scan" option to launch the split workbench after import, conservative positive polarity auto-detection, and a Library strip-suggestion banner.
           </p>
         </div>
 
@@ -150,9 +162,9 @@ const categoryNav = [
           <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-sky-400 flex items-center justify-center mb-4 font-mono font-bold text-sm">
             02
           </div>
-          <h3 class="text-base font-bold text-text-primary mb-2">Multi-Dimensional Roll Archive (Rolls View)</h3>
+          <h3 class="text-base font-bold text-text-primary mb-2">Multi-Dimensional Roll Archive &amp; Relocate Folder</h3>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Filter library instantly across full format spectrum: 135 (full and half frame), APS, 120 (645, 6x6, 6x7, 6x9, 6x12, 6x17), large format (4x5, 5x7, 8x10), camera bodies, and capture/processing dates. Includes Roll Notes editing and single-frame roll promotion.
+            Filter instantly across 135 (full/half), APS, 120 (645–6×17), large format (4×5/5×7/8×10), camera, and date. Edit Roll Notes, Promote to Library, and re-link entire moved roll directories in one step via <strong>Relocate Folder</strong>.
           </p>
         </div>
 
@@ -161,9 +173,9 @@ const categoryNav = [
           <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-emerald-400 flex items-center justify-center mb-4 font-mono font-bold text-sm">
             03
           </div>
-          <h3 class="text-base font-bold text-text-primary mb-2">One-Click Contact Sheet Generation</h3>
+          <h3 class="text-base font-bold text-text-primary mb-2">One-Click Contact Sheets (JPEG / PNG)</h3>
           <p class="text-xs text-text-secondary leading-relaxed">
-            No Photoshop assembly needed. Generates high-res digital contact sheets with authentic 135 sprocket hole perforations, frame numbers, and latent barcodes, or 120 edge typography. Complete with roll title, camera, film, and date header for both darkroom ritual and curation.
+            Preview layouts before exporting with a border include/omit toggle (authentic 135 sprockets/barcodes or 120 edge markings). Renders high-res JPEG or PNG contact sheets per frame with dust repairs automatically applied.
           </p>
         </div>
 
@@ -172,9 +184,9 @@ const categoryNav = [
           <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-purple-400 flex items-center justify-center mb-4 font-mono font-bold text-sm">
             04
           </div>
-          <h3 class="text-base font-bold text-text-primary mb-2">Tokenized Renaming & EXIF Injection</h3>
+          <h3 class="text-base font-bold text-text-primary mb-2">Tokenized Renaming &amp; EXIF Injection</h3>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Export dialog supports customizable filename patterns with <code>&#123;Roll&#125;</code>, <code>&#123;Camera&#125;</code>, <code>&#123;Film&#125;</code>, <code>&#123;Date&#125;</code>, <code>&#123;Original&#125;</code>, and <code>&#123;Seq&#125;</code> tokens. Automatically writes film stock, camera model, and dates directly into output EXIF metadata tags.
+            Customize filename patterns with <code>&#123;Roll&#125;</code>, <code>&#123;Camera&#125;</code>, <code>&#123;Film&#125;</code>, <code>&#123;Date&#125;</code>, <code>&#123;Original&#125;</code>, and <code>&#123;Seq&#125;</code> plus conflict policies. Virtual subframes receive stable numeric suffixes to avoid collisions, with optional roll metadata in EXIF.
           </p>
         </div>
       </div>
@@ -201,15 +213,15 @@ const categoryNav = [
         </p>
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
         <!-- Feature 3.1 -->
         <div class="p-6 rounded-2xl border border-darkroom-line bg-darkroom-panel hover:border-accent/40 transition-all shadow-darkroom-card">
           <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-sky-400 flex items-center justify-center mb-4 font-mono font-bold text-sm">
             01
           </div>
-          <h3 class="text-base font-bold text-text-primary mb-2">Auto Area, Sprocket Sampling & Lens Correction</h3>
+          <h3 class="text-base font-bold text-text-primary mb-2">Local AI 3-Stage Film-Gate Detection &amp; Annotations</h3>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Auto Area identifies effective frame boundaries to eliminate backlight flare and holder edges; features Sprocket Sampling to neutralize sprocket bleed, multi-ratio crops, angle straightening, perspective adjustment, and lens barrel/pincushion distortion correction.
+            Auto Area combines 135 sprocket priors, a corner neural verifier over format-prior boxes, and gradient/contour fallback with automatic EXIF orientation alignment. Export privacy-sanitized previews and labels via <strong>Tools → Export Annotations</strong>, alongside Sprocket Sampling, crops, perspective, and lens distortion correction.
           </p>
         </div>
 
@@ -218,9 +230,9 @@ const categoryNav = [
           <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-accent flex items-center justify-center mb-4 font-mono font-bold text-sm">
             02
           </div>
-          <h3 class="text-base font-bold text-text-primary mb-2">60fps Printer Lights & Scopes</h3>
+          <h3 class="text-base font-bold text-text-primary mb-2">60fps Printer Lights &amp; Scopes</h3>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Faithful optical enlarger additive RGB Printer Lights sliders with neutral gray eyedropper; 4-channel Tone Curves, exposure, contrast, highlights, shadows, temp, and tint; live histogram & waveform with clipping <code>!</code> alerts, and Alt-key detail mask channel with texture/clarity/dehaze.
+            Faithful optical enlarger additive RGB Printer Lights sliders with neutral gray eyedropper; 4-channel monotone cubic Hermite curves, exposure, contrast, highlights, shadows, temp, and tint; live histogram &amp; waveform with clipping alerts, and Alt-key sharpening signal/mask preview.
           </p>
         </div>
 
@@ -229,9 +241,20 @@ const categoryNav = [
           <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-emerald-400 flex items-center justify-center mb-4 font-mono font-bold text-sm">
             03
           </div>
-          <h3 class="text-base font-bold text-text-primary mb-2">23 Grouped 33³ LUTs & Pure B&W Flow</h3>
+          <h3 class="text-base font-bold text-text-primary mb-2">23 Grouped 33³ LUTs &amp; Tetrahedral Interpolation</h3>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Pre-loaded with 23 compressed 33³ LUTs: color papers (Kodak Endura series and Fujifilm Crystal Archive), cinema prints (Kodak 2383 D55/D60/D65 and 2393), seven Ilford MGFB B&W papers, and six RawTherapee film looks. Supports grouped menus, true 0–100% opacity, an on-demand Display sRGB / Cineon Log input-domain control, paper-base tint, print contrast, and custom 3D LUTs.
+            17 print/cinema/B&amp;W models built from official Datasheet spectra and H&amp;D curves (GPL-3.0-only) plus 6 RawTherapee stylized film looks (CC BY-SA 4.0). Paper LUTs automatically enter the Cineon Log fork before Tone Curves (with paper-base tint &amp; print contrast), sharing tetrahedral interpolation across WebGL and CPU export.
+          </p>
+        </div>
+
+        <!-- Feature 3.4 -->
+        <div class="p-6 rounded-2xl border border-darkroom-line bg-darkroom-panel hover:border-accent/40 transition-all shadow-darkroom-card">
+          <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-purple-400 flex items-center justify-center mb-4 font-mono font-bold text-sm">
+            04
+          </div>
+          <h3 class="text-base font-bold text-text-primary mb-2">Source-Linear Dust &amp; Scratch Repair</h3>
+          <p class="text-xs text-text-secondary leading-relaxed">
+            Open the exclusive <strong>Dust &amp; Scratch</strong> panel in Develop for multi-scale content-aware pyramid <strong>Heal</strong> and <strong>Clone</strong> spots/strokes, isolated dust proxies, dependent-spot propagation, and Visualize Spots / Threshold. Shortcuts: <code>Q/J</code>, <code>[/]</code>, <code>Shift+[/]</code>, <code>A</code>, <code>Alt</code>, <code>Esc</code>. Shared across preview, 16-bit export, and contact sheets.
           </p>
         </div>
       </div>
@@ -284,10 +307,10 @@ const categoryNav = [
           <div>
             <h4 class="font-bold text-text-primary text-sm mb-2 font-sans flex items-center gap-2">
               <span class="w-1.5 h-1.5 rounded-full bg-sky-400"></span>
-              Bounded Channel Span Balance
+              Bounded Span Balance &amp; Positive Preprocess
             </h4>
             <p>
-              Emulsion chemistry varies widely between color negative, B&W, and cinema stocks. NexFilm's bounded span balance intervenes dynamically only when channel dynamic spans drift apart, preventing color fringing, banding, and shadow cast without flattening high-contrast highlights.
+              For negatives, bounded span balance intervenes dynamically only when channel dynamic spans drift apart, preventing color fringing and banding. For positive/slide film, NexFilm skips inversion and applies <code>apply_positive_preprocess</code> in linear light (black floor removal, bounded neutral WB gain, exposure EV, and shadow lift) while preserving highlight headroom.
             </p>
           </div>
         </div>
@@ -300,9 +323,9 @@ const categoryNav = [
           <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-emerald-400 flex items-center justify-center mb-4 font-mono font-bold text-sm">
             01
           </div>
-          <h3 class="text-base font-bold text-text-primary mb-2">Streaming Scanline Decoding & 7 Color Spaces</h3>
+          <h3 class="text-base font-bold text-text-primary mb-2">Streaming Decoding &amp; 7-Format / 7-Space Delivery</h3>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Line-by-line streaming reads massive multi-hundred megabyte <code>.fff</code> and 16-bit TIFF scans; exports 16-bit/8-bit TIFF, PNG, JPEG, plus cinema-ready <code>16-bit Linear TIFF</code>, <code>Linear DNG</code>, and <code>Camera RAW DNG</code> across sRGB, Display P3, Adobe RGB, Rec.2020, ProPhoto RGB, ACEScg (AP1), and ACES2065-1 (AP0).
+            Line-by-line streaming reads 8/16-bit grayscale &amp; color TIFF (incl. Gray ICC), <code>.fff</code>, and LinearRaw DNG. Exports 16/8-bit TIFF, 16-bit PNG, JPEG, linear 16-bit TIFF, <code>Linear DNG</code>, <code>Camera RAW DNG</code> (use 16-bit TIFF / Linear DNG for virtual subframes), and uninverted decoded originals across 7 ICC color spaces.
           </p>
         </div>
 
@@ -322,9 +345,9 @@ const categoryNav = [
           <div class="w-10 h-10 rounded-xl bg-darkroom-canvas border border-darkroom-line text-purple-400 flex items-center justify-center mb-4 font-mono font-bold text-sm">
             03
           </div>
-          <h3 class="text-base font-bold text-text-primary mb-2">100% Local Sovereignty & Data Safety</h3>
+          <h3 class="text-base font-bold text-text-primary mb-2">Local Sovereignty, Signed Updater &amp; Safety</h3>
           <p class="text-xs text-text-secondary leading-relaxed">
-            Rust + Tauri + local SQLite (<code>nexfilm_user.db</code>) architecture. Original camera RAW scans remain strictly read-only; all grading steps and roll indices reside in your local machine. Zero mandatory internet, zero cloud uploads, and zero tracking.
+            Rust + Tauri + SQLite (<code>nexfilm_user.db</code>) with strictly read-only source files and zero cloud uploads. On <code>v1.2.2+</code>, <strong>Help → Check for Updates</strong> downloads signed releases with automatic pre-install database backup.
           </p>
         </div>
       </div>

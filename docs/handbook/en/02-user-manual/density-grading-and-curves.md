@@ -19,7 +19,7 @@ NexFilm's darkroom engine physically separates negative, positive, and monochrom
 - **Negative**:
   For chromogenic color negative films with integral orange dye couplers. `Decode ≠ Develop` keeps decoding and development distinct: imports remain in the uninverted decoded preview until the user explicitly clicks **Auto Invert**, which runs three-channel logarithmic decoupling, orange film-base subtraction, and negative density mapping. Uninverted originals can still be previewed or exported in their current decoded state.
 - **Positive**:
-  For reversal, slide, and already printed film. This path skips negative inversion and mask subtraction and maps source-linear transmission directly through physical transmission density to a display positive. D-Min / D-Max, Printer Lights, curves, look, and detail adjust the positive directly, with no negative inversion required.
+  For reversal, slide, and already printed film. On import, NexFilm conservatively auto-detects unmistakable color reversal scans and tags them as Positive (switchable anytime via the Library context menu). This path skips negative inversion and mask subtraction, mapping source-linear transmission through physical transmission density with single-frame **Preprocess** and whole-roll **Preprocess Roll** (black floor removal, bounded WB gain `0.82–1.22`, exposure EV `-0.5–+1.0`, and shadow lift with highlight headroom). D-Min / D-Max, Printer Lights, curves, look, and detail adjust the positive directly.
 - **B&W**:
   Collapses the three channels into a single optical density channel and disables color-mask subtraction, focusing on the tonal mapping of silver gelatin emulsions such as Ilford HP5 Plus and Kodak Tri-X.
 
@@ -122,11 +122,11 @@ All sharpening, texture, and clarity parameters standardize their physical convo
 
 ### 4. Manual Dust and Scratch Repair (Source-Linear Domain)
 
-The **Dust & Scratch** button in the Develop toolbar opens an exclusive retouch panel and exits Crop, Straighten, and Film Area modes. Repairs are stored per frame as normalized source-space `dust_spots` and applied after geometry/source cropping but before density inversion and **Tone Curve / Detail**, directly in the source-linear domain. They are non-destructive and can be cleared without touching the source scan. Preview, 16-bit export, and contact sheets share the same repair set, and pending stroke commits are drained before switching images or starting an export.
+The **Dust & Scratch** button in the Develop toolbar opens an exclusive retouch panel and exits Crop, Straighten, and Film Area modes. Repairs are stored per frame as normalized source-space `dust_spots` and applied after geometry/source cropping but before density inversion and **Tone Curve / Detail**, directly in the source-linear domain using isolated dust proxies, a multi-scale content-aware pyramid edge-preserving Heal algorithm with chroma bounding, and dependent-spot dirty-region propagation. They are non-destructive and can be cleared without touching the source scan. Preview, 16-bit export, and contact sheets share the same repair set, and pending stroke commits are drained before switching images or starting an export.
 
 - **Heal / Clone**: **Heal** blends content-aware texture and colour by default without a source point; **Clone** copies from an explicit source. Hold <kbd>Alt</kbd> and click to pick a clone source temporarily. Drag to repair continuous scratches, press <kbd>Esc</kbd> to cancel the current stroke, and press it again to leave Dust mode.
 - **Brush and inspection**: **Size**, **Feather**, and **Opacity** control the brush; **Visualize Spots** overlays high-contrast dust edges with an adjustable **Threshold**; the panel reports the spot count and **Clear All Spots** removes every repair on the frame.
-- **Shortcuts**: Current shortcuts are <kbd>Q</kbd>/<kbd>J</kbd> to toggle mode, <kbd>[</kbd>/<kbd>]</kbd> for brush size (<kbd>Shift</kbd> adjusts feather), <kbd>A</kbd> to toggle spot visualization, and <kbd>Alt</kbd> to temporarily pick a clone source. The older `H` pin-overlay shortcut was removed with the pin view.
+- **Shortcuts**: Current shortcuts are <kbd>Q</kbd>/<kbd>J</kbd> to toggle Dust mode, <kbd>[</kbd>/<kbd>]</kbd> for brush size (<kbd>Shift</kbd> adjusts feather), <kbd>A</kbd> to toggle spot visualization, <kbd>Alt</kbd>+click to temporarily pick a clone source, and <kbd>Space</kbd>+drag to pan. Full table: [Keyboard Shortcuts, Modifiers & Mouse Gestures Reference](/en/docs/shortcuts-and-gestures/#dust-and-scratch-shortcuts). The older `H` pin-overlay shortcut was removed with the pin view.
 
 ## Scopes System and Highlight / Shadow Clipping Alerts {#scopes-and-clipping}
 
@@ -157,6 +157,6 @@ Clicking **Copy Settings** loads all current parameters into the memory clipboar
   1. **All available settings**: Commits all parameters across the board;
   2. **Tone and color (Default)**: Synchronizes density limits, printer lights, look, and tone curves, excluding crop and detail sharpening;
   3. **Geometry only**: Applies rotation, flipping, straighten, and perspective corrections.
-- Users can selectively toggle 27 individual settings (including `filmMode`, `printerLights`, `curve`, `sharpen`, and `lut`) for precise control.
+- Users can selectively toggle 27 individual settings (including `filmMode`, `printerLights`, `curve`, `sharpen`, and `lut`) for precise control. When source and target frames have opposite film polarities (Negative ↔ Positive), Paste Settings and Batch Apply automatically skip film base, density limits, and inversion state.
 
 Avoid using Batch Apply across frames captured under varying lighting. For consistent lighting conditions, selective Paste Settings provides the most reliable darkroom results.

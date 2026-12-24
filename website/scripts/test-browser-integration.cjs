@@ -1,9 +1,29 @@
 const puppeteer = require('puppeteer-core');
 const http = require('node:http');
 const { spawn } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 
-const CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+function resolveChromePath() {
+  if (process.env.CHROME_PATH && fs.existsSync(process.env.CHROME_PATH)) {
+    return process.env.CHROME_PATH;
+  }
+  const candidates = process.platform === 'win32'
+    ? [
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+      ]
+    : [
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/usr/bin/google-chrome',
+        '/usr/bin/chromium',
+      ];
+  return candidates.find(candidate => fs.existsSync(candidate)) || candidates[0];
+}
+
+const CHROME_PATH = resolveChromePath();
 const BASE_URL = 'http://localhost:4321';
 
 function checkServerReady(url) {
@@ -28,7 +48,8 @@ async function ensureServerRunning() {
   const serverProc = spawn('npx', ['astro', 'preview', '--port', '4321'], {
     cwd: websiteDir,
     stdio: 'ignore',
-    detached: false
+    detached: false,
+    shell: process.platform === 'win32'
   });
 
   // Poll until server responds (up to 15s)
@@ -299,7 +320,7 @@ async function runTests() {
           }
         ]
       };
-      sessionStorage.setItem('nexfilm_release_cache_v2', JSON.stringify(mockCache));
+      sessionStorage.setItem('nexfilm_release_cache_v3', JSON.stringify(mockCache));
     });
 
     // Reload page to let release-hydrator consume cache and inject v9.9.9
@@ -327,7 +348,7 @@ async function runTests() {
 
     // Clear mock data from sessionStorage
     await page.evaluate(() => {
-      sessionStorage.removeItem('nexfilm_release_cache_v2');
+      sessionStorage.removeItem('nexfilm_release_cache_v3');
     });
     console.log('✓ Test 5 PASSED: Dynamic release v9.9.9 successfully injected at top of timeline and test cache cleared.');
 
@@ -659,7 +680,7 @@ async function runTests() {
         hasAutoInvert: bodyText.includes('Auto Invert') || bodyText.includes('自动反相'),
         hasRollCalib: bodyText.includes('Auto Invert Roll') || bodyText.includes('Roll Calibration') || bodyText.includes('整卷标定') || bodyText.includes('整卷批处理'),
         hasContactSheet: bodyText.includes('Contact Sheet') || bodyText.includes('接触印样'),
-        has14Luts: bodyText.includes('14') && bodyText.includes('LUT'),
+        has23Luts: bodyText.includes('23') && bodyText.includes('LUT'),
         hasDensityMath: bodyText.includes('D = -log') || bodyText.includes('D = -\\log') || bodyText.includes('log10(T)'),
         hasKatexElement: Boolean(katexDisplay),
         rawLatexLeak: nonKatexText.includes('\\Longleftrightarrow') || nonKatexText.includes('\\log_{10}') || nonKatexText.includes('\\approx')
@@ -673,7 +694,7 @@ async function runTests() {
         throw new Error(`/zh/features/ missing required sticky category anchor: ${exp}`);
       }
     }
-    if (!zhFeatData.hasAutoInvert || !zhFeatData.hasRollCalib || !zhFeatData.hasContactSheet || !zhFeatData.has14Luts) {
+    if (!zhFeatData.hasAutoInvert || !zhFeatData.hasRollCalib || !zhFeatData.hasContactSheet || !zhFeatData.has23Luts) {
       throw new Error(`/zh/features/ missing required core capabilities content!`);
     }
     if (!zhFeatData.hasKatexElement) {
@@ -700,7 +721,7 @@ async function runTests() {
         hasAutoInvert: bodyText.includes('Auto Invert') || bodyText.includes('自动反相'),
         hasRollCalib: bodyText.includes('Auto Invert Roll') || bodyText.includes('Roll Calibration') || bodyText.includes('整卷标定') || bodyText.includes('整卷批处理'),
         hasContactSheet: bodyText.includes('Contact Sheet'),
-        has14Luts: bodyText.includes('14') && bodyText.includes('LUT'),
+        has23Luts: bodyText.includes('23') && bodyText.includes('LUT'),
         hasKatexElement: Boolean(katexDisplay),
         rawLatexLeak: nonKatexText.includes('\\Longleftrightarrow') || nonKatexText.includes('\\log_{10}') || nonKatexText.includes('\\approx')
       };
@@ -712,7 +733,7 @@ async function runTests() {
         throw new Error(`/en/features/ missing required sticky category anchor: ${exp}`);
       }
     }
-    if (!enFeatData.hasAutoInvert || !enFeatData.hasRollCalib || !enFeatData.hasContactSheet || !enFeatData.has14Luts) {
+    if (!enFeatData.hasAutoInvert || !enFeatData.hasRollCalib || !enFeatData.hasContactSheet || !enFeatData.has23Luts) {
       throw new Error(`/en/features/ missing required core capabilities content!`);
     }
     if (!enFeatData.hasKatexElement) {

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -80,6 +81,48 @@ if (fs.existsSync(repoLutsDir)) {
     }
   }
   copyRecursive(repoLutsDir, destLuts);
+}
+
+// Append short content-hash query strings to local CSS/JS references in index.html
+// so deployments immediately bust cached non-hashed sandbox assets.
+const demoIndexPath = path.join(targetDemoDir, 'index.html');
+if (fs.existsSync(demoIndexPath)) {
+  const hashCache = new Map();
+  function fileHash(relPath) {
+    const cleanRel = relPath.split('?')[0].split('#')[0];
+    if (hashCache.has(cleanRel)) return hashCache.get(cleanRel);
+    const absPath = path.resolve(targetDemoDir, cleanRel);
+    if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+      hashCache.set(cleanRel, null);
+      return null;
+    }
+    const digest = crypto
+      .createHash('sha256')
+      .update(fs.readFileSync(absPath))
+      .digest('hex')
+      .slice(0, 8);
+    hashCache.set(cleanRel, digest);
+    return digest;
+  }
+
+  let demoHtml = fs.readFileSync(demoIndexPath, 'utf8');
+  demoHtml = demoHtml.replace(
+    /(<link\b[^>]*\bhref=["'])([^"'#:?]+\.css)(["'])/gi,
+    (match, prefix, href, suffix) => {
+      if (/^(?:https?:)?\/\//i.test(href)) return match;
+      const hash = fileHash(href);
+      return hash ? `${prefix}${href}?v=${hash}${suffix}` : match;
+    },
+  );
+  demoHtml = demoHtml.replace(
+    /(<script\b[^>]*\bsrc=["'])([^"'#:?]+\.js)(["'])/gi,
+    (match, prefix, src, suffix) => {
+      if (/^(?:https?:)?\/\//i.test(src)) return match;
+      const hash = fileHash(src);
+      return hash ? `${prefix}${src}?v=${hash}${suffix}` : match;
+    },
+  );
+  fs.writeFileSync(demoIndexPath, demoHtml, 'utf8');
 }
 
 console.log(`[sync-workspace-demo] Successfully synced workspace demo assets.`);

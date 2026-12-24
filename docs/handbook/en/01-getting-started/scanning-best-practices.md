@@ -122,3 +122,7 @@ Configure your scanning software as follows:
 3. **VueScan**: Under the Input tab, set the media type to **Image** or configure output to **Raw file** with 48-bit RGB color depth. In the Filter and Color tabs, disable all automated balance algorithms by selecting **None**, saving uncorrected 16-bit TIFF records.
 
 Treating your scanner as a high-bit-depth optical densitometer ensures that raw transmission data arrives in NexFilm without non-linear alterations, allowing the software to reconstruct the full tonal gradation of the original film emulsion.
+
+> [!TIP] Tips for Positive/Slide Film and 1×N Strip Scans
+> - **Color reversal / positive film**: Slides have no orange mask, with near-clear highlights and dense shadows. Still expose to protect highlight headroom without clipping; NexFilm conservatively auto-detects clear positive frames on import and routes them through physical transmission density.
+> - **1×N strip scans**: Keep each strip straight horizontally or vertically with clear gaps between adjacent frames. Checking **Strip scan** on import launches the Strip Auto-Crop workbench for accurate virtual subframe splitting.

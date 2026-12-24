@@ -20,8 +20,48 @@ interface CachedData {
   releasesList?: any[];
 }
 
-const CACHE_KEY = 'nexfilm_release_cache_v2';
-const CACHE_TTL = 15 * 60 * 1000; // 15 minutes
+const CACHE_KEY = 'nexfilm_release_cache_v3';
+const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+
+function parseSemver(tag?: string): [number, number, number] | null {
+  if (!tag || typeof tag !== 'string') return null;
+  const match = tag.trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareSemver(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  }
+  return 0;
+}
+
+function getStaticVersionTag(): string {
+  const badge = document.querySelector<HTMLElement>('[data-header-version]');
+  return badge?.textContent?.trim() || '';
+}
+
+function isReleaseFreshEnough(candidateTag?: string): boolean {
+  if (!candidateTag) return false;
+  const staticTag = getStaticVersionTag();
+  if (!staticTag) return true;
+  if (!parseSemver(candidateTag) || !parseSemver(staticTag)) return true;
+  return compareSemver(candidateTag, staticTag) >= 0;
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 4000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, cache: 'no-store', signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 
 const MAC_ARM_REGEX = /(aarch64|arm64)\.dmg$/i;
 const MAC_INTEL_REGEX = /(x64|x86_64)\.dmg$/i;
@@ -598,29 +638,37 @@ async function fetchLatestData(isChangelog: boolean) {
     releasesList: cached?.releasesList || undefined,
   };
 
+  let anySuccess = false;
   try {
     const [latestRes, repoRes] = await Promise.allSettled([
-      fetch('https://api.github.com/repos/BillyDu-TJ/NexFilm/releases/latest', { headers }),
-      fetch('https://api.github.com/repos/BillyDu-TJ/NexFilm', { headers }),
+      fetchWithTimeout('https://api.github.com/repos/BillyDu-TJ/NexFilm/releases/latest', { headers }),
+      fetchWithTimeout('https://api.github.com/repos/BillyDu-TJ/NexFilm', { headers }),
     ]);
 
     if (latestRes.status === 'fulfilled' && latestRes.value.ok) {
       result.latestRelease = await latestRes.value.json();
+      anySuccess = true;
     }
 
     if (repoRes.status === 'fulfilled' && repoRes.value.ok) {
       const repo = await repoRes.value.json();
-      result.repoInfo = { stargazers_count: repo.stargazers_count || 110 };
-    }
-
-    if (isChangelog) {
-      const listRes = await fetch('https://api.github.com/repos/BillyDu-TJ/NexFilm/releases?per_page=15', { headers });
-      if (listRes.ok) {
-        result.releasesList = await listRes.json();
+      if (typeof repo?.stargazers_count === 'number') {
+        result.repoInfo = { stargazers_count: repo.stargazers_count };
+        anySuccess = true;
       }
     }
 
-    setStoredCache(result);
+    if (isChangelog) {
+      const listRes = await fetchWithTimeout('https://api.github.com/repos/BillyDu-TJ/NexFilm/releases?per_page=15', { headers });
+      if (listRes.ok) {
+        result.releasesList = await listRes.json();
+        anySuccess = true;
+      }
+    }
+
+    if (anySuccess) {
+      setStoredCache(result);
+    }
   } catch {
     // silent failure: keep static HTML / fallback data
   }
@@ -638,7 +686,7 @@ export async function initReleaseHydrator() {
   const fastCache = getStoredCache();
   if (fastCache) {
     if (fastCache.repoInfo) hydrateStars(fastCache.repoInfo.stargazers_count);
-    if (fastCache.latestRelease) {
+    if (fastCache.latestRelease && isReleaseFreshEnough(fastCache.latestRelease.tag_name)) {
       hydrateHeaderVersion(fastCache.latestRelease);
       hydrateHeroDownload(fastCache.latestRelease);
       hydrateDownloadCards(fastCache.latestRelease);
@@ -653,7 +701,7 @@ export async function initReleaseHydrator() {
   if (data?.repoInfo) {
     hydrateStars(data.repoInfo.stargazers_count);
   }
-  if (data?.latestRelease) {
+  if (data?.latestRelease && isReleaseFreshEnough(data.latestRelease.tag_name)) {
     hydrateHeaderVersion(data.latestRelease);
     hydrateHeroDownload(data.latestRelease);
     hydrateDownloadCards(data.latestRelease);

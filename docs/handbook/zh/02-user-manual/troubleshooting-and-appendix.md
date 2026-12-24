@@ -2,7 +2,7 @@
 id: troubleshooting-and-appendix
 track: user-manual
 trackOrder: 2
-chapterOrder: 7
+chapterOrder: 8
 kicker: "02 / 工作台手册"
 title: "实战故障排查树、全局快捷键、数据备份与开源附录"
 subtitle: "系统化排障决断树，全套真实快捷键，跨平台数据存储目录与开源许可致谢"
@@ -27,6 +27,9 @@ aliases: ["troubleshooting", "appendix"]
         <tr><td><strong>画面出现顽固整体偏色，且白平衡吸管越调越脏</strong></td><td>① 标定片基时选取的片边存在划痕、灰尘或指纹污染；<br>② 翻拍背光源显色指数过低（Ra &lt; 95），光谱连续性不足；<br>③ 扫描仪驱动预先进行了不可逆的非线性自动色阶裁切。</td><td>1. 在胶片边缘寻找纯净、均匀透明的未曝光区域，重新进行<strong>标定片头片基</strong>；<br>2. 检查光源显色性，在<strong>硬件校正</strong>中核对背光光谱分布；<br>3. 在工作台<strong>印片灯光</strong>面板中，参考互补法则微调 Red/Green/Blue 滑块，先拉直基准再吸取中性灰。</td></tr>
         <tr><td><strong>整卷批处理后，绝大多数正常，唯独个别画面跳色严重</strong></td><td>① 该画面在拍摄时被翻拍架微小位移带偏，导致胶片范围压住了边缘灯板；<br>② 该画面内容为大面积单色主体（如浓绿草地或深蓝大海），触发了单帧通道跨度过度保护；<br>③ 标定用的片头片基帧被误当作普通照片参与了批处理。</td><td>1. 单独选定该跳色画面，重新微调其<strong>胶片范围</strong>并保存；<br>2. 对该画面单独执行<strong>Auto Invert</strong>；<br>3. 若系单色题材，利用<strong>印片灯光</strong>单独补偿该帧的曝光偏移；<br>4. 确认片头参考帧带有标定角标，不参与普通画面渲染。</td></tr>
         <tr><td><strong>正片暗部反差严重丢失，呈现脏灰发雾感</strong></td><td>① 胶片范围框入了扫描仪片夹或遮光板的死黑物理边缘；<br>② 镜头翻拍时未佩戴遮光罩，产生强烈的机内漫反射与眩光灰雾。</td><td>1. 收紧胶片范围，将片夹完全剔除；<br>2. 在细节面板中适当增加<strong>去朦胧</strong>滑块以压制漫反射灰雾。</td></tr>
+        <tr><td><strong>v1.3 导入负片后画面仍是反相前的原始负片</strong></td><td>v1.3 明确执行 <code>Decode ≠ Develop</code> 流程，导入阶段不再自动触发负片反相。</td><td>在 Develop 中确认胶片范围后手动点击 <strong>Auto Invert</strong>；未反相原片也可直接预览或导出。</td></tr>
+        <tr><td><strong>反转片/正片色彩异常或被误当作负片处理</strong></td><td>极少数低饱和或暗边框反转片未能通过保守自动识别。</td><td>在 <strong>Library</strong> 中右键该画面（或多选）选择 <strong>Switch to Positive</strong>，再在 Develop 中点击 <strong>Preprocess</strong> 优化动态范围。</td></tr>
+        <tr><td><strong>虚拟子帧无法导出为 Camera RAW DNG / Dust &amp; Scratch 暂不可用</strong></td><td>Camera RAW DNG 仅打包原始马赛克，无法表达 <code>source_region</code> 子帧；手动除尘需等待全尺寸代理加载完成。</td><td>虚拟子帧请改用 <strong>16-bit TIFF</strong> 或 <strong>Linear DNG</strong> 导出；进入 Develop 稍候代理就绪后再按 <kbd>Q</kbd>/<kbd>J</kbd> 开启除尘。</td></tr>
     </tbody>
 </table>
 
@@ -54,22 +57,23 @@ aliases: ["troubleshooting", "appendix"]
 
 ## 全局快捷键与鼠标手势全表 {#shortcuts-and-gestures}
 
-为保障高强度暗房作业的流畅性，NexFilm 精简并锁定了全局快捷键系统。软件**严格拒绝编造未经实现的虚假热键**，全系统真实受支持的 9 项核心快捷键与手势如下表所示：
+为保障高强度暗房作业的流畅性，NexFilm 已将全部真实支持的键盘快捷键、修饰键与鼠标手势（包含全局撤销重做、图库与底片条多选、画布裁切与 `0.01°` 精密旋转、滑块滚轮防误触倍率、曲线控制点、手动除尘 `Q/J` `[/]` `A` `Alt` 以及长条拆帧工作台）整理为独立章节：
+
+→ [查看完整《快捷键、修饰键与鼠标手势速查全表》](/zh/docs/shortcuts-and-gestures/)
+
+以下仅列最常用的 6 项高频操作：
 
 <table class="doc-table">
     <thead>
-        <tr><th>按键与手势组合</th><th>具体触发功能</th><th>物理生效上下文与约束条件</th></tr>
+        <tr><th>按键与手势组合</th><th>具体触发功能</th><th>生效上下文</th></tr>
     </thead>
     <tbody>
-        <tr><td><kbd>⌘</kbd>+<kbd>Z</kbd>（Windows: <kbd>Ctrl</kbd>+<kbd>Z</kbd>）</td><td><strong>撤销上一步操作</strong></td><td>全局有效。当光标聚焦于文字输入框（如修改备注或输入数值）时，优先响应文本撤销，不拦截系统级编辑。</td></tr>
-        <tr><td><kbd>Shift</kbd>+<kbd>⌘</kbd>+<kbd>Z</kbd>（Windows: <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> 或 <kbd>Ctrl</kbd>+<kbd>Y</kbd>）</td><td><strong>恢复重做上一步操作</strong></td><td>全局有效。在文本框外部时，恢复被撤销的调色或几何改动。</td></tr>
-        <tr><td><kbd>←</kbd> / <kbd>→</kbd> 方向键</td><td><strong>切换上一张 / 下一张底片画面</strong></td><td>在工作台视图中且底片条可见时生效，切帧时保持画布当前缩放倍率不变。</td></tr>
-        <tr><td><kbd>Enter</kbd>（回车键）</td><td><strong>确认裁切或确认数值输入</strong></td><td>在几何裁切编辑状态下确认裁切范围；在滑块数值输入框中确认保存新值。</td></tr>
-        <tr><td><kbd>Esc</kbd>（退出键）</td><td><strong>关闭对话框、取消菜单或退出编辑</strong></td><td>在任何弹窗对话框打开时关闭窗口；在数值输入框中放弃修改恢复原值。</td></tr>
-        <tr><td>按住 <kbd>Space</kbd>（空格键）+ 鼠标拖拽</td><td><strong>平移交互画布</strong></td><td>在工作台主画布区域已载入画面时生效，支持任意方向平滑推移视野。</td></tr>
-        <tr><td>鼠标滚轮（画布区域 / 底片条区域）</td><td><strong>以指针中心无级缩放 / 横向滚动底片条</strong></td><td>指针在主画布上时，以当前光标像素坐标为锚点进行缩放；在底片条上时横向滚动画面序列。</td></tr>
-        <tr><td>鼠标滚轮（检查器滑块微调）</td><td><strong>高精度细步长微调滑块数值</strong></td><td><strong>防误触安全机制</strong>：必须先用鼠标左键单机激活目标滑块，之后滚动滚轮才会微调数值。</td></tr>
-        <tr><td>按住 <kbd>Alt</kbd> 键 + 拖拽锐化滑块</td><td><strong>实时切换灰度信号与二值边缘蒙版</strong></td><td>在细节面板拖动数量/半径/细节时显示纯灰度边缘信号；拖动蒙版时显示黑白遮罩分布。松开按键即刻复原。</td></tr>
+        <tr><td><kbd>⌘</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Z</kbd></td><td><strong>撤销</strong>（加 <kbd>Shift</kbd> 或 <kbd>Ctrl</kbd>+<kbd>Y</kbd> 重做）</td><td>Develop 视图且焦点不在文本框内</td></tr>
+        <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td><strong>切换上一张 / 下一张底片</strong></td><td>底片条可见时</td></tr>
+        <tr><td><kbd>Space</kbd>+拖拽 / 滚轮</td><td><strong>平移画布 / 光标中心缩放</strong></td><td>Develop 与长条拆帧画布</td></tr>
+        <tr><td><kbd>Alt</kbd>+拖拽锐化滑块</td><td><strong>实时灰度信号 / 二值边缘蒙版</strong></td><td>Develop 细节面板</td></tr>
+        <tr><td><kbd>Q</kbd> / <kbd>J</kbd>、<kbd>[</kbd> / <kbd>]</kbd>、<kbd>A</kbd></td><td><strong>除尘开关 / 笔刷大小 / 污点检视</strong></td><td>Develop 除尘模式</td></tr>
+        <tr><td><kbd>Esc</kbd></td><td><strong>取消笔触 / 退出模式 / 关闭弹窗</strong></td><td>全局浮层与编辑模式</td></tr>
     </tbody>
 </table>
 
@@ -114,16 +118,17 @@ aliases: ["troubleshooting", "appendix"]
 ## 开源许可、问题反馈与理论致谢 {#license-feedback-acknowledgments}
 
 ### 软件开源许可证
-NexFilm Engine 遵循 **GNU General Public License v3.0 only（GPL-3.0-only）** 自由软件许可证发布。软件的全部前端代码、Rust 核心引擎、暗房着色器以及编译构建脚本均已在 GitHub 开源。用户享有自由运行、研读、修改与再分发的权利，但任何包含或衍生自本软件代码的二次分发作品，必须依据相同许可证开放完整源代码。
+NexFilm Engine 主程序与 17 款基于官方 Datasheet 建模的相纸/电影印片 LUT 遵循 **GNU General Public License v3.0 only（GPL-3.0-only）** 发布；内置的 6 款 RawTherapee Film Simulation Collection 风格化 LUT 遵循 **CC BY-SA 4.0** 许可（详见 `assets/luts/LICENSES.md`）。
 
 ### 规范的问题反馈模板
 如果在实际使用中遇到程序崩溃、解码异常或界面渲染故障，欢迎前往官方 GitHub 仓库提交 Issue。为了使维护者能够迅速复现并修复问题，请务必在提交时包含以下要素：
-- **运行环境信息**：操作系统版本（如 Windows 11 23H2、macOS Sonoma 14.5 Apple Silicon）以及当前运行的 NexFilm 版本号（如 v1.2.1）；
+- **运行环境信息**：操作系统版本（如 Windows 11 23H2、macOS Sonoma 14.5 Apple Silicon）以及当前运行的 NexFilm 版本号（如 v1.3.0）；
 - **设备与素材类型**：拍摄相机型号、翻拍微距镜头、背光光源品牌型号、源文件扩展名与精确像素尺寸；
-- **清晰确切的复现步骤**：从导入、框选到调色的完整操作流程描述；若界面弹出警告或错误 Toast，请直接点击 **复制诊断** 并附上形如 `NexFilm v1.2.1 | stage=...` 的结构化诊断文本与控制台日志。
+- **清晰确切的复现步骤**：从导入、框选到调色的完整操作流程描述；若界面弹出警告或错误 Toast，请直接点击 **复制诊断** 并附上形如 `NexFilm v1.3.0 | stage=...` 的结构化诊断文本与控制台日志。
 - **隐私保护原则**：请勿在公开 Issue 中上传包含家庭、个人敏感信息的高分辨率原片。如需提供样本排查，可提供翻拍色卡或无敏感人物的局部切片。
 
 ### 理论致谢与社区贡献
 NexFilm 能够摆脱市面上传统软件对暴利商业预设的依赖，走向坚实的物理与数学可解释暗房，离不开开源社区的无私智慧。开发团队在此郑重致谢：
+- 感谢社区开发者 `jacky_tan`（PR #10 / PR #12）贡献相机原生 RGB 反相主路径、显示矩阵传递与 RAW 预览方向修正；
 - 感谢知乎学者 **@黄昊Haosky** 与 **@V777** 在彩色负片无损去色罩理论、光谱重叠物理模型与光学密度对数反相领域的原创性学术探索与无私知识共享，他们的理论推导为 NexFilm 的核心管线设计提供了极为宝贵的数理灵感；
 - 感谢所有为项目提交缺陷报告、跨平台构建脚本以及翻译建议的胶片摄影师与暗房工作者。

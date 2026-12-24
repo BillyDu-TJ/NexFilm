@@ -20,18 +20,27 @@ src/
 ├── main.rs & lib.rs             # Tauri 2 application entry and runtime setup
 ├── commands.rs                  # Front-end IPC command orchestrator and coordinator
 ├── app_state.rs                 # Primary data structures, pipeline state & contracts
+├── capability_resolver.rs       # Per-frame / source capability & subframe export guards
 ├── core_math.rs                 # Mathematical foundation, nalgebra linear algebra
 ├── pipeline.rs                  # Negative density inversion pipeline (FilmPipeline)
+├── polarity_detect.rs           # Conservative automatic positive/slide polarity detection
+├── positive_preprocess.rs       # Positive physical transmission density & linear preprocess
 ├── color_science.rs             # Linear color space conversions, primaries, and ICC
+├── lut_catalog.rs               # 23 bundled grouped 33³ LUT logical IDs and stage routing
 ├── raw_backend.rs               # LibRaw 0.22+ bindings with C++ mosaic shim
 ├── rawler_backend.rs            # Pure Rust fallback RAW decoding engine
 ├── calibration_fit.rs           # SVD channel separation fitting with condition guards
 ├── dng_opcode.rs                # DNG Stage-2 OpcodeList2 inverse tone-mapping executor
 ├── dng_writer.rs                # Minimal single-IFD LinearRaw & CFA DNG encoder
+├── dust_removal.rs              # Source-linear multi-scale content-aware Heal / Clone
 ├── scanner_profile.rs           # Scanner profile registry and container plist parser
 ├── io_processor.rs              # Streaming scanline strip decoders and memory managers
+├── source_region.rs             # Virtual subframe source_region mapping & validation
+├── strip_split.rs               # 1×N strip scan auto-detection and splitting
 ├── film_border.rs & geometry.rs # Automatic film gate detection and projective quad logic
-├── batch_settings.rs            # Whole-roll parameter replication and merging
+├── film_border_verifier_weights.rs # Embedded local AI gate corner verifier weights
+├── batch_settings.rs            # Whole-roll replication & polarity-safe merging
+├── updater.rs                   # Signed in-app updater with automatic pre-install backup
 └── persistence.rs               # SQLite project database persistence and migrations
 ```
 
@@ -97,6 +106,9 @@ The front-end interface avoids bloated application frameworks, organizing darkro
 - **`ui/geometry.js` (Film Gate & Projective Warping)**: Implements four-corner polygon drag handles, coordinates automated gate boundary detection, and renders perspective alignment grids.
 - **`ui/contact-sheet.js` (Contact Sheet Layout Engine)**: Organizes multi-frame negative rolls into row-based contact sheet layouts, supporting darkroom paper emulation, frame borders, and metadata typographic stamping.
 - **`ui/density-math.js` (Client-Side Density Utilities)**: Provides density coordinate conversions for real-time histogram waveforms, clipping warnings, and inspection readouts.
+- **`ui/strip-workbench.js` (1×N Strip Auto-Crop Workbench)**: Manages horizontal/vertical frame detection, manual box edits, guides, live output orientation preview, and virtual subframe splits.
+- **`ui/develop-interactions.js` / `ui/selection.js`**: Normalizes wheel deltas, precision rotation drags, and multi-select range logic across Library and filmstrip.
+- **`ui/settings-copy.js` / `ui/export-settings.js` / `ui/import-controls.js`**: Implements polarity-safe 10-group / 27-setting copy/paste, export configuration, and import dropdown controls.
 
 The table below outlines the core module responsibilities across the application:
 

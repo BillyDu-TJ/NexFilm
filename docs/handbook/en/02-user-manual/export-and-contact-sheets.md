@@ -141,12 +141,13 @@ Because 120 film lacks perforations, the engine identifies frame dimensions and 
 - `6x17` panoramic: 1 frame per row.
 - Top and bottom borders render capitalized film stock labels, sequential frame numbers, and directional orientation triangles.
 
-### 3. Layout Aesthetics and Unprocessed Frame Handling
+### 3. Layout Aesthetics, Border Toggle, and Output Formats
+- **Live Preview & Border Toggle**: Preview the full-roll layout before exporting (hold <kbd>Shift</kbd> + scroll horizontally) and choose whether to include or omit film borders.
 - **Darkroom Presentation**: Contact sheets sit on a warm matte photographic paper ground (`#E9E9E7`) with pure black negative strips. The footer displays a clean vector lockup of the **NEXFILM** logo alongside Roll ID, Camera, Film Stock, and Date headers.
-- **Handling Uninverted Frames**: If some frames in a roll have not yet been graded in Develop, the engine does not drop raw negative scans into the contact sheet. Those slots show a neutral grey field with a **NOT DEVELOPED** label, so the sheet stays consistent and unfinished work remains visible.
+- **Handling Uninverted Frames**: If some frames in a roll have not yet been graded in Develop, those slots show a neutral grey field with a **NOT DEVELOPED** label, keeping unfinished work clearly visible.
 - **Synchronised Dust Repairs**: Per-frame contact sheet rendering reuses the frame's `dust_spots` repair patches, keeping manual dust and scratch repairs consistent with Develop preview and 16-bit exports.
 
-Generated contact sheets save automatically as `contact_sheet_{roll_id}_{camera}.jpg` in your destination folder.
+Contact sheets can be saved as **JPEG** or **PNG** (for example `contact_sheet_{roll_id}_{camera}.jpg` / `.png`) in your destination folder.
 
 ## Full-Roll Background Export Queue and Integrity Safeguards {#batch-export-queue}
 

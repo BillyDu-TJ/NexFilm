@@ -114,7 +114,7 @@ $$-\log_{10}(A x) \neq A [-\log_{10}(x)]$$
 
 ## 信号流图与 NexFilm 真实物理能力边界 {#signal-flow-and-physical-boundaries}
 
-为了让开发者与专业调色师清晰掌握数据在引擎内的生命周期，下图展示了 NexFilm v1.1.0 的端到端信号流图。图中用不同颜色明确标识了三大数学域的分界：
+为了让开发者与专业调色师清晰掌握数据在引擎内的生命周期，下图展示了 NexFilm v1.3.0 的端到端信号流图。图中用不同颜色明确标识了三大数学域的分界：
 
 <svg viewBox="0 0 860 380" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg" style="background:#161618; border-radius:12px; border:1px solid #27272a; font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;">
 <rect x="20" y="20" width="250" height="340" rx="8" fill="#1c1c1f" stroke="#3f3f46" stroke-width="1.5"/>
@@ -175,7 +175,7 @@ $$-\log_{10}(A x) \neq A [-\log_{10}(x)]$$
 <line x1="700" y1="241" x2="700" y2="256" stroke="#71717a" stroke-width="1.5"/>
 </svg>
 
-最后，本白皮书在此郑重界定 NexFilm v1.1.0 已落地能力与未来规划边界，拒绝任何技术浮夸：
+最后，本白皮书在此郑重界定 NexFilm v1.3.0 已落地能力与未来规划边界，拒绝任何技术浮夸：
 
-1. **已落地能力**：三大数学域的清晰分离；暗场与开场平场相对透射率归一化；透射色卡采样拟合与条件数安全回退；基于有界通道跨度的抗偏色统一管线；16-bit 线性母带与相机 RAW 原样重封装 DNG 导出。
+1. **已落地能力**：三大数学域的清晰分离；负片密度反相与正片物理透射密度双路径（含 `map_positive_density_to_linear` 与 `apply_positive_preprocess`）；暗场与开场平场相对透射率归一化；透射色卡采样拟合与条件数安全回退；基于有界通道跨度的抗偏色统一管线；Tone Curves 前的 Cineon Log 3D LUT 相纸分叉与四面体插值；16-bit 线性母带与相机 RAW 原样重封装 DNG 导出。
 2. **当前技术边界**：当前版本未内置物理 Status M 滤光片加权积分测定库，`status_m_crosstalk_matrix()` 属于历史经验参考；未实现基于具体胶片乳剂批次物理显影参数的非线性 H-D 曲线反演。所有反相计算均基于实测透射率与严密相对密度代数模型。

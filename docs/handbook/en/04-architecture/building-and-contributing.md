@@ -95,19 +95,11 @@ Building high-performance native desktop applications across diverse platforms o
 
 NexFilm enforces an engineering culture centered on machine-verified regression gates. The `scripts/` directory maintains comprehensive contract scripts designed to prevent functional regressions across all core features:
 
-1. **Rust Numerical Core Tests**:  
-   Execute `cargo test --locked --lib`. The suite of 224 unit tests verifies linear algebra transforms in `core_math`, chromatic adaptation matrices in `color_science`, bounded span algorithms in `pipeline`, and schema migrations in `persistence`.
-2. **Desktop Automated Contract Defenses**:  
-   Prior to merging code, developers run the automated verification suite:
-   - `node scripts/verify-density-contract.cjs`: Asserts that channel offsets remain zero with a valid film base and verifies that unaligned per-channel display curves do not exist in shaders or Rust cores.
-   - `node scripts/verify-webgl-shaders.cjs`: Checks GLSL shader syntax validity and uniform variable parity across CPU and GPU cores.
-   - `node scripts/verify-contact-sheet.cjs`: Validates contact sheet pagination math, grid alignments, and export filename schemes.
-   - `node scripts/verify-develop-detail-ui.cjs`: Validates the Develop viewport, curve controls, and WebGL rendering passes.
-   - `node scripts/verify-i18n-contract.cjs`: Validates symmetry across all 278 localization keys in English and Chinese.
-   - `node scripts/verify-runtime-assets.cjs`: Confirms the presence of runtime LUTs, icons, and shader assets.
-   - `node scripts/verify-ui-startup-order.cjs`: Verifies script tag declaration order inside `index.html`.
-   - `node scripts/verify-slider-contract.cjs`: Verifies UI slider ranges, steps, and default values.
-3. **Bilingual Handbook Symmetry**: Running `node scripts/verify-handbook-sync.cjs` verifies that all 19 Markdown handbook pairs across `docs/handbook/{zh,en}/` stay symmetric in filenames, frontmatter metadata, and section IDs.
+1. **Rust Core & Tool Tests**:  
+   Execute `cargo test --locked --lib` and `cargo test --manifest-path tools/film_gate_eval/Cargo.toml --locked --offline`, covering `core_math`, `color_science`, `pipeline`, `polarity_detect`, `positive_preprocess`, `strip_split`, `dust_removal`, `persistence`, and film-gate evaluation tooling.
+2. **Frontend Unit & Automated Contract Suites**:  
+   Run `node --test ui/*.test.js`, `node --test scripts/sync-release-to-r2.test.mjs`, and `scripts/verify-*.cjs` (including `verify-density-contract.cjs`, `verify-webgl-shaders.cjs`, `verify-contact-sheet.cjs`, `verify-develop-detail-ui.cjs`, `verify-i18n-contract.cjs`, `verify-polarity-contract.cjs`, `verify-strip-split-contract.cjs`, `verify-lut-contract.cjs`, `verify-lut-parity.cjs`, `verify-luts.cjs`, `verify-film-gate-contract.cjs`, `verify-updater-contract.cjs`, and `verify-updater-ui.cjs`).
+3. **Bilingual Handbook Symmetry**: Running `node scripts/verify-handbook-sync.cjs` verifies that all 20 Markdown handbook pairs across `docs/handbook/{zh,en}/` stay symmetric in filenames, frontmatter metadata, and section IDs.
 
 > [!IMPORTANT]
 > All automated contract suites must pass cleanly with zero failures before opening a pull request. Altering contract tests to mask algorithmic defects or regressions is strictly prohibited.
@@ -117,21 +109,22 @@ NexFilm enforces an engineering culture centered on machine-verified regression 
 The continuous integration and release pipeline is defined in `.github/workflows/release.yml`. It uses a two-stage verification strategy to keep runner cost down and protect the integrity of release artifacts:
 
 ```text
-Trigger: Version tag push (e.g. v1.1.0) or workflow dispatch
+Trigger: Manual workflow_dispatch (e.g. tag v1.3.0)
   │
   ├─> Stage 1: Verification & Audit Gate (Verify Job)
-  │     - Environment: Clean macos-14 runner
-  │     - Actions: Checkout repository, install pkg-config and libraw 0.22+
-  │     - Audit: cargo fmt --check (Code formatting enforcement)
-  │     - Audit: cargo test --locked --lib (Full numerical unit tests)
-  │     - Audit: node --check ui/*.js & node scripts/verify-*.cjs
-  │     - Gate: Stage 2 proceeds only if Stage 1 passes with zero errors
+  │     - Environment: Clean macos-15 runner
+  │     - Actions: Checkout repository, install pkg-config and libraw
+  │     - Audit: cargo fmt --check (root crate and tools/film_gate_eval)
+  │     - Audit: cargo test --locked --lib & film_gate_eval tests
+  │     - Audit: node --check ui/*.js, node --test ui/*.test.js & all verify-*.cjs
+  │     - Gate: Stage 2 proceeds only if Stage 1 passes
   │
-  └─> Stage 2: Concurrent Multi-Platform Packaging (Matrix Build)
-        ├─> Windows x64 Build (windows-latest -> NSIS bundle)
-        ├─> macOS Apple Silicon Build (macos-15 -> DMG bundle)
-        ├─> macOS Intel Build (macos-15-intel -> DMG bundle)
-        └─> Publish packaged release assets directly to GitHub Releases
+  ├─> Stage 2: Concurrent Multi-Platform Packaging & Signed Release
+  │     - Windows x64 (NSIS), macOS Apple Silicon (DMG), macOS Intel (DMG)
+  │     - Validates updater signing key and publishes the GitHub Release
+  │
+  └─> Stage 3: mirror-release.yml R2 Mirror Sync
+        - Publishes installers alongside latest.json and updater.json
 ```
 
 In Stage 1, the pipeline executes within a clean macOS environment, installing native build tools and verifying syntax formatting via `cargo fmt --check`. All 224 Rust unit tests and 10 Node.js contract scripts must pass with zero warnings. If any regression occurs, the pipeline terminates immediately, notifying maintainers before release binaries are generated.

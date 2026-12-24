@@ -43,7 +43,7 @@ On Windows, download the installer containing `x64-setup.exe`. On macOS, first c
 
 <div class="doc-callout">
     <div class="doc-callout-title">Download from the Official Releases Page</div>
-    <div class="doc-callout-body">Get the installer from the project repository's Releases page. Avoid reposts, third-party download sites, and copies with altered filenames. The packages are not commercially code-signed, so Windows and macOS may both show a security prompt on first launch. That is normal for unsigned open-source software.</div>
+    <div class="doc-callout-body">Get the installer from the project repository's Releases page. Avoid reposts, third-party download sites, and copies with altered filenames. The packages are not commercially code-signed, so Windows and macOS may both show a security prompt on first launch. That is normal for unsigned open-source software. If you are already on <code>v1.2.2</code> or <code>v1.2.3</code>, use <strong>Help → Check for Updates</strong> to update inside the app (with automatic pre-install database backup); users on <code>v1.2.1</code> or older need to install <code>v1.3.0</code> manually once.</div>
 </div>
 
 ## Install NexFilm Engine {#install}
@@ -79,7 +79,7 @@ NexFilm opens in the **Library** view. An empty Library is normal on a first lau
 
 There is no need to import dozens of files right away. A safer first run is to take two or three normally exposed frames through the complete path: import, open Develop, set the Film Area, run Auto Invert, and export. Once the thumbnails, preview, and exported file all open correctly, move on to the rest of the roll. NexFilm does not copy, move, or rewrite your original RAW or TIFF files. The project database and thumbnail cache live in the standard application support folder for your operating system.
 
-If the Library shows thumbnails but a frame does not immediately appear as a positive when you open Develop, that is also normal. NexFilm builds a working proxy the first time a frame is opened and waits for you to run **Auto Invert**. This is on-demand processing, not a failed import.
+If the Library shows thumbnails but a negative does not immediately appear as a positive when you open Develop, that is intentional. Starting in `v1.3`, NexFilm separates **Decode** from **Develop**: freshly imported negatives remain in their uninverted decoded state until you explicitly run **Auto Invert**, while unmistakable slide/positive frames are conservatively auto-detected on import (switchable anytime in the Library context menu). This is normal workflow behavior, not a failed import.
 
 ## Common Installation and Launch Problems {#common-issues}
 

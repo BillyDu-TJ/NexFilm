@@ -114,7 +114,7 @@ $$-\log_{10}(A x) \neq A [-\log_{10}(x)]$$
 
 ## Signal Flow Diagram & Concrete Technical Boundaries {#signal-flow-and-physical-boundaries}
 
-To assist engineers and technical colorists in tracing data flow throughout the codebase, the diagram below outlines the NexFilm v1.1.0 signal pipeline across all three mathematical domains:
+To assist engineers and technical colorists in tracing data flow throughout the codebase, the diagram below outlines the NexFilm v1.3.0 signal pipeline across all three mathematical domains:
 
 <svg viewBox="0 0 860 380" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg" style="background:#161618; border-radius:12px; border:1px solid #27272a; font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;">
 <rect x="20" y="20" width="250" height="340" rx="8" fill="#1c1c1f" stroke="#3f3f46" stroke-width="1.5"/>
@@ -175,7 +175,7 @@ To assist engineers and technical colorists in tracing data flow throughout the 
 <line x1="700" y1="241" x2="700" y2="256" stroke="#71717a" stroke-width="1.5"/>
 </svg>
 
-NexFilm v1.1.0 maintains an explicit, verifiable boundary regarding implemented capabilities versus ongoing research:
+NexFilm v1.3.0 maintains an explicit, verifiable boundary regarding implemented capabilities versus ongoing research:
 
-1. **Implemented Capabilities**: Strict mathematical isolation of the three operational domains; dark frame subtraction and open-gate flat-field relative transmittance normalization; transmission target patch fitting with SVD condition number safety guards; bounded channel span response for cross-platform color stability; and 16-bit linear mastering alongside CFA camera RAW DNG encapsulation.
-2. **Current Technical Boundaries**: The v1.1.0 release does not incorporate an optical Status M spectral integration library, and historical matrix estimates are retained solely for legacy backward compatibility; furthermore, batch-specific nonlinear photographic H-D emulsion curves are not inverted. Inversion relies entirely on verifiable relative transmittance and rigorous logarithmic density algebra.
+1. **Implemented Capabilities**: Strict mathematical isolation of the three operational domains; negative density inversion and positive physical transmission density paths (`map_positive_density_to_linear` and `apply_positive_preprocess`); dark frame subtraction and open-gate flat-field relative transmittance normalization; transmission target patch fitting with SVD condition number safety guards; bounded channel span response; Cineon Log 3D LUT print-fork before Tone Curves with tetrahedral interpolation; and 16-bit linear mastering alongside CFA camera RAW DNG encapsulation.
+2. **Current Technical Boundaries**: The v1.3.0 release does not incorporate an optical Status M spectral integration library, and historical matrix estimates are retained solely for legacy backward compatibility; furthermore, batch-specific nonlinear photographic H-D emulsion curves are not inverted. Inversion relies entirely on verifiable relative transmittance and rigorous logarithmic density algebra.

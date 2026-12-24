@@ -137,6 +137,13 @@ NexFilm 在架构层面确立了不可动摇的 **WYSIWYG 数学等价契约**�
 
 在长期的胶卷数字化管理中，用户对数千张底片的裁剪范围、印片光与曲线调色记录是很宝贵的工作积累。NexFilm 坚持无损编辑原则：**软件不会修改用户硬盘上的原始 RAW、TIFF 或扫描件内容**。
 
+在 `v1.3` 中，架构新增了五个核心子系统：
+- **本地 AI 三阶段片门检测**：嵌入式权重（`film_border_verifier_weights.rs`），结合 135 齿孔先验、四角验证与梯度/轮廓兜底，并先对齐 EXIF 方向；
+- **源线性域隔离除尘代理**：手动除尘（`dust_removal.rs`）在独立代理与序列化持久化路径上运行，支持多尺度内容感知修复与依赖污点增量传播；
+- **`source_region` 虚拟子帧**：1×N 长条拆帧（`strip_split.rs` / `source_region.rs`）在不改写母片的前提下为每个子帧提供独立状态与稳定导出序号；
+- **WebGL2 / CPU 四面体 3D LUT 等价插值**：`lut_catalog.rs` 统一管理 23 款内置分组 33³ `.cube.gz` 的逻辑 ID 与前段 Cineon 分叉/末端 sRGB 路由；
+- **签名应用内更新器**：`updater.rs` 校验更新签名、检测忙状态并在安装前自动备份 `nexfilm_user.db`。
+
 所有的编辑操作均被抽象为轻量级配方状态，存储于 SQLite 数据库中。数据库管理模块（`src/persistence.rs`）遵循以下安全准则：
 
 1. **版本化模式迁移**：数据库表结构维护明确的 `MATH_VERSION` 与 `RAW_DECODE_VERSION`。当底层数学模型升级时（如 v1.1.0 废弃旧版 `legacy_linear_srgb` 经验模式），系统通过 `migrate_retired_density_recipe` 函数执行无感幂等迁移，将旧记录安全平滑地提升至新标准，同时为不可逆改动保留完整的审计日志。

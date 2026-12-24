@@ -42,7 +42,7 @@ const fallbackData = JSON.stringify({
 
         <!-- Subtitle -->
         <p class="hero-reveal delay-160 text-base sm:text-lg text-text-secondary leading-relaxed max-w-2xl mx-auto font-sans">
-          专为翻拍与扫描负片打造。基于物理光学密度模型反相，杜绝数码曲线硬拉导致的交叉偏色；支持整卷一致性校准与暗房印片光微调，全程本地离线运行。
+          专为翻拍与扫描负片、正片打造。基于物理光学密度模型，支持 1×N 长条自动拆帧、相纸分叉 3D LUT、非破坏性手动除尘与整卷一致性校准，全程本地离线运行。
         </p>
 
         <!-- CTA Buttons -->
@@ -115,9 +115,9 @@ const fallbackData = JSON.stringify({
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M4 6h16M4 10h16M4 14h16M4 18h16M7 6v12M17 6v12" />
             </svg>
           </div>
-          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">一键反相与整卷零跳色</h4>
+          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">负片反相、正片链路与整卷标定</h4>
           <p class="text-xs text-text-secondary leading-relaxed">
-            自动识别片基色罩与有效密度范围，单帧毫秒还原正片；支持整卷片基采样与共享白点标定，36 张批量反转同光线下绝无跳色。
+            支持负片 / 正片 / 黑白三态切换与导入自动极性识别；提供整卷共享白点反相与正片预处理，确保整卷批量处理影调连贯、零跳色。
           </p>
         </div>
 
@@ -128,9 +128,9 @@ const fallbackData = JSON.stringify({
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
             </svg>
           </div>
-          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">胶卷归纳检索与接触印样</h4>
+          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">胶卷归纳、长条拆帧与接触印样</h4>
           <p class="text-xs text-text-secondary leading-relaxed">
-            三态直觉导入，支持按 135/120 全画幅、相机与日期快速检索；内置 40+ 款胶卷库，并可一键导出带拟真齿孔片边的实体接触印样。
+            支持按 135/120 全画幅、相机与日期检索、整卷目录重定位；内置 1×N 长条自动拆帧与虚拟子帧工作台，一键导出带/不带片边的 JPEG / PNG 接触印样。
           </p>
         </div>
 
@@ -141,9 +141,9 @@ const fallbackData = JSON.stringify({
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
             </svg>
           </div>
-          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">60fps 印片光与相纸模拟</h4>
+          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">60fps 暗房、LUT 与手动除尘</h4>
           <p class="text-xs text-text-secondary leading-relaxed">
-            还原传统彩色放大机 RGB 互补印片光微调机制；配备四通道曲线、示波器与溢出预警；开箱内置 23 款分组 33³ 相纸、电影印片、黑白相纸与创意 LUT。
+            还原 RGB 印片光与四通道曲线；内置 23 款分组 33³ 相纸/电影印片/风格 LUT（Cineon 前段分叉）；配备源线性域 Heal / Clone 非破坏性除尘与划痕修复。
           </p>
         </div>
 
@@ -154,9 +154,9 @@ const fallbackData = JSON.stringify({
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
             </svg>
           </div>
-          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">光学密度底座与本地安全</h4>
+          <h4 class="text-lg font-sans font-bold text-text-primary mb-2">本地 AI 片门检测与离线安全</h4>
           <p class="text-xs text-text-secondary leading-relaxed">
-            基于对数光学密度物理定律 D = -log₁₀(T) 构建，RAW/TIFF 统一数学解析；原生 Rust + 本地 SQLite 驱动，源片只读，零网络上传。
+            三阶段本地 AI 片门检测与 EXIF 方向自动对齐，不依赖云端；Rust + SQLite 源片只读，支持带自动备份的签名应用内更新。
           </p>
         </div>
       </div>
@@ -196,7 +196,7 @@ const fallbackData = JSON.stringify({
             <ul class="space-y-3 text-sm text-text-secondary font-sans mb-4">
               <li class="flex items-start gap-2">
                 <span class="font-mono text-accent font-medium min-w-[90px]">相机 RAW:</span>
-                <span>DNG, ARW/SR2, CR2/CR3, NEF, RAF, RW2, ORF, PEF, 3FR, IIQ 等主流相机 RAW</span>
+                <span>DNG（含 LinearRaw）, ARW/SR2, CR2/CR3, NEF, RAF, RW2, ORF, PEF, 3FR, IIQ 等</span>
               </li>
               <li class="flex items-start gap-2">
                 <span class="font-mono text-accent font-medium min-w-[90px]">扫描仪原件:</span>
@@ -204,7 +204,7 @@ const fallbackData = JSON.stringify({
               </li>
               <li class="flex items-start gap-2">
                 <span class="font-mono text-accent font-medium min-w-[90px]">光栅图像:</span>
-                <span>16-bit / 8-bit TIFF, PNG, JPEG</span>
+                <span>16/8-bit 彩色与灰度 TIFF（含灰度 ICC）, PNG, JPEG</span>
               </li>
             </ul>
           </div>
@@ -226,15 +226,15 @@ const fallbackData = JSON.stringify({
             <ul class="space-y-3 text-sm text-text-secondary font-sans mb-4">
               <li class="flex items-start gap-2">
                 <span class="font-mono text-accent font-medium min-w-[90px]">母带归档:</span>
-                <span>16 位线性 TIFF、线性 DNG、原样封装相机 RAW DNG</span>
+                <span>16/8-bit TIFF、16-bit PNG、线性 TIFF、线性 DNG、RAW DNG 及未反相原片</span>
               </li>
               <li class="flex items-start gap-2">
                 <span class="font-mono text-accent font-medium min-w-[90px]">色彩配置文件:</span>
-                <span>内嵌 sRGB, Display P3, Adobe RGB, Rec.2020, ProPhoto, ACEScg</span>
+                <span>内嵌 sRGB, Display P3, Adobe RGB, Rec.2020, ProPhoto, ACEScg, ACES2065-1</span>
               </li>
               <li class="flex items-start gap-2">
                 <span class="font-mono text-accent font-medium min-w-[90px]">胶卷归档:</span>
-                <span>高精度 JPEG 接触印样、EXIF 拍摄元数据注入</span>
+                <span>JPEG / PNG 接触印样（含除尘同步与片边开关）、EXIF 元数据注入</span>
               </li>
             </ul>
           </div>

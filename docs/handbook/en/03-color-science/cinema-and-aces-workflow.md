@@ -51,7 +51,7 @@ To satisfy diverse post-production requirements and long-term archival standards
    Tailored for archives that need to preserve the digitizer's original sensor data. The engine does not demosaic or apply non-linear adjustments. It re-wraps the raw Bayer or X-Trans photosite samples directly into a compliant DNG container (`PhotometricInterpretation = 32803 (CFA)`). Hardware metadata, black levels, and white-balance multipliers are kept verbatim, leaving the data available for reprocessing years from now.
 
 > [!IMPORTANT]
-> When exporting 16-bit Linear TIFF or LinearRaw DNG files, active contrast sliders, shadow curves, and 3D print film LUTs within the NexFilm interface are automatically bypassed. In standard desktop image viewers, these files appear flat and dark, reflecting linear radiant energy distribution.
+> When exporting 16-bit Linear TIFF or LinearRaw DNG files, active contrast sliders, shadow curves, and 3D print film LUTs within the NexFilm interface are automatically bypassed, while **source-linear manual dust and scratch repairs (`dust_spots`) are applied prior to inversion and master export**. Virtual subframes (`source_region`) export cleanly to **16-bit Linear TIFF** or **LinearRaw DNG**, but not Raw Mosaic DNG (which requires an unsplit native camera RAW). In standard desktop image viewers, linear files appear flat and dark, reflecting linear radiant energy distribution.
 
 ## DaVinci Resolve Color Management Configuration Guide {#davinci-resolve-color-management}
 

@@ -516,8 +516,15 @@
     dehaze: 0,
     sprocket_uv: [-1.0, -1.0],
     sprocket_tolerance: 0.10,
-    sprocket_feather: 0.05
-    ,dust_spots: []
+    sprocket_feather: 0.05,
+    dust_spots: [],
+    positive_preprocess: {
+      enabled: false,
+      black_floor: [0.0, 0.0, 0.0],
+      wb_gain: [1.0, 1.0, 1.0],
+      exposure_ev: 0.0,
+      shadow_lift: 0.0
+    }
   };
 
   const activeGeomState = {
@@ -786,6 +793,45 @@
       case 'auto_invert_roll':
         showPreviewNotice('整卷批量反转处理完成 (4 帧)', 'Roll batch inversion complete (4 frames).');
         return { total: 4, processed: 4, succeeded: 4, failed: 0, done: true };
+
+      case 'auto_preprocess_positive_roll':
+        showPreviewNotice('正片整卷预处理完成 (4 帧)', 'Positive roll preprocess complete (4 frames).');
+        return { total: 4, processed: 4, succeeded: 4, failed: 0, done: true };
+
+      case 'get_strip_candidate_ids':
+        return [];
+
+      case 'set_frames_film_polarity': {
+        const ids = Array.isArray(args.ids) ? args.ids : [];
+        const polarity = args.polarity === 'positive' ? 'positive' : 'negative';
+        for (const item of demoItems) {
+          if (ids.includes(item.id)) item.film_polarity = polarity;
+        }
+        return demoItems.filter(item => ids.includes(item.id)).map(item => JSON.parse(JSON.stringify(item)));
+      }
+
+      case 'set_roll_film_polarity': {
+        const polarity = args.polarity === 'positive' ? 'positive' : 'negative';
+        for (const item of demoItems) {
+          if (!args.rollId || item.roll_id === args.rollId) item.film_polarity = polarity;
+        }
+        return true;
+      }
+
+      case 'restore_image_edit_state':
+        return true;
+
+      case 'get_updater_busy_state':
+        return { busy: false };
+
+      case 'check_for_update':
+        showPreviewNotice('当前为网页交互预览，请下载桌面版体验签名应用内更新', 'Web demo: Download desktop app to use signed in-app updates.');
+        return { available: false };
+
+      case 'preview_relocate_roll_folder':
+      case 'apply_relocate_roll_folder':
+        showPreviewNotice('当前为网页交互预览，下载桌面版即可批量重定位胶卷目录', 'Web demo: Download desktop app to relocate moved roll folders.');
+        return null;
 
       case 'save_contact_sheet':
         showPreviewNotice('接触印样已生成预览', 'Contact sheet generated.');

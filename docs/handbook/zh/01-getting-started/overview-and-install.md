@@ -23,7 +23,7 @@ aliases: ["nexfilm-overview"]
     <div class="doc-callout-body"><p><strong>光学密度</strong>可以理解成胶片“挡住多少光”的对数刻度；底片越黑，密度越高。<strong>D-Min</strong> 是未曝光片基的密度，也就是橙褐色色罩所在的位置；<strong>D-Max</strong> 是全曝光片头或最深银盐区域的密度，代表这一卷能达到的深黑端。</p><p><strong>印片光</strong>来自传统暗房：放大机灯头里加多少红、绿、蓝滤光片，会改变相纸收到的三色曝光量。NexFilm 用三个对数滑块复现这件事，所以它调整的是颜色平衡，而不只是普通的 RGB 亮度。</p></div>
 </div>
 
-NexFilm Engine 的设计核心建立在统一光学密度管线之上。软件将输入的传感器原始透射率数据通过严格的数学变换对数化为真实光学密度值，并在密度域中执行未曝光片基（$D_{\min}$）与全曝光化学上限（$D_{\max}$）的物理锚定。在密度域中，色彩平衡调整等价于向各通道密度施加纯粹的加法偏移，这完全等价于光学暗房中通过彩色放大机透镜滤光片控制红、绿、蓝印片曝光时间的物理过程。NexFilm 坚持物理可解释的算法设计，软件内部提供的 40 余款胶卷型号列表仅用于元数据归档、EXIF 信息写入以及接触印样抬头排版，实际反相运算完全依靠画面中真实测量的片基物理光学密度，而非依赖不可验证的黑盒胶卷风格滤镜。
+NexFilm Engine 的设计核心建立在统一光学密度管线之上。软件将输入的传感器原始透射率数据通过严格的数学变换对数化为真实光学密度值，在负片路径中执行未曝光片基（$D_{\min}$）与全曝光化学上限（$D_{\max}$）的物理锚定，在正片路径中跳过反相并直接走物理透射密度映射。在密度域中，色彩平衡调整等价于向各通道密度施加纯粹的加法偏移，这完全等价于光学暗房中通过彩色放大机透镜滤光片控制红、绿、蓝印片曝光时间的物理过程。此外，v1.3 补齐了 **1×N 长条自动拆帧与虚拟子帧**、**23 款分组相纸/风格 3D LUT**、**源线性域非破坏性手动除尘** 以及 **本地 AI 三阶段片门检测**。软件内部提供的 40 余款胶卷型号列表仅用于元数据归档、EXIF 信息写入以及接触印样抬头排版，实际运算完全基于真实测量的光学密度。
 
 通过理清透射率域、光学密度域与正片输出色彩空间之间的数学边界，NexFilm 实现了从单张底片快速反相到整卷胶卷色彩高度一致的工程化处理。无论面对 135 规格彩色负片、120 中画幅底片、大画幅散页片，还是大幅面滚筒扫描仪生成的线性 TIFF，软件均能以可重复、可逆且完全非破坏性的方式还原乳剂记录的原始色调。
 
@@ -62,7 +62,7 @@ NexFilm 采用基于 Rust 与现代化 Web 渲染引擎的桌面架构，兼具�
     <div class="doc-callout-body">从 GitHub Releases 官方发布页获取安装文件时，必须选择上方表格中对应的安装包资产。请勿下载发布页底部由 Git 自动打包的 <code>Source code (zip)</code> 或 <code>Source code (tar.gz)</code> 源码压缩包。源码压缩包不包含预编译的系统二进制程序和前端运行时，无法直接双击运行。</div>
 </div>
 
-在图像格式支持方面，NexFilm 支持数码单反与无反相机拍摄的标准 RAW 文件（如索尼 `.ARW`、佳能 `.CR2` / `.CR3`、尼康 `.NEF`、富士 `.RAF` 等）、哈苏与易麦康（Imacon / Flextight）专业底片扫描仪生成的 `.fff` 格式、各型扫描仪输出的 16 位线性 TIFF，以及标准 8 位与 16 位 TIFF/PNG 图像。需要特别注意：由于当前底层开源解码器（LibRaw / `rawler`）尚不支持专利压缩算法，Nikon **HE** 与 **HE\*** 高效率压缩 NEF 格式目前无法直接被解码读取。使用支持该编码的 Nikon 机身翻拍底片时，需在相机菜单中将 RAW 录制格式设置为标准或无损压缩，或先借助 Adobe DNG Converter 批量转为标准线性 DNG 后再导入本软件。
+在图像格式支持方面，NexFilm 支持数码单反与无反相机拍摄的标准 RAW 文件（如索尼 `.ARW`、佳能 `.CR2` / `.CR3`、尼康 `.NEF`、富士 `.RAF` 等）、哈苏与易麦康（Imacon / Flextight）专业底片扫描仪生成的 `.fff` 格式、各型扫描仪输出的 8/16 位彩色及灰度 TIFF（含灰度 ICC 解析），以及标准 8/16 位 PNG 与 JPEG 图像。需要特别注意：由于当前底层开源解码器（LibRaw / `rawler`）尚不支持专利压缩算法，Nikon **HE** 与 **HE\*** 高效率压缩 NEF 格式目前无法直接被解码读取。使用支持该编码的 Nikon 机身翻拍底片时，需在相机菜单中将 RAW 录制格式设置为标准或无损压缩，或先借助 Adobe DNG Converter 批量转为标准线性 DNG 后再导入本软件。
 
 ## 系统安全拦截与首次放行流程 {#security-clearance}
 
@@ -127,8 +127,8 @@ xattr -cr "/Applications/NexFilm Engine.app"
 由于软件仅在数据库中记录原始文件的绝对存储路径，当用户在操作系统中移动了原始扫描文件夹、重命名了外置移动硬盘卷标或更换了工作目录时，数据库中的文件引用将失效，在图库中会显示红色的离线标记。此时无需重新导入或重新调色，只需在图库或工作台中点击 **定位文件** 按钮，在文件选择对话框中重新指向新的文件夹路径，NexFilm 将自动基于文件名对整卷底片完成重关联并恢复所有编辑历史。
 
 <div class="doc-callout">
-    <div class="doc-callout-title">版本升级后的缩略图与缓存刷新建议</div>
-    <div class="doc-callout-body">如果用户从旧版升级至 <code>v1.1.0</code>、<code>v1.2.1</code> 或更新版本，由于引擎升级了直接 RGB 线性化入口、片基状态锚定与统一密度窗口规则（如 <code>v1.2.1</code> 将 <code>RAW_DECODE_VERSION</code> 升至 <code>15</code>、<code>DENSITY_WINDOW_RULE_VERSION</code> 升至 <code>6</code>），受影响的旧缓存与 Roll 锚点会自动失效；若打开既有胶卷后提示重算，建议在工作台中重新点击一次 <strong>自动反相</strong> 刷新缩略图与正片配方。在初次处理重要商业胶卷前，也建议先导入两三张样本底片完整演练导入、反相与导出流程。</div>
+    <div class="doc-callout-title">版本升级与自动备份提示</div>
+    <div class="doc-callout-body"><code>v1.2.2</code> 与 <code>v1.2.3</code> 用户可通过顶部 <strong>帮助 → 检查更新</strong> 直接升级到 <code>v1.3.0</code>，安装前会自动备份本地数据库；<code>v1.2.1</code> 及更早版本需先手动安装一次。由于底层升级了直接 RGB 线性化入口、片基状态锚定与统一密度窗口规则（<code>RAW_DECODE_VERSION = 15</code>、<code>DENSITY_WINDOW_RULE_VERSION = 6</code>），受影响的旧缓存与 Roll 锚点会自动失效；若打开既有胶卷后提示重算，建议在工作台中重新点击一次 <strong>自动反相</strong> 刷新缩略图与正片配方。</div>
 </div>
 
 ## 界面四大核心功能区域速览 {#interface-layout}
@@ -142,8 +142,8 @@ NexFilm 界面严格遵循暗房工作流人体工程学设计，整体布局清
     <tbody>
         <tr>
             <td><strong>菜单栏</strong></td>
-            <td>窗口最左上方导航区域，包含 <code>NEXFILM</code> 品牌标识、<strong>设置</strong>、<strong>视图</strong> 与 <strong>帮助</strong> 下拉菜单</td>
-            <td>管理全局应用偏好。在 <strong>设置</strong> 中可切换中英文界面显示语言（zh-CN / en）以及浅色/深色主题；在 <strong>视图</strong> 中可快捷跳转至各子模块；在 <strong>帮助</strong> 中可查看版本声明与关于信息。</td>
+            <td>窗口最左上方导航区域，包含 <code>NEXFILM</code> 品牌标识、<strong>设置</strong>、<strong>视图</strong>、<strong>工具</strong> 与 <strong>帮助</strong> 下拉菜单</td>
+            <td>在 <strong>设置</strong> 中切换中英文语言与浅/深色主题；在 <strong>视图</strong> 中跳转模块；在 <strong>工具</strong> 中打开长条自动拆帧、片头片基标定与脱敏标注导出；在 <strong>帮助</strong> 中查看关于信息与 <strong>检查更新</strong>。</td>
         </tr>
         <tr>
             <td><strong>顶栏视图标签与全局动作</strong></td>

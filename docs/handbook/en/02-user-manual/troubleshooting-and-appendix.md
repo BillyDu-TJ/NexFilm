@@ -2,7 +2,7 @@
 id: troubleshooting-and-appendix
 track: user-manual
 trackOrder: 2
-chapterOrder: 7
+chapterOrder: 8
 kicker: "02 / User Manual"
 title: "Troubleshooting Guide, Shortcuts, Backup Strategies, and Open-Source Appendix"
 subtitle: "A systematic symptom-cause troubleshooting tree, complete verified shortcut tables, cross-platform data storage, and the open-source appendix."
@@ -27,6 +27,9 @@ The decision matrix below summarizes the most common tone and color discrepancie
         <tr><td><strong>Image exhibits a stubborn overall color cast resistant to white balance adjustment</strong></td><td>1. Base calibration sampled scratches, dust, or dye fading on the rebate.<br>2. Reprographic light source possesses an inadequate Color Rendering Index (Ra &lt; 95).<br>3. Scanner driver applied irreversible non-linear contrast clipping.</td><td>1. Find a clean, scratch-free unexposed border area and rerun <strong>Calibrate Film Base / Leader</strong>.<br>2. Verify light source spectral continuity in the <strong>Hardware Calibration</strong> module.<br>3. Use the Printer Lights panel to manually balance Red/Green/Blue sliders before clicking the neutral grey dropper.</td></tr>
         <tr><td><strong>Batch processing succeeds across the roll except on isolated frames with severe color jumps</strong></td><td>1. Minor copy stand vibration shifted negative placement, causing boundaries to clip backlight.<br>2. Frame contains a dominant monochromatic subject (e.g., dense forest or ocean), triggering channel-span protection.<br>3. Leader calibration frames were accidentally included in the batch.</td><td>1. Select the affected frame and readjust its <strong>Film Area</strong> individually.<br>2. Run <strong>Auto Invert</strong> on that specific frame.<br>3. Compensate for dominant monochromatic scenes using the Printer Lights panel.<br>4. Confirm that calibration frames carry geometric badges and are excluded from normal batch outputs.</td></tr>
         <tr><td><strong>Deep shadow contrast is lost, displaying a milky, washed-out haze</strong></td><td>1. Film Area enclosed opaque black film holder borders.<br>2. Lens flare or camera internal reflections caused veiling glare during capture.</td><td>1. Tighten the Film Area to exclude opaque mask borders.<br>2. Advance the <strong>Dehaze</strong> slider in the Detail panel to cut through veiling glare.</td></tr>
+        <tr><td><strong>Freshly imported negative stays uninverted in v1.3</strong></td><td>Intentional <code>Decode ≠ Develop</code> behavior: import does not automatically invert negatives.</td><td>Confirm the Film Area in Develop and click <strong>Auto Invert</strong> explicitly; uninverted originals can also be exported directly.</td></tr>
+        <tr><td><strong>Slide / positive frame was treated as a negative</strong></td><td>A rare low-saturation or dark-bordered slide did not trigger conservative auto-detection.</td><td>Right-click the frame (or multi-selection) in <strong>Library</strong>, choose <strong>Switch to Positive</strong>, then run <strong>Preprocess</strong> in Develop.</td></tr>
+        <tr><td><strong>Virtual subframe cannot export Camera RAW DNG / Dust &amp; Scratch is disabled</strong></td><td>Camera RAW DNG copies the raw mosaic and cannot represent <code>source_region</code>; Dust &amp; Scratch waits for the full working proxy.</td><td>Export virtual subframes as <strong>16-bit TIFF</strong> or <strong>Linear DNG</strong>. Wait for the Develop proxy to finish loading before pressing <kbd>Q</kbd>/<kbd>J</kbd>.</td></tr>
     </tbody>
 </table>
 
@@ -54,22 +57,23 @@ When troubleshooting asset ingestion, raw parsing, and rendering performance, ap
 
 ## Verified Global Shortcuts and Canvas Gestures {#shortcuts-and-gestures}
 
-To facilitate rapid, fatigue-free darkroom grading, NexFilm standardizes keyboard shortcuts across the application. The system strictly avoids fabricating unimplemented hotkeys. The complete list of verified shortcuts and mouse gestures is detailed below:
+All verified keyboard shortcuts, modifier keys, and mouse gestures (undo/redo, Library &amp; filmstrip selection, canvas/crop/0.01° precision rotation, slider wheel multipliers, Tone Curves, Dust &amp; Scratch `Q/J` `[/]` `A` `Alt`, and Strip Auto-Crop workbench) now live in a dedicated chapter:
+
+→ [Open the full Keyboard Shortcuts, Modifiers & Mouse Gestures Reference](/en/docs/shortcuts-and-gestures/)
+
+Quick summary of the six most frequently used actions:
 
 <table class="doc-table">
     <thead>
-        <tr><th>Shortcut or Mouse Gesture</th><th>Operational Function</th><th>Context and Execution Boundaries</th></tr>
+        <tr><th>Shortcut / Gesture</th><th>Action</th><th>Context</th></tr>
     </thead>
     <tbody>
-        <tr><td><kbd>⌘</kbd>+<kbd>Z</kbd> (<kbd>Ctrl</kbd>+<kbd>Z</kbd> on Windows)</td><td><strong>Undo previous action</strong></td><td>Global scope. When an input text box is focused (such as entering metadata or numeric slider values), native text undo takes priority.</td></tr>
-        <tr><td><kbd>Shift</kbd>+<kbd>⌘</kbd>+<kbd>Z</kbd> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> or <kbd>Ctrl</kbd>+<kbd>Y</kbd>)</td><td><strong>Redo previous action</strong></td><td>Global scope outside active text fields. Reapplies reverted color corrections or geometric adjustments.</td></tr>
-        <tr><td><kbd>←</kbd> / <kbd>→</kbd> Arrow Keys</td><td><strong>Navigate to previous / next frame</strong></td><td>Operates in the Develop view when the filmstrip is visible, maintaining current canvas zoom and pan positions.</td></tr>
-        <tr><td><kbd>Enter</kbd></td><td><strong>Confirm crop or numeric entry</strong></td><td>Commits on-screen composition crop boundaries or validates direct numeric entry in slider text fields.</td></tr>
-        <tr><td><kbd>Esc</kbd></td><td><strong>Dismiss modal, menu, or cancel input</strong></td><td>Closes active dialog windows, exits popover menus, or cancels active numeric editing to revert previous values.</td></tr>
-        <tr><td>Hold <kbd>Space</kbd> + Mouse Drag</td><td><strong>Pan canvas viewport</strong></td><td>Engaged across the Develop canvas whenever an image is loaded, enabling smooth navigation at high zoom levels.</td></tr>
-        <tr><td>Mouse Wheel (Canvas / Filmstrip)</td><td><strong>Continuous zoom / Horizontal scroll</strong></td><td>Zooms continuously centered on the mouse cursor over the canvas; scrolls the frame sequence horizontally over the filmstrip.</td></tr>
-        <tr><td>Mouse Wheel (Inspector Sliders)</td><td><strong>Precision fine-step slider adjustment</strong></td><td><strong>Safety Lock Mechanism</strong>: Sliders must first be clicked directly with the left mouse button before the wheel adjusts values.</td></tr>
-        <tr><td>Hold <kbd>Alt</kbd> + Drag Sharpening Slider</td><td><strong>Engage live grayscale diagnostic mask</strong></td><td>Dragging Amount, Radius, or Detail reveals isolated edge signals; dragging Masking displays the binary edge detection mask.</td></tr>
+        <tr><td><kbd>⌘</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Z</kbd></td><td><strong>Undo</strong> (add <kbd>Shift</kbd> or <kbd>Ctrl</kbd>+<kbd>Y</kbd> for Redo)</td><td>Develop view outside text inputs</td></tr>
+        <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td><strong>Previous / Next frame</strong></td><td>When the filmstrip is visible</td></tr>
+        <tr><td><kbd>Space</kbd>+Drag / Wheel</td><td><strong>Pan canvas / Cursor-anchored zoom</strong></td><td>Develop &amp; Strip Auto-Crop canvas</td></tr>
+        <tr><td><kbd>Alt</kbd>+Drag Sharpening</td><td><strong>Live grayscale signal / binary edge mask</strong></td><td>Develop Detail panel</td></tr>
+        <tr><td><kbd>Q</kbd>/<kbd>J</kbd>, <kbd>[</kbd>/<kbd>]</kbd>, <kbd>A</kbd></td><td><strong>Toggle Dust / Brush size / Visualize Spots</strong></td><td>Develop Dust &amp; Scratch mode</td></tr>
+        <tr><td><kbd>Esc</kbd></td><td><strong>Cancel stroke / exit mode / dismiss modal</strong></td><td>Global overlays &amp; edit modes</td></tr>
     </tbody>
 </table>
 
@@ -114,16 +118,17 @@ In accordance with scientific and open-source principles, NexFilm transparently 
 ## Open-Source Licensing, Issue Reporting, and Acknowledgments {#license-feedback-acknowledgments}
 
 ### Open-Source Licensing
-NexFilm Engine is distributed under the **GNU General Public License v3.0 only (GPL-3.0-only)**. All frontend application code, Rust engine components, darkroom shaders, and compilation scripts are available publicly on GitHub. Users are free to run, study, modify, and redistribute the software under the condition that all derivative works remain fully open-source under identical terms.
+NexFilm Engine and its 17 Datasheet-modeled paper/cinema print LUTs are distributed under the **GNU General Public License v3.0 only (GPL-3.0-only)**. The 6 bundled RawTherapee Film Simulation Collection stylized LUTs carry **CC BY-SA 4.0** attribution (see `assets/luts/LICENSES.md`).
 
 ### Structured Issue Reporting Guidelines
 If you encounter crashes, decoding anomalies, or UI rendering glitches, open an issue on the official GitHub repository. To facilitate rapid diagnosis and patch deployment, please provide the following technical details:
-- **Environment Diagnostics**: Operating system version (e.g., Windows 11 23H2 or macOS Sonoma 14.5 Apple Silicon) and the exact installed NexFilm Engine version (e.g., v1.2.1);
+- **Environment Diagnostics**: Operating system version (e.g., Windows 11 23H2 or macOS Sonoma 14.5 Apple Silicon) and the exact installed NexFilm Engine version (e.g., v1.3.0);
 - **Hardware and Capture Details**: Camera body, reprographic lens, light source manufacturer, file extension, and pixel dimensions;
-- **Step-by-Step Reproduction Log & Copyable Diagnostic**: Detailed steps leading to the anomaly; when a warning or error Toast appears, click **Copy details** to attach the structured diagnostic line (`NexFilm v1.2.1 | stage=...`) along with any console logs;
+- **Step-by-Step Reproduction Log & Copyable Diagnostic**: Detailed steps leading to the anomaly; when a warning or error Toast appears, click **Copy details** to attach the structured diagnostic line (`NexFilm v1.3.0 | stage=...`) along with any console logs;
 - **Privacy Guidelines**: Never upload images containing private personal information to public issues. Test charts or non-sensitive photographic crops are preferred for diagnostic investigations.
 
 ### Theoretical Foundations and Community Acknowledgments
 NexFilm's physically interpretable, math-driven darkroom models have been shaped by valuable open-source contributions. The development team extends sincere gratitude:
+- To contributor `jacky_tan` (PR #10 / PR #12) for the camera-native RGB inversion path, display-matrix transport, and RAW preview upright fix;
 - To Zhihu researchers **@黄昊Haosky** and **@V777** for their foundational theoretical investigations into lossless negative mask uncoupling, spectral dye overlap physics, and logarithmic optical density inversion, which provided critical inspiration for NexFilm's core architecture;
 - To all analog photographers, darkroom technicians, and beta testers who have contributed defect reports, translation reviews, and reprographic test samples to the project.

@@ -4,11 +4,11 @@ import { withBase } from '../../utils/urls';
 import { renderMathInHtml } from '../../utils/math';
 
 const categories = [
-  { id: 'all', name: 'All Questions', count: 21 },
+  { id: 'all', name: 'All Questions', count: 25 },
   { id: 'setup', name: 'Setup & Security', count: 4 },
   { id: 'formats', name: 'Scanning & Formats', count: 4 },
-  { id: 'calibration', name: 'Calibration & Workflow', count: 4 },
-  { id: 'develop', name: 'Develop & Grading', count: 4 },
+  { id: 'calibration', name: 'Calibration & Workflow', count: 6 },
+  { id: 'develop', name: 'Develop & Grading', count: 6 },
   { id: 'export', name: 'Export & Color Space', count: 3 },
   { id: 'privacy', name: 'Data & Privacy', count: 2 },
 ];
@@ -33,7 +33,7 @@ const faqs = [
   {
     category: 'setup',
     q: 'Will updating to a new version overwrite my film roll edits and history database?',
-    a: `Never. NexFilm separates the application binary from your user data. All film indices, edits, and crop geometries are safely stored in your system SQLite database (<code>nexfilm_user.db</code>), ensuring smooth, lossless upgrades. See <a href="${withBase('/en/docs/troubleshooting-and-appendix/#data-storage-and-backup')}" class="text-accent underline">Data Storage and Backup Protocols →</a>`
+    a: `Never. NexFilm separates the application binary from your user data in <code>nexfilm_user.db</code>. Starting in <strong>v1.2.2</strong>, the in-app updater (<strong>Help → Check for Updates</strong>) automatically backs up your database before installing; users on <code>v1.2.1</code> or older install <code>v1.3.0</code> manually once to enable in-app updates going forward. See <a href="${withBase('/en/docs/troubleshooting-and-appendix/#data-storage-and-backup')}" class="text-accent underline">Data Storage and Backup Protocols →</a>`
   },
 
   // Category 2: Scanning & Formats
@@ -79,6 +79,16 @@ const faqs = [
     q: 'Will edge light flare or blue borders corrupt color calculation?',
     a: 'Yes. Edge flaring usually stems from film holder reflections or lens vignetting. Adjust the corner handles in "Film Area" inward to encompass only clean, unvignetted emulsion. See <a href="' + withBase('/en/docs/film-area-and-geometry/#framing-pitfalls') + '" class="text-accent underline">Framing Pitfalls and Optical Mechanisms →</a>'
   },
+  {
+    category: 'calibration',
+    q: 'Why do newly imported negatives stay uninverted in v1.3 (Decode ≠ Develop)?',
+    a: `This is intentional in v1.3: NexFilm separates <strong>Decode</strong> from <strong>Develop</strong>. Freshly imported negatives stay in their uninverted decoded preview until you explicitly click <strong>Auto Invert</strong>, and uninverted frames can also be exported directly. See <a href="${withBase('/en/docs/density-grading-and-curves/#mode-invert-and-batch')}" class="text-accent underline">Modes &amp; Auto Invert →</a>`
+  },
+  {
+    category: 'calibration',
+    q: 'How do I split 1×N strip scans into individual frames without modifying the original scan?',
+    a: `The original scan file is never modified. Check <strong>Strip scan</strong> on import or open <strong>Tools → Strip Auto-Crop</strong> / the Library context menu to detect and verify frames, tilt, and output orientation. Clicking <strong>Confirm Split</strong> creates shared-source virtual subframes (<code>source_region</code>), and <strong>Restore Original</strong> rolls back anytime. See <a href="${withBase('/en/docs/film-area-and-geometry/#auto-area-workflow')}" class="text-accent underline">Strip Auto-Crop Workbench →</a>`
+  },
 
   // Category 4: Develop & Grading
   {
@@ -99,7 +109,17 @@ const faqs = [
   {
     category: 'develop',
     q: 'What tips are recommended for Black & White (B&W) film inversion?',
-    a: `Toggle B&W mode on the right panel to activate the monochrome optical pipeline. Pairing this mode with our 7 built-in Ilford MGFB paper grade LUTs provides authentic variable contrast darkroom prints. See <a href="${withBase('/en/docs/print-film-emulation/#bw-darkroom-workflow')}" class="text-accent underline">Pure Silver Halide Monochrome Workflow →</a>`
+    a: `Switch the three-state <strong>Negative | Positive | B&amp;W</strong> selector at the top of the inspector to <strong>B&amp;W</strong>. It keeps the frame's underlying polarity (negative or positive) and routes it into the monochrome optical density path. Pair with the 7 built-in Ilford MGFB paper grade LUTs for authentic variable contrast darkroom prints. See <a href="${withBase('/en/docs/print-film-emulation/#bw-darkroom-workflow')}" class="text-accent underline">Pure Silver Halide Monochrome Workflow →</a>`
+  },
+  {
+    category: 'develop',
+    q: 'How does NexFilm handle slide / positive film, and does it auto-detect them?',
+    a: `v1.3 conservatively auto-detects unmistakable color reversal (slide) scans on import and tags them as <strong>Positive</strong> (you can switch polarity anytime in the Library context menu). Positive frames skip negative inversion, route through physical transmission density, and support single-frame <strong>Preprocess</strong> and <strong>Preprocess Roll</strong>. See <a href="${withBase('/en/docs/density-grading-and-curves/#mode-invert-and-batch')}" class="text-accent underline">Negative &amp; Positive Paths →</a>`
+  },
+  {
+    category: 'develop',
+    q: 'Is Dust & Scratch repair non-destructive, and what are its shortcuts?',
+    a: `Yes, 100% non-destructive. Repairs are stored as normalized source coordinates in <code>dust_spots</code> and evaluated in source-linear space for preview, 16-bit export, and contact sheets without touching source scans. Key shortcuts: <code>Q</code>/<code>J</code> toggle tool, <code>[</code>/<code>]</code> brush size (<code>Shift</code> for feather), <code>A</code> Visualize Spots, <code>Alt</code>+click Clone source, <code>Esc</code> cancel/exit. Full list: <a href="${withBase('/en/docs/shortcuts-and-gestures/#dust-and-scratch-shortcuts')}" class="text-accent underline">Keyboard Shortcuts &amp; Gestures Reference →</a>`
   },
 
   // Category 5: Export & Color Space
@@ -144,7 +164,7 @@ const faqs = [
       <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-darkroom-line bg-darkroom-panel text-xs font-mono text-accent">
         <span>FAQ & TROUBLESHOOTING</span>
         <span>•</span>
-        <span>21 QUESTIONS</span>
+        <span>25 QUESTIONS</span>
       </div>
       <h1 class="text-3xl sm:text-5xl font-sans font-bold text-text-primary tracking-tight leading-tight">
         Frequently Asked Questions

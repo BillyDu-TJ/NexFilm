@@ -198,3 +198,41 @@ export async function getLatestRelease(): Promise<CleanRelease> {
   const list = await getReleases();
   return list[0];
 }
+
+let cachedRepoStars: number | null = null;
+
+export async function getRepoStars(): Promise<number> {
+  if (cachedRepoStars !== null) return cachedRepoStars;
+
+  const url = 'https://api.github.com/repos/BillyDu-TJ/NexFilm';
+  const headers: Record<string, string> = {
+    'Accept': 'application/vnd.github.v3+json',
+    'User-Agent': 'NexFilm-Website-Builder',
+  };
+
+  if (process.env.GITHUB_TOKEN) {
+    headers['Authorization'] = `Bearer ${process.env.GITHUB_TOKEN}`;
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    const res = await fetch(url, { headers, signal: controller.signal });
+    clearTimeout(timer);
+
+    if (res.ok) {
+      const data = await res.json();
+      if (typeof data?.stargazers_count === 'number' && Number.isFinite(data.stargazers_count)) {
+        cachedRepoStars = data.stargazers_count;
+        return cachedRepoStars;
+      }
+    } else {
+      console.warn(`[GitHub Repo] API returned status ${res.status}. Falling back to default star count.`);
+    }
+  } catch (err) {
+    console.warn('[GitHub Repo] Network fetch failed or timed out. Falling back to default star count.', err);
+  }
+
+  cachedRepoStars = 123;
+  return cachedRepoStars;
+}
