@@ -129,6 +129,487 @@ fn claim_development_generation(
 }
 
 #[cfg(test)]
+mod user_bugfix_v13_phase_a_tests {
+    use super::*;
+    use crate::core_math::{rolloff_prophoto_display_rgb, PROPHOTO_DISPLAY_ROLLOFF_KNEE};
+
+    const NIKON_CAMERA_TO_SRGB: [f32; 9] = [
+        1.732, -0.656, -0.076, -0.152, 1.502, -0.350, 0.008, -0.408, 1.400,
+    ];
+
+    fn prophoto_to_srgb() -> [f32; 9] {
+        linear_conversion_matrix(ColorSpaceId::ProPhotoRgb, ColorSpaceId::SRgb)
+    }
+
+    fn full_frame_geometry() -> GeometryState {
+        let mut geom = GeometryState::default();
+        geom.calibration_points = Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        geom.calibration_confirmed = true;
+        geom
+    }
+
+    fn modern_state(camera_to_display: Option<[f32; 9]>) -> PipelineState {
+        let mut state = PipelineState::smart_auto();
+        state.processing_report.base_source = "test_measurement".to_string();
+        state.processing_report.camera_to_display = camera_to_display;
+        state.render_mapping = RenderMapping {
+            mode: RenderMode::RollAnchored,
+            density_low: [0.0; 3],
+            density_high: [1.0; 3],
+            exposure: 0.0,
+            gamma: 1.0,
+            channel_offsets: [0.0; 3],
+        };
+        state
+    }
+
+    fn base_color_and_density() -> (BaseColor, [f32; 3]) {
+        let base_density = [0.40f32; 3];
+        let base_color = base_color_from_density(base_density);
+        let actual = crate::pipeline::base_density_from_base_color(&base_color);
+        (base_color, actual)
+    }
+
+    fn raw_for_norm(norm: [f32; 3], base_density: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|channel| 10.0f32.powf(-(base_density[channel] + norm[channel])))
+    }
+
+    fn render_core_pixel(state: &PipelineState, params: &TuningParams, raw: [f32; 3]) -> [u16; 3] {
+        let (base_color, _) = base_color_and_density();
+        render_shader_equivalent_core_with_camera_rolloff(
+            1,
+            1,
+            |_| Some(raw),
+            params,
+            &GeometryState::default(),
+            &base_color,
+            state,
+            None,
+            true,
+        )
+        .get_pixel(0, 0)
+        .0
+    }
+
+    fn quantize_display(rgb: [f32; 3]) -> [u16; 3] {
+        rgb.map(|value| (value.clamp(0.0, 1.0) * 65535.0).round() as u16)
+    }
+
+    fn assert_pixel_near(actual: [u16; 3], expected: [u16; 3], tolerance: i32, context: &str) {
+        for channel in 0..3 {
+            let difference = (i32::from(actual[channel]) - i32::from(expected[channel])).abs();
+            assert!(
+                difference <= tolerance,
+                "{context}: channel {channel} actual {actual:?} expected {expected:?}"
+            );
+        }
+    }
+
+    fn default_modern_params() -> TuningParams {
+        let mut params = TuningParams::default();
+        params.density.d_min = [0.0; 3];
+        params.density.d_max = [1.0; 3];
+        params.density.gamma = 2.2;
+        params
+    }
+
+    #[test]
+    fn prophoto_negative_display_rolls_off_out_of_gamut_pixels() {
+        let (base_color, base_density) = base_color_and_density();
+        let _ = base_color;
+        let raw = raw_for_norm([1.0, 0.01, 0.0], base_density);
+        let params = default_modern_params();
+        let state = modern_state(None);
+        let actual = render_core_pixel(&state, &params, raw);
+
+        let work = finite_soft_clip_highlights_rgb([1.0, 0.01, 0.0], 0.88);
+        let linear = apply_linear_matrix(work, prophoto_to_srgb());
+        assert!(linear[0] > PROPHOTO_DISPLAY_ROLLOFF_KNEE, "{linear:?}");
+        assert!(linear[1] < 0.0 || linear[2] < 0.0, "{linear:?}");
+        let rolled = rolloff_prophoto_display_rgb(linear);
+        assert!(rolled.iter().all(|value| *value >= 0.0 && *value < 1.0));
+        let expected = quantize_display(rolled.map(|value| value.powf(1.0 / 2.2)));
+        assert_pixel_near(actual, expected, 1, "ProPhoto negative display rolloff");
+        assert!(
+            actual[0] < u16::MAX,
+            "peaks must roll off instead of clipping"
+        );
+        assert!(
+            actual[2] > 0,
+            "blue must not be crushed to zero: {actual:?}"
+        );
+
+        let hard_clamp =
+            quantize_display(linear.map(|value| value.clamp(0.0, 1.0).powf(1.0 / 2.2)));
+        assert_ne!(
+            actual, hard_clamp,
+            "rolloff must change an out-of-gamut pixel"
+        );
+    }
+
+    #[test]
+    fn prophoto_negative_display_keeps_in_gamut_pixels_bit_identical() {
+        let (_, base_density) = base_color_and_density();
+        let norm = [0.40, 0.30, 0.20];
+        let raw = raw_for_norm(norm, base_density);
+        let params = default_modern_params();
+        let actual = render_core_pixel(&modern_state(None), &params, raw);
+
+        let work = finite_soft_clip_highlights_rgb(norm, 0.88);
+        let linear = apply_linear_matrix(work, prophoto_to_srgb());
+        assert!(linear.iter().all(|value| *value >= 0.0 && *value <= 0.88));
+        let expected = quantize_display(linear.map(|value| value.powf(1.0 / 2.2)));
+        assert_pixel_near(actual, expected, 1, "in-gamut ProPhoto pass-through");
+    }
+
+    #[test]
+    fn camera_native_display_keeps_its_own_rolloff_branch() {
+        let (_, base_density) = base_color_and_density();
+        let raw = raw_for_norm([1.0, 0.01, 0.0], base_density);
+        let params = default_modern_params();
+        let actual = render_core_pixel(&modern_state(Some(NIKON_CAMERA_TO_SRGB)), &params, raw);
+
+        let work = finite_soft_clip_highlights_rgb([1.0, 0.01, 0.0], 0.88);
+        let camera_linear = apply_linear_matrix(work, NIKON_CAMERA_TO_SRGB);
+        let display_linear = rolloff_camera_display_rgb(camera_linear);
+        let expected = quantize_display(apply_camera_display_gamma(display_linear, 1.0 / 2.2));
+        assert_pixel_near(actual, expected, 1, "camera-native rolloff branch");
+    }
+
+    #[test]
+    fn positive_frame_display_keeps_the_hard_clamp_branch() {
+        let raw = [0.95, 0.10, 0.05];
+        let mut params = default_modern_params();
+        params.film_polarity = FilmPolarity::Positive;
+        params.density.d_min = [0.0; 3];
+        params.density.d_max = [3.0; 3];
+        let mut state = modern_state(None);
+        // Positive frames ignore the negative camera-rolloff gate entirely.
+        state.render_mapping.density_low = [0.0; 3];
+        state.render_mapping.density_high = [3.0; 3];
+        let actual = render_core_pixel(&state, &params, raw);
+
+        let input_density = raw.map(|value| -value.max(1.0e-6).log10());
+        let mapped = map_positive_density_to_linear(input_density, [0.0; 3], [3.0; 3], [0.0; 3]);
+        let mut work = mapped.map(|value| value.max(0.0));
+        work = apply_linear_matrix(work, prophoto_to_srgb());
+        work = apply_positive_preprocess(work, &params.positive_preprocess);
+        work = apply_linear_highlight_adjustment_rgb(work, params.tone.highlights);
+        let expected = quantize_display(encode_linear_display_srgb(
+            work.map(|value| value.clamp(0.0, 1.0)),
+            params.density.gamma,
+        ));
+        assert_pixel_near(actual, expected, 2, "positive frame hard clamp branch");
+
+        let rolled = quantize_display(encode_linear_display_srgb(
+            rolloff_prophoto_display_rgb(work),
+            params.density.gamma,
+        ));
+        assert_ne!(
+            actual, rolled,
+            "positive frames must not enter the ProPhoto negative rolloff"
+        );
+    }
+
+    #[test]
+    fn bw_mode_keeps_the_prophoto_negative_rolloff_disabled() {
+        let (_, base_density) = base_color_and_density();
+        let raw = raw_for_norm([1.0, 1.0, 1.0], base_density);
+        let mut params = default_modern_params();
+        params.film_mode = FilmMode::BW;
+        let actual = render_core_pixel(&modern_state(None), &params, raw);
+
+        let gray = finite_soft_clip_highlights_rgb([1.0; 3], 0.88);
+        let expected = quantize_display(gray.map(|value| value.clamp(0.0, 1.0).powf(1.0 / 2.2)));
+        assert_pixel_near(actual, expected, 1, "BW hard clamp branch");
+        assert_ne!(
+            actual,
+            quantize_display(rolloff_prophoto_display_rgb(gray).map(|value| value.powf(1.0 / 2.2))),
+            "BW rendering must not use the colour ProPhoto rolloff"
+        );
+    }
+
+    #[test]
+    fn auto_base_clamps_each_channel_to_its_own_p1_on_non_co_sited_minimum() {
+        // The luma-lowest tail has a very dense blue channel, while the
+        // frame's real blue floor comes from the majority content pixels.
+        let mut image = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(64, 64);
+        for (_, y) in (0..64).enumerate() {
+            for x in 0..64 {
+                let pixel = if y < 19 {
+                    [0.85, 0.85, 0.10]
+                } else {
+                    [0.25, 0.35, 0.85]
+                };
+                image.put_pixel(x as u32, y, Rgb(pixel));
+            }
+        }
+        let geom = full_frame_geometry();
+        let (base, confidence) = compute_auto_base_f32(&image, &geom).unwrap();
+        assert!(confidence > 0.0);
+        let expected_blue_p1 = -(0.85f32).log10();
+        assert!(
+            base[2] <= expected_blue_p1 + 1.0e-4,
+            "base[B] {:.4} must not exceed channel p1 {:.4} (base {base:?})",
+            base[2],
+            expected_blue_p1
+        );
+        assert!(
+            (base[2] - expected_blue_p1).abs() < 1.0e-3,
+            "blue base should sit on the p1 floor: {base:?}"
+        );
+
+        let mut total = 0usize;
+        let mut truncated = 0usize;
+        for pixel in image.pixels() {
+            let blue_density = -pixel[2].log10();
+            let relative = blue_density - base[2];
+            total += 1;
+            if relative < 0.0 {
+                truncated += 1;
+            }
+        }
+        let rate = truncated as f64 / total as f64;
+        assert!(
+            rate <= 0.05,
+            "blue truncation rate {rate:.3} must stay <= 5%"
+        );
+    }
+
+    #[test]
+    fn content_limits_raise_d_max_to_the_channel_high_percentile() {
+        // Highest luma-density pixels are red/green dense but blue clear; the
+        // frame's real blue d_max lives in a separate low-luma pixel group.
+        let mut image = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(64, 64);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let pixel = if y < 52 {
+                    [
+                        10.0f32.powf(-0.05),
+                        10.0f32.powf(-0.05),
+                        10.0f32.powf(-0.01),
+                    ]
+                } else if y < 58 {
+                    [0.70, 0.70, 0.03]
+                } else {
+                    [
+                        10.0f32.powf(-1.20),
+                        10.0f32.powf(-1.20),
+                        10.0f32.powf(-0.02),
+                    ]
+                };
+                image.put_pixel(x, y, Rgb(pixel));
+            }
+        }
+        let geom = full_frame_geometry();
+        let base = [0.0; 3];
+        let samples = content_density_samples(&image, None, &geom, base, None);
+        let (old_low, old_high) = co_sited_density_extremes(samples.clone()).unwrap();
+        assert!(
+            old_high[2] < 0.1,
+            "co-sited high must still describe the old under-estimate: {old_high:?}"
+        );
+        assert!(old_low[2] < old_high[2]);
+
+        let mut blue_values: Vec<f32> = samples.iter().map(|sample| sample[2]).collect();
+        let index = (((blue_values.len() as f64 * 0.985).ceil() as usize).saturating_sub(1))
+            .min(blue_values.len() - 1);
+        let channel_p985 = *blue_values
+            .select_nth_unstable_by(index, |left, right| left.total_cmp(right))
+            .1;
+
+        let limits =
+            compute_content_limits_f32_with_bounds(&image, None, &geom, base, None).unwrap();
+        assert!(
+            limits.d_max[2] >= channel_p985 - 1.0e-6,
+            "d_max[B] {} must cover channel p98.5 {channel_p985}",
+            limits.d_max[2]
+        );
+        assert!(limits.d_max[2] > 1.0, "{:?}", limits.d_max);
+    }
+
+    fn locate_real_test_picture_root() -> Option<PathBuf> {
+        if let Ok(explicit) = std::env::var("NEXFILM_TEST_PICTURE_DIR") {
+            let path = PathBuf::from(explicit);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let portable = manifest_dir.join("test_picture");
+        if portable.is_dir() {
+            return Some(portable);
+        }
+        manifest_dir
+            .parent()
+            .and_then(|worktrees| worktrees.parent())
+            .map(|code_dir| code_dir.join("NegativeConverter").join("test_picture"))
+            .filter(|path| path.is_dir())
+    }
+
+    fn decode_real_prophoto_proxy(
+        path: &Path,
+        target_long_edge: u32,
+    ) -> ImageBuffer<Rgb<f32>, Vec<f32>> {
+        decode_modern_input_with_region(
+            path.to_string_lossy().as_ref(),
+            DecodeMode::DevelopProxy,
+            None,
+            target_long_edge,
+            true,
+            None,
+        )
+        .unwrap_or_else(|error| panic!("decode failed for {}: {error}", path.display()))
+        .image
+    }
+
+    fn old_luma_tail_base(
+        proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        geom: &GeometryState,
+    ) -> [f32; 3] {
+        let mut values: Vec<[f32; 3]> = collect_film_area_rgb32(proxy, None, geom, true)
+            .into_iter()
+            .filter(|sample| {
+                !sample
+                    .iter()
+                    .any(|value| *value >= FILM_BASE_SAMPLE_MAX_TRANSMISSION)
+            })
+            .collect();
+        values.sort_unstable_by(|a, b| {
+            density_luma([-a[0].log10(), -a[1].log10(), -a[2].log10()]).total_cmp(&density_luma([
+                -b[0].log10(),
+                -b[1].log10(),
+                -b[2].log10(),
+            ]))
+        });
+        let tail = ((values.len() as f32 * 0.02).ceil() as usize).clamp(1, values.len());
+        let mut sum = [0.0f32; 3];
+        for sample in values.iter().take(tail) {
+            for channel in 0..3 {
+                sum[channel] += -sample[channel].log10();
+            }
+        }
+        sum.map(|value| value / tail as f32)
+    }
+
+    fn blue_truncation_rate(
+        proxy: &ImageBuffer<Rgb<f32>, Vec<f32>>,
+        base_density: [f32; 3],
+    ) -> f64 {
+        let mut total = 0usize;
+        let mut truncated = 0usize;
+        for pixel in proxy.pixels() {
+            if pixel.0[2] <= 0.0 || !pixel.0[2].is_finite() {
+                continue;
+            }
+            total += 1;
+            if -pixel.0[2].log10() - base_density[2] < 0.0 {
+                truncated += 1;
+            }
+        }
+        truncated as f64 / total.max(1) as f64
+    }
+
+    #[test]
+    fn real_lucky_abnormal_scans_keep_blue_base_physical_and_blue_dmax_supported() {
+        let Some(root) = locate_real_test_picture_root() else {
+            eprintln!("Skipping real v1.3 Phase A regression: test_picture is unavailable");
+            return;
+        };
+        let geom = full_frame_geometry();
+        for name in ["000947900001.tif", "000947900022.tif", "000947900026.tif"] {
+            let path = root.join("乐凯_异常").join(name);
+            assert!(path.is_file(), "missing real fixture: {}", path.display());
+            let proxy = decode_real_prophoto_proxy(&path, PROXY_LONG_EDGE as u32);
+            let old_base = old_luma_tail_base(&proxy, &geom);
+            let old_rate = blue_truncation_rate(&proxy, old_base);
+            let (base, confidence) =
+                compute_auto_base_f32(&proxy, &geom).expect("auto film base on real scan");
+            let new_rate = blue_truncation_rate(&proxy, base);
+            let old_limits =
+                compute_content_limits_f32_with_bounds(&proxy, None, &geom, old_base, None)
+                    .unwrap();
+            let limits =
+                compute_content_limits_f32_with_bounds(&proxy, None, &geom, base, None).unwrap();
+            println!(
+                "[Phase A real] {name} size={:?} confidence={confidence:.3} old_base={old_base:?} base={base:?} old_blue_neg={old_rate:.4} new_blue_neg={new_rate:.4} old_d_max={:?} d_max={:?}",
+                proxy.dimensions(),
+                old_limits.d_max,
+                limits.d_max
+            );
+            assert!(
+                old_rate > 0.10 && new_rate < old_rate * 0.5,
+                "{name}: blue truncation must drop sharply, old {old_rate:.4} new {new_rate:.4}"
+            );
+            assert!(
+                new_rate <= 0.05,
+                "{name}: post-fix blue truncation {new_rate:.4} must be <= 5%"
+            );
+            assert!(
+                base[2] <= old_base[2] + 1.0e-6,
+                "{name}: the physical clamp must never raise the blue base"
+            );
+            if name == "000947900026.tif" {
+                assert!(
+                    limits.d_max[2] > old_limits.d_max[2] + 0.05,
+                    "{name}: the p98.5 guard must lift d_max[B] well above the old co-sited {}; got {}",
+                    old_limits.d_max[2],
+                    limits.d_max[2]
+                );
+                assert!(
+                    limits.d_max[2] >= 0.25,
+                    "{name}: d_max[B] {} must not collapse near 0.17",
+                    limits.d_max[2]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_scanner_scan_keeps_its_base_and_dmax_practically_unchanged() {
+        let Some(root) = locate_real_test_picture_root() else {
+            eprintln!("Skipping real v1.3 Phase A regression: test_picture is unavailable");
+            return;
+        };
+        let path = root.join("扫描件").join("raw0005.tif");
+        assert!(path.is_file(), "missing real fixture: {}", path.display());
+        // The 16-bit scan is read through the reduced TIFF path; no output is
+        // written anywhere near test_picture/.
+        let proxy = decode_real_prophoto_proxy(&path, 1024);
+        let geom = full_frame_geometry();
+        let old_base = old_luma_tail_base(&proxy, &geom);
+        let (base, confidence) =
+            compute_auto_base_f32(&proxy, &geom).expect("auto film base on scanner scan");
+        let samples = content_density_samples(&proxy, None, &geom, base, None);
+        let (old_low, old_high) = co_sited_density_extremes(samples).unwrap();
+        let limits =
+            compute_content_limits_f32_with_bounds(&proxy, None, &geom, base, None).unwrap();
+        let old_limits =
+            compute_content_limits_f32_with_bounds(&proxy, None, &geom, old_base, None).unwrap();
+        println!(
+            "[Phase A real] raw0005.tif size={:?} confidence={confidence:.3} old_base={old_base:?} base={base:?} d_min={:?} d_max={:?} old_co_sited={:?}/{:?} old_window_d_max={:?}",
+            proxy.dimensions(),
+            limits.d_min,
+            limits.d_max,
+            old_low,
+            old_high,
+            old_limits.d_max
+        );
+        for channel in 0..3 {
+            assert!(
+                (base[channel] - old_base[channel]).abs() <= 0.01,
+                "raw0005 base channel {channel} shifted: old {old_base:?} new {base:?}"
+            );
+            assert!(
+                (limits.d_max[channel] - old_high[channel]).abs() <= 0.02,
+                "raw0005 d_max channel {channel} shifted from co-sited high {old_high:?} to {:?}",
+                limits.d_max
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod polarity_import_tests {
     use super::*;
     use crate::polarity_detect::PolarityConfidence;
@@ -3791,7 +4272,23 @@ fn compute_auto_base_f32(
             sum[channel] += -sample[channel].log10();
         }
     }
-    let density = sum.map(|v| v / tail as f32);
+    // The base is the most transmissive part of the film, so a candidate that
+    // is denser than a channel's own in-frame low percentile would subtract
+    // real shadow density and clip those pixels to zero. Clamp each channel to
+    // its p1 over the same valid samples; on a normal scan the luma tail is
+    // already below every channel's p1, so this is a no-op there.
+    let density = std::array::from_fn(|channel| {
+        let mut channel_density: Vec<f32> = values
+            .iter()
+            .map(|sample| -sample[channel].log10())
+            .collect();
+        let index =
+            ((channel_density.len() as f64 * 0.01).floor() as usize).min(channel_density.len() - 1);
+        let low_p1 = *channel_density
+            .select_nth_unstable_by(index, |left, right| left.total_cmp(right))
+            .1;
+        (sum[channel] / tail as f32).min(low_p1)
+    });
     let confidence =
         (values.len() as f32 / (proxy.width() * proxy.height()).max(1) as f32).clamp(0.0, 1.0);
     Ok((density, confidence))
@@ -4635,8 +5132,26 @@ fn compute_content_limits_f32_with_bounds(
     if samples.len() < 8 {
         return Err("The selected film area contains too little image data.".to_string());
     }
-    let (low, high) = co_sited_density_extremes(samples)
+    // A co-sited luma extreme can miss the top of a strongly non-co-sited
+    // colour channel. Keep each channel's own high percentile as a lower
+    // bound on d_max so such a frame is not over-stretched in one channel.
+    let channel_high_p985: [f32; 3] = std::array::from_fn(|channel| {
+        let mut channel_density: Vec<f32> = samples.iter().map(|sample| sample[channel]).collect();
+        let index = (((channel_density.len() as f64 * 0.985).ceil() as usize).saturating_sub(1))
+            .min(channel_density.len() - 1);
+        *channel_density
+            .select_nth_unstable_by(index, |left, right| left.total_cmp(right))
+            .1
+    });
+    let (low, mut high) = co_sited_density_extremes(samples)
         .ok_or_else(|| "The selected film area has no usable density range.".to_string())?;
+    for channel in 0..3 {
+        if channel_high_p985[channel].is_finite()
+            && channel_high_p985[channel] > low[channel] + 1e-6
+        {
+            high[channel] = high[channel].max(channel_high_p985[channel]);
+        }
+    }
     Ok(AutoColorLimits {
         d_min: low,
         d_max: high,
@@ -20827,8 +21342,14 @@ fn render_shader_equivalent_core_with_camera_rolloff(
             });
             let has_print_lut = lut_stage == Some(LutStage::Print);
             let is_bw = params.film_mode == FilmMode::BW;
+            let prophoto_negative_display = modern_pipeline
+                && !positive_frame
+                && params.film_mode == FilmMode::Color
+                && !camera_native_display;
             let display_linear = if camera_native_display {
                 rolloff_camera_display_rgb(positive_linear)
+            } else if prophoto_negative_display {
+                crate::core_math::rolloff_prophoto_display_rgb(positive_linear)
             } else {
                 positive_linear.map(|value| value.clamp(0.0, 1.0))
             };
@@ -46852,16 +47373,24 @@ mod camera_native_basis_tests {
                     "camera rolloff must keep its finite 0.990 shoulder"
                 );
             } else {
-                assert_eq!(
-                    neutral[5],
-                    [u16::MAX; 3],
-                    "the scanner route must let norm 1.30 reach pure white"
+                // The ProPhoto negative display rolls the hard-clipped peak
+                // into its finite 0.88..1.0 shoulder instead of blowing out.
+                assert!(
+                    neutral[5][1] > (u16::MAX as f32 * 0.95) as u16 && neutral[5][1] < u16::MAX,
+                    "the scanner rolloff must keep norm 1.30 bright and below white: {:?}",
+                    neutral[5]
                 );
-                assert_eq!(
-                    neutral[6],
-                    [u16::MAX; 3],
-                    "the scanner route must let norm 1.80 reach pure white"
+                assert!(
+                    neutral[6][1] >= neutral[5][1] && neutral[6][1] < u16::MAX,
+                    "the scanner rolloff must stay monotone and finite at norm 1.80: {:?}",
+                    neutral[6]
                 );
+                let spread = neutral[5]
+                    .iter()
+                    .max()
+                    .unwrap()
+                    .saturating_sub(*neutral[5].iter().min().unwrap());
+                assert!(spread <= 2, "scanner rolloff tinted a neutral peak");
             }
         }
     }
@@ -46943,10 +47472,10 @@ mod camera_native_basis_tests {
                 );
             }
             if !camera_native {
-                assert_eq!(
-                    boosted[5],
-                    [u16::MAX; 3],
-                    "the scanner route must allow a boosted 1.30 highlight to clip to white"
+                assert!(
+                    boosted[5][1] >= baseline[5][1] && boosted[5][1] < u16::MAX,
+                    "the scanner rolloff must keep a boosted 1.30 highlight finite: {:?}",
+                    boosted[5]
                 );
             }
         }
@@ -46957,12 +47486,17 @@ mod camera_native_basis_tests {
         let scenes = [[1.5, 2.5, 3.5], [3.3, 3.0, 2.9]];
         let clipped = render_modern_norm_pixels(&scenes, false, 0.0);
         for pixel in &clipped {
-            assert_eq!(
-                *pixel,
-                [u16::MAX; 3],
-                "an extreme low D-Max highlight must reach pure white through the scanner matrix"
+            assert_eq!(pixel[0], pixel[1]);
+            assert_eq!(pixel[1], pixel[2]);
+            assert!(
+                pixel[0] > (u16::MAX as f32 * 0.95) as u16 && pixel[0] < u16::MAX,
+                "an extreme low D-Max highlight must roll off to a finite neutral shoulder: {pixel:?}"
             );
         }
+        assert_eq!(
+            clipped[0], clipped[1],
+            "both extreme scenes must converge on the same neutral ProPhoto shoulder"
+        );
 
         let recovered = render_modern_norm_pixels(&scenes, false, -0.75);
         for (scene, pixel) in scenes.iter().zip(&recovered) {
@@ -47047,13 +47581,17 @@ mod camera_native_basis_tests {
             prophoto
         );
 
-        // `None` is exactly the ProPhoto -> sRGB route every other input takes.
-        assert_eq!(
-            render_one_pixel(&mapped_state(None), FilmMode::Color),
-            render_one_pixel(&mapped_state(Some(prophoto)), FilmMode::Color)
+        let fallback = render_one_pixel(&mapped_state(None), FilmMode::Color);
+        // `None` uses the ProPhoto -> sRGB display matrix together with the
+        // ProPhoto negative shoulder, while a persisted camera matrix keeps
+        // its own camera-native shoulder. Out-of-gamut pixels therefore differ
+        // between the two routes by design.
+        let persisted_prophoto = render_one_pixel(&mapped_state(Some(prophoto)), FilmMode::Color);
+        assert_ne!(
+            fallback, persisted_prophoto,
+            "the ProPhoto fallback rolloff must stay separate from a persisted camera matrix"
         );
         // The persisted matrix is the one applied to the normalized positive.
-        let fallback = render_one_pixel(&mapped_state(None), FilmMode::Color);
         let gain = render_one_pixel(&mapped_state(Some(UNIFORM_CAMERA_GAIN)), FilmMode::Color);
         let swapped = render_one_pixel(&mapped_state(Some(SWAP_RED_BLUE)), FilmMode::Color);
         assert_eq!(
