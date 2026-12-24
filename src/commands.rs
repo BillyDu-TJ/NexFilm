@@ -26645,8 +26645,9 @@ pub async fn delete_images(
         protected_source_files: 0,
         failed_source_files: Vec::new(),
     };
-    if delete_source_files.unwrap_or(false) {
-        let protected_paths = updated_rolls
+    let delete_source_files = delete_source_files.unwrap_or(false);
+    let protected_paths = delete_source_files.then(|| {
+        updated_rolls
             .iter()
             .flat_map(|roll| roll.image_paths.iter())
             .map(|path| normalize_path(path))
@@ -26654,7 +26655,10 @@ pub async fn delete_images(
                 let item = entry.value().read().ok()?;
                 Some(normalize_path(&item.file_path))
             }))
-            .collect::<HashSet<_>>();
+            .collect::<HashSet<_>>()
+    });
+    drop(_mutation);
+    if let Some(protected_paths) = protected_paths {
         result = tokio::task::spawn_blocking(move || {
             trash_source_paths(source_paths, &protected_paths, &mut result);
             result
@@ -48992,6 +48996,53 @@ mod dust_persistence_tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", database_path.display()));
         }
+    }
+
+    #[test]
+    fn delete_images_releases_roll_mutation_before_source_reclamation() {
+        let source = include_str!("commands.rs");
+        let start = source
+            .find("pub async fn delete_images(")
+            .expect("delete_images is missing");
+        let end = source[start..]
+            .find("pub async fn update_roll_metadata(")
+            .map(|offset| start + offset)
+            .expect("update_roll_metadata is missing");
+        let body = &source[start..end];
+        let lock = body
+            .find("let _mutation = state.roll_mutation.lock().await;")
+            .expect("delete_images must hold roll_mutation");
+        let prepare = body
+            .find("prepare_image_deletion")
+            .expect("delete_images must prepare the deletion");
+        let delete_records = body
+            .find("delete_images_records_with_connection")
+            .expect("delete_images must delete persisted records");
+        let apply = body
+            .find("apply_image_deletion")
+            .expect("delete_images must apply the in-memory deletion");
+        let protected = body
+            .find("let protected_paths")
+            .expect("delete_images must snapshot protected source paths");
+        let unlock = body
+            .find("drop(_mutation);")
+            .expect("delete_images must release roll_mutation explicitly");
+        let trash = body
+            .find("trash_source_paths")
+            .expect("delete_images must reclaim source files");
+        assert!(lock < prepare && prepare < delete_records);
+        assert!(delete_records < apply && apply < protected);
+        assert!(
+            protected < unlock && unlock < trash,
+            "roll_mutation must cover state cleanup and protected_paths, then release before trash_source_paths"
+        );
+        let protected_snapshot = &body[protected..unlock];
+        assert!(protected_snapshot.contains("updated_rolls"));
+        assert!(protected_snapshot.contains("state.items"));
+        assert!(
+            !body[unlock..].contains("roll_mutation.lock().await"),
+            "roll_mutation must not be reacquired before source reclamation"
+        );
     }
 
     #[test]
