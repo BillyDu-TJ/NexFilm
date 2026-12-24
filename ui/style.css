@@ -2514,7 +2514,6 @@ body > header > div:last-child button:hover:not(:disabled) { background: #f4f4f4
 }
 .toolbar-btn:hover:not(:disabled),
 .toolbar-btn.active { background: rgba(255, 255, 255, .72) !important; color: var(--figma-blue) !important; }
-.toolbar-btn:disabled { opacity: 1 !important; color: var(--figma-text) !important; }
 .toolbar-icon { width: 11px !important; height: 11px !important; color: var(--figma-blue) !important; stroke: var(--figma-blue) !important; stroke-width: 1.8 !important; }
 #btn-flip-h .toolbar-icon { width: 10px !important; }
 #btn-flip-v .toolbar-icon { width: 12px !important; }
@@ -5048,21 +5047,4 @@ body[data-theme] #dust-panel input.custom-range:disabled::-webkit-slider-thumb {
 #dust-panel .perspective-control:has(input:disabled),
 #dust-panel .dust-visualize-toggle:has(input:disabled) {
     opacity: .55;
-}
-
-/* The Dust entry makes the labelled transform toolbar slightly wider than the
- * 1440 px preview column. Tighten the shared spacing before dropping labels. */
-@media (min-width: 1101px) and (max-width: 1500px) {
-    #view-develop .transform-tools {
-        gap: 6px !important;
-    }
-
-    #view-develop .toolbar-btn {
-        padding-inline: 5px !important;
-        font-size: 11px !important;
-    }
-
-    #view-develop .crop-tools > .toolbar-btn {
-        padding-inline: 9px !important;
-    }
 }
