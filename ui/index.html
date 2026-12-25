@@ -1783,10 +1783,22 @@
                             <span>Names and existing files</span>
                         </div>
                         <label class="export-field">
-                            <span>Filename template</span>
-                            <input id="export-naming" type="text" value="{Roll}_{Seq}" maxlength="160" spellcheck="false" autocomplete="off">
+                            <span data-i18n="export.naming">Naming</span>
+                            <select id="export-naming-preset">
+                                <option value="roll_seq" data-i18n="export.namingRollSeq" selected>Roll + sequence number</option>
+                                <option value="original_seq" data-i18n="export.namingOriginalSeq">Original filename + sequence number</option>
+                                <option value="roll_original_seq" data-i18n="export.namingRollOriginalSeq">Roll + original filename + sequence number</option>
+                                <option value="date_roll_seq" data-i18n="export.namingDateRollSeq">Date + roll + sequence number</option>
+                                <option value="custom" data-i18n="export.namingCustom">Custom…</option>
+                            </select>
                         </label>
-                        <div class="export-token-hint">Tokens: <code>{Roll}</code> <code>{Camera}</code> <code>{Film}</code> <code>{Date}</code> <code>{Original}</code> <code>{Seq}</code></div>
+                        <div class="export-custom-naming" id="export-custom-naming" hidden>
+                            <label class="export-field">
+                                <span data-i18n="export.customNaming">Custom template</span>
+                                <input id="export-naming" type="text" value="{Roll}_{Seq}" maxlength="160" spellcheck="false" autocomplete="off">
+                            </label>
+                            <div class="export-token-hint">Tokens: <code>{Roll}</code> <code>{Camera}</code> <code>{Film}</code> <code>{Date}</code> <code>{Original}</code> <code>{Seq}</code></div>
+                        </div>
                         <label class="export-field">
                             <span>When a file exists</span>
                             <select id="export-conflict-policy">

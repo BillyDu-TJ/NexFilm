@@ -70,6 +70,8 @@ const {
     createExportInvokeArgs,
     describeResize,
     formatExportTemplate,
+    normalizeNamingPreferences,
+    resolveNamingTemplate,
     validateExportSettings,
 } = window.NexFilmExport;
 
@@ -250,6 +252,8 @@ const exportLongEdgeGroup = document.getElementById('export-long-edge-group');
 const exportLongEdge = document.getElementById('export-long-edge');
 const exportUpscale = document.getElementById('export-upscale');
 const exportSharpening = document.getElementById('export-sharpening');
+const exportNamingPreset = document.getElementById('export-naming-preset');
+const exportCustomNaming = document.getElementById('export-custom-naming');
 const exportNaming = document.getElementById('export-naming');
 const exportNamePreview = document.getElementById('export-name-preview');
 const exportConflictPolicy = document.getElementById('export-conflict-policy');
@@ -13011,6 +13015,8 @@ function readExportPreferences() {
         longEdge: 2048,
         allowUpscale: false,
         sharpening: 'standard',
+        namingPreset: 'roll_seq',
+        customNamingTemplate: '{Roll}_{Seq}',
         namingTemplate: '{Roll}_{Seq}',
         conflictPolicy: 'unique',
         writeExif: false,
@@ -13024,7 +13030,12 @@ function readExportPreferences() {
     };
     try {
         const saved = JSON.parse(localStorage.getItem(EXPORT_SETTINGS_KEY) || '{}');
-        return { ...defaults, ...saved };
+        const naming = normalizeNamingPreferences(saved);
+        return {
+            ...defaults,
+            ...(saved && typeof saved === 'object' ? saved : {}),
+            ...naming,
+        };
     } catch (_) {
         return defaults;
     }
@@ -13050,7 +13061,12 @@ function applyExportPreferences() {
     if (Number.isInteger(Number(saved.longEdge))) exportLongEdge.value = String(saved.longEdge);
     exportQuality.value = String(Math.min(100, Math.max(40, Number(saved.quality) || 92)));
     exportUpscale.checked = Boolean(saved.allowUpscale);
-    exportNaming.value = typeof saved.namingTemplate === 'string' ? saved.namingTemplate : '{Roll}_{Seq}';
+    if (exportNamingPreset.querySelector('option[value="' + saved.namingPreset + '"]')) {
+        exportNamingPreset.value = saved.namingPreset;
+    }
+    exportNaming.value = typeof saved.customNamingTemplate === 'string'
+        ? saved.customNamingTemplate
+        : '{Roll}_{Seq}';
     if (['unique', 'overwrite', 'skip'].includes(saved.conflictPolicy)) exportConflictPolicy.value = saved.conflictPolicy;
     exportWriteExif.checked = Boolean(saved.writeExif);
 }
@@ -13106,6 +13122,8 @@ function collectExportSettings() {
         const raw = String(element.value ?? '').trim();
         return raw ? Number(raw) : null;
     };
+    const namingPreset = exportNamingPreset.value;
+    const customNamingTemplate = exportNaming.value;
     return {
         format: exportFormat.value,
         colorSpace: exportColorSpace.value,
@@ -13114,7 +13132,9 @@ function collectExportSettings() {
         longEdge: parseNumberInput(exportLongEdge),
         allowUpscale: exportUpscale.checked,
         sharpening: exportSharpening.value,
-        namingTemplate: exportNaming.value,
+        namingPreset,
+        customNamingTemplate,
+        namingTemplate: resolveNamingTemplate(namingPreset, customNamingTemplate),
         conflictPolicy: exportConflictPolicy.value,
         writeExif: exportWriteExif.checked,
         outputDir: exportOutputDirectory,
@@ -13125,6 +13145,7 @@ function collectExportSettings() {
 function updateExportDialogState() {
     const ids = currentExportIds();
     const settings = collectExportSettings();
+    const isCustomNaming = settings.namingPreset === 'custom';
     const isJpeg = settings.format === 'jpeg';
     // A raw DNG is the untouched camera mosaic: the encoder, the display colour
     // space and the output sharpening cannot participate in it.
@@ -13152,6 +13173,8 @@ function updateExportDialogState() {
     exportSharpening.closest('.export-field')?.classList.toggle('is-disabled', isRawDng);
     exportColorSpace.disabled = isRawDng;
     exportColorSpace.closest('.export-field')?.classList.toggle('is-disabled', isRawDng);
+    exportCustomNaming.hidden = !isCustomNaming;
+    exportNaming.disabled = !isCustomNaming;
     exportFormatNote.textContent = isRawDng
         ? i18nText('export.formatRawDngHint')
         : isLinear
@@ -13183,9 +13206,12 @@ function saveCurrentExportPreferences() {
 applyExportPreferences();
 [
     exportFormat, exportColorSpace, exportResizeMode, exportLongEdge,
-    exportUpscale, exportSharpening, exportNaming, exportConflictPolicy,
+    exportUpscale, exportSharpening, exportNamingPreset, exportConflictPolicy,
     exportWriteExif,
 ].forEach(element => element.addEventListener('change', saveCurrentExportPreferences));
+exportNamingPreset.addEventListener('change', () => {
+    if (exportNamingPreset.value === 'custom') exportNaming.focus();
+});
 exportNaming.addEventListener('input', saveCurrentExportPreferences);
 exportQuality.addEventListener('input', () => {
     exportQualityValue.textContent = exportQuality.value;

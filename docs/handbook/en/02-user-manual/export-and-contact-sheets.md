@@ -5,7 +5,7 @@ trackOrder: 2
 chapterOrder: 6
 kicker: "02 / User Manual"
 title: "Master-Grade Exports, Color Space Management, and Contact Sheets"
-subtitle: "Seven export formats, seven output ICC color spaces, tokenized batch renaming, and contact sheets built around film geometry."
+subtitle: "Seven export formats, seven output ICC color spaces, naming presets with a custom template option, and contact sheets built around film geometry."
 readingTime: 13
 inApp: true
 sinceVersion: "v1.1.0"
@@ -84,28 +84,36 @@ Operating independently from the creative sharpening controls in the Develop wor
 - **Standard (Default Recommendation)**: An optimized balance that delivers crisp, natural micro-contrast suitable for both screen viewing and photographic inkjets.
 - **High**: Enhances edge transitions specifically for downsampled thumbnail indices below 1024 px.
 
-## Batch Token Renaming Engine and Conflict Resolution {#naming-tokens-and-conflicts}
+## Batch Naming Presets and Conflict Resolution {#naming-tokens-and-conflicts}
 
-When exporting dozens of frames, consistent file naming is essential for catalog integrity. NexFilm integrates a token-based file naming engine that supports six core dynamic variables:
+When exporting dozens of frames, consistent file naming is essential for catalog integrity. Choose a complete naming preset from the **Naming** dropdown, and use the preview below it to see the resulting filename for the first selected frame. The presets are:
+
+- **Roll + sequence number (default)**: for example `Kodak Gold200_001.jpg`, suitable for most roll exports;
+- **Original filename + sequence number**: for example `DSC_1024_001.jpg`, useful for matching exports back to source scans;
+- **Roll + original filename + sequence number**: for example `Kodak Gold200_DSC_1024_001.jpg`, keeping both roll ownership and source provenance;
+- **Date + roll + sequence number**: for example `2024-11-05_Kodak Gold200_001.jpg`, useful for organizing by capture date.
+
+Sequence numbers follow export order and use three digits. When a date or roll name is missing, that field and any adjacent redundant separator are omitted, and the preview matches the exported filename.
+
+For other combinations, choose **Custom…** at the end of the list. The **Custom template** field then appears and accepts these six variables:
 
 <table class="doc-table">
     <thead>
-        <tr><th>Naming Token</th><th>Extracted Metadata Source</th><th>Example Output</th><th>Archival Utility</th></tr>
+        <tr><th>Naming Variable</th><th>Extracted Metadata Source</th><th>Example Output</th><th>Archival Utility</th></tr>
     </thead>
     <tbody>
         <tr><td><code>{Roll}</code></td><td>Unique roll identifier or assigned roll name.</td><td><code>Roll01</code>, <code>2024_Hokkaido</code></td><td>Locks the frame firmly to its source roll catalog.</td></tr>
         <tr><td><code>{Camera}</code></td><td>Camera body specified in the roll metadata.</td><td><code>LeicaM6</code>, <code>Hasselblad503CW</code></td><td>Organizes images by physical capture hardware.</td></tr>
         <tr><td><code>{Film}</code></td><td>Film emulsion type specified in the roll metadata.</td><td><code>Portra400</code>, <code>Tri-X400</code></td><td>Differentiates emulsion character across projects.</td></tr>
-        <tr><td><code>{Date}</code></td><td>Capture or digitization date recorded at import.</td><td><code>2024-11-05</code>, <code>Undated</code></td><td>Establishes chronological image archives.</td></tr>
+        <tr><td><code>{Date}</code></td><td>Capture or digitization date recorded at import.</td><td><code>2024-11-05</code></td><td>Establishes chronological image archives.</td></tr>
         <tr><td><code>{Original}</code></td><td>Original raw scan filename on disk.</td><td><code>DSC_0428</code>, <code>scan_frame01</code></td><td>Maintains provenance back to original raw scans.</td></tr>
         <tr><td><code>{Seq}</code></td><td>Three-digit zero-padded sequence index.</td><td><code>001</code>, <code>002</code>, <code>036</code></td><td>Ensures alphabetical sorting matches exposure sequence.</td></tr>
     </tbody>
 </table>
 
-**Practical Template Combinations**:
-- `{Roll}_{Seq}` → Resolves to `Roll01_001.jpg` (standard clean template, default);
-- `{Date}_{Film}_{Camera}_{Seq}` → Resolves to `2024-11-05_Portra400_LeicaM6_001.tif` (exhaustive archival template);
-- `{Roll}_{Original}_{Seq}` → Resolves to `2024_Tokyo_DSC_1024_001.png` (source provenance template).
+Custom combination examples:
+- `{Date}_{Film}_{Camera}_{Seq}` → Resolves to `2024-11-05_Portra400_LeicaM6_001.tif` (exhaustive archival naming);
+- `archive_{Roll}_{Original}_{Seq}` → Resolves to `archive_2024_Tokyo_DSC_1024_001.png` (project prefix with source provenance).
 
 When several virtual subframes share one source filename, the exporter automatically appends a stable two-digit subframe index (for example `strip_02.tif`, `strip_03.tif`) to prevent collisions between frames split from the same strip; `{Seq}` continues to follow export order within the roll.
 

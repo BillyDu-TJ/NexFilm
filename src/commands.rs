@@ -21795,6 +21795,46 @@ fn sanitize_export_file_stem(value: &str) -> String {
     stem
 }
 
+fn is_export_separator(character: char) -> bool {
+    character == '_' || character == '-' || character.is_whitespace()
+}
+
+fn omit_missing_export_segments(value: &str) -> String {
+    const MISSING: char = '\u{1f}';
+    let mut collapsed = String::with_capacity(value.len());
+    let mut previous_missing = false;
+    for character in value.chars() {
+        if character == MISSING {
+            if !previous_missing {
+                collapsed.push(character);
+            }
+            previous_missing = true;
+        } else {
+            collapsed.push(character);
+            previous_missing = false;
+        }
+    }
+    let characters: Vec<char> = collapsed.chars().collect();
+    let mut start = 0;
+    while start < characters.len() && characters[start] == MISSING {
+        start += 1;
+        while start < characters.len() && is_export_separator(characters[start]) {
+            start += 1;
+        }
+    }
+    let mut result = String::with_capacity(characters.len());
+    for &character in &characters[start..] {
+        if character == MISSING {
+            while result.chars().last().is_some_and(is_export_separator) {
+                result.pop();
+            }
+        } else {
+            result.push(character);
+        }
+    }
+    result
+}
+
 fn render_export_name(
     template: &str,
     file_path: &str,
@@ -21826,21 +21866,23 @@ fn render_export_name(
         };
         let token = &from_open[..=close];
         let value = match token {
-            "{Roll}" => roll.map(|value| value.roll_id.as_str()).unwrap_or("Roll"),
-            "{Camera}" => roll.map(|value| value.camera.as_str()).unwrap_or("Camera"),
-            "{Film}" => roll
-                .map(|value| value.film_stock.as_str())
-                .unwrap_or("Film"),
-            "{Date}" => roll.map(|value| value.date.as_str()).unwrap_or("Undated"),
-            "{Original}" => original.as_ref(),
-            "{Seq}" => sequence.as_str(),
+            "{Roll}" => roll.map(|value| value.roll_id.trim()),
+            "{Camera}" => roll.map(|value| value.camera.trim()),
+            "{Film}" => roll.map(|value| value.film_stock.trim()),
+            "{Date}" => roll.map(|value| value.date.trim()),
+            "{Original}" => Some(original.as_ref()),
+            "{Seq}" => Some(sequence.as_str()),
             _ => {
                 return Err(format!(
                     "Filename template contains an unknown token: {template}"
                 ));
             }
         };
-        rendered.push_str(value);
+        if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+            rendered.push_str(value);
+        } else {
+            rendered.push('\u{1f}');
+        }
         remaining = &from_open[close + 1..];
     }
     if remaining.contains('}') {
@@ -21849,7 +21891,9 @@ fn render_export_name(
         ));
     }
     rendered.push_str(remaining);
-    Ok(sanitize_export_file_stem(&rendered))
+    Ok(sanitize_export_file_stem(&omit_missing_export_segments(
+        &rendered,
+    )))
 }
 
 fn subframe_export_stem(
@@ -21908,6 +21952,36 @@ mod export_name_tests {
         assert!(error.contains("unknown token"));
         let name = render_export_name("{Original}", "frame_{}.dng", None, 1).unwrap();
         assert_eq!(name, "frame_{}");
+    }
+
+    #[test]
+    fn export_name_omits_missing_fields_and_adjacent_separators() {
+        let undated = Roll {
+            date: String::new(),
+            ..named_roll()
+        };
+        let name =
+            render_export_name("{Date}_{Roll}_{Seq}", "frame.dng", Some(&undated), 7).unwrap();
+        assert_eq!(name, "roll-{x}_007");
+
+        let unnamed = Roll {
+            roll_id: String::new(),
+            date: String::new(),
+            ..named_roll()
+        };
+        let name = render_export_name(
+            "{Date}_{Roll}_{Original}_{Seq}",
+            "frame.dng",
+            Some(&unnamed),
+            3,
+        )
+        .unwrap();
+        assert_eq!(name, "frame_003");
+
+        let name = render_export_name("{Date}_{Roll}_{Seq}", "frame.dng", None, 4).unwrap();
+        assert_eq!(name, "004");
+        let name = render_export_name("photo_{Date}_{Seq}", "frame.dng", None, 2).unwrap();
+        assert_eq!(name, "photo_002");
     }
 
     #[test]
@@ -33971,6 +34045,118 @@ mod import_contract_tests {
         for channel in 0..3 {
             assert!((a.d_min[channel] - b.d_min[channel]).abs() < 1.0e-5);
             assert!((a.d_max[channel] - b.d_max[channel]).abs() < 1.0e-5);
+        }
+    }
+
+    /// TEMPORARY promo asset render (revert after use): NEF -> positive, once
+    /// neutral and once per LUT id listed in PROMO_LUTS.
+    #[test]
+    #[ignore = "promo asset render"]
+    fn promo_v13_lut_renders() {
+        use crate::raw_backend::WhiteBalancePolicy;
+        let frame = std::env::var("PROMO_FRAME").unwrap();
+        let out = std::path::PathBuf::from(std::env::var("PROMO_OUT").unwrap());
+        std::fs::create_dir_all(&out).unwrap();
+        let edge: u32 = std::env::var("PROMO_EDGE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2000);
+        let wb = if std::env::var("PROMO_WB").is_ok_and(|v| v == "shot") {
+            WhiteBalancePolicy::NormalizedAsShot
+        } else {
+            WhiteBalancePolicy::FromOptions
+        };
+        let luts: Vec<String> = std::env::var("PROMO_LUTS")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string())
+            .collect();
+        crate::lut_catalog::initialize(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join("luts"),
+        );
+        let mut estimate =
+            decode_prophoto_estimate_image_buffer_with_policy(&frame, DecodeMode::DevelopProxy, wb)
+                .unwrap();
+        println!("[PROMO] decoded {}x{}", estimate.width(), estimate.height());
+        if let Ok(crop) = std::env::var("PROMO_CROP") {
+            let v: Vec<f32> = crop.split(',').map(|s| s.parse().unwrap()).collect();
+            let (w, h) = estimate.dimensions();
+            let (x0, y0) = ((v[0] * w as f32) as u32, (v[1] * h as f32) as u32);
+            let (cw, ch) = (((v[2] - v[0]) * w as f32) as u32, ((v[3] - v[1]) * h as f32) as u32);
+            estimate = image::imageops::crop_imm(&estimate, x0, y0, cw, ch).to_image();
+        }
+        if std::env::var("PROMO_FLIPV").is_ok() {
+            image::imageops::flip_vertical_in_place(&mut estimate);
+        }
+        let (width, height) = estimate.dimensions();
+        let ratio = (edge as f32 / width.max(height) as f32).min(1.0);
+        if ratio < 0.999 {
+            estimate = image::imageops::resize(
+                &estimate,
+                (width as f32 * ratio).max(1.0) as u32,
+                (height as f32 * ratio).max(1.0) as u32,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+        let geom = GeometryState::default();
+        let mut state = default_pipeline_state_for_import(true, "LOOSE_DEFAULT", &[]);
+        state.processing_report.base_source = "content_estimate".to_string();
+        state.processing_report.base_confidence = "0.500".to_string();
+        let (analyzed_base_density, _) = compute_auto_base_f32(&estimate, &geom).unwrap();
+        let analyzed_base_color = base_color_from_density(analyzed_base_density);
+        let base = pipeline_base_density(&state, &analyzed_base_color);
+        let mut limits = compute_content_limits_f32_with_bounds(
+            &estimate,
+            None,
+            &geom,
+            base,
+            roll_physical_density_span(&state.density_anchors, base),
+        )
+        .unwrap();
+        let (offsets, _) =
+            prepare_content_render_limits(&mut limits, &state.density_anchors, base);
+        state.render_mapping.mode = RenderMode::PreserveTone;
+        state.render_mapping.density_low = limits.d_min;
+        state.render_mapping.density_high = limits.d_max;
+        state.render_mapping.channel_offsets = offsets;
+        let mut jobs: Vec<Option<String>> = vec![None];
+        jobs.extend(luts.into_iter().map(Some));
+        for job in jobs {
+            let mut params = TuningParams::default();
+            params.film_mode = FilmMode::Color;
+            params.inversion_enabled = true;
+            params.density.d_min = limits.d_min;
+            params.density.d_max = limits.d_max;
+            let (name, parsed) = match &job {
+                None => ("neutral".to_string(), None),
+                Some(id) => {
+                    params.lut.lut_id = Some(id.clone());
+                    params.lut.lut_opacity = 1.0;
+                    params.lut.lut_domain = if id.contains("stylized") {
+                        crate::commands::LutDomain::DisplaySrgb
+                    } else {
+                        crate::commands::LutDomain::CineonLog
+                    };
+                    (
+                        id.rsplit('/').next().unwrap().to_string(),
+                        Some(crate::commands::parse_lut_reference(id).unwrap()),
+                    )
+                }
+            };
+            let rendered = render_f32_shader_equivalent(
+                &estimate,
+                None,
+                &params,
+                &geom,
+                &analyzed_base_color,
+                &state,
+                parsed.as_ref(),
+            );
+            ab_save_preview(out.join(format!("{name}.png")), &rendered);
+            println!("[PROMO] wrote {name}.png {}x{}", rendered.width(), rendered.height());
         }
     }
 
