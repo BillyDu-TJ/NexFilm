@@ -104,6 +104,7 @@
             positivePreprocess = null,
             positiveToDisplay = null,
             negativeUnmix = null,
+            unmixMidtoneGamma = null,
             maxOffset = 0.5,
         } = options;
         if (!isFiniteTriple(transmission)
@@ -113,32 +114,29 @@
             return null;
         }
 
-        let sampledTransmission = [0, 1, 2].map(channel => transmission[channel]);
+        const sampledTransmission = [0, 1, 2].map(channel => transmission[channel]);
         const minimumDensity = [0, 1, 2].map(channel => dMin[channel]);
         const maximumDensity = [0, 1, 2].map(channel => dMax[channel]);
 
-        if (!isPositive
-            && !isLegacy
-            && negativeUnmix
-            && negativeUnmix.length === 9
-            && typeof negativeUnmix.every === 'function'
-            && negativeUnmix.every(Number.isFinite)) {
-            sampledTransmission = multiplyColumnMajorMatrix3(
-                negativeUnmix,
-                sampledTransmission
-            ).map(value => Math.max(value, 1e-6));
-        }
-
         if (!isPositive) {
+            const hasValidNegativeUnmix = !isLegacy
+                && negativeUnmix != null
+                && typeof negativeUnmix.length === 'number'
+                && negativeUnmix.length === 9
+                && typeof negativeUnmix.every === 'function'
+                && negativeUnmix.every(Number.isFinite);
             const span = [0, 1, 2].map(
                 channel => maximumDensity[channel] - minimumDensity[channel]
             );
             if (span.some(value => Math.abs(value) <= 1e-6)) return null;
 
-            const delta = [0, 1, 2].map(channel => {
+            let delta = [0, 1, 2].map(channel => {
                 const base = Number(baseDensity?.[channel]) || 0;
                 return -Math.log10(Math.max(sampledTransmission[channel], 1e-6)) - base;
             });
+            if (hasValidNegativeUnmix) {
+                delta = multiplyColumnMajorMatrix3(negativeUnmix, delta);
+            }
             const numericMasterExposure = Number(masterExposure);
             const master = Number.isFinite(numericMasterExposure) ? numericMasterExposure : 0;
             const density0 = isLegacy
@@ -147,6 +145,63 @@
             const normalized0 = [0, 1, 2].map(
                 channel => (density0[channel] - minimumDensity[channel]) / span[channel]
             );
+            const hasValidUnmixMidtoneGamma = hasValidNegativeUnmix
+                && unmixMidtoneGamma != null
+                && typeof unmixMidtoneGamma.length === 'number'
+                && unmixMidtoneGamma.length === 3
+                && [0, 1, 2].every(channel =>
+                    Number.isFinite(unmixMidtoneGamma[channel])
+                    && unmixMidtoneGamma[channel] >= 0.50
+                    && unmixMidtoneGamma[channel] <= 1.75
+                )
+                && [0, 1, 2].some(
+                    channel => Math.abs(unmixMidtoneGamma[channel] - 1) > 1e-6
+                );
+            if (hasValidUnmixMidtoneGamma) {
+                const gamma = unmixMidtoneGamma;
+                const curve = (value, exponent) => value <= 0
+                    ? 0
+                    : Math.pow(Math.max(value, 1e-7), exponent);
+                const curved0 = [0, 1, 2].map(
+                    channel => curve(normalized0[channel], gamma[channel])
+                );
+                let curvedTarget = Math.max(0, densityLuma(curved0));
+                let feasibleLow = -Infinity;
+                let feasibleHigh = Infinity;
+                for (let channel = 0; channel < 3; channel++) {
+                    const halfWidth = maxOffset / Math.abs(span[channel]);
+                    const lower = curve(
+                        normalized0[channel] - halfWidth,
+                        gamma[channel]
+                    );
+                    const upper = curve(
+                        normalized0[channel] + halfWidth,
+                        gamma[channel]
+                    );
+                    feasibleLow = Math.max(feasibleLow, Math.min(lower, upper));
+                    feasibleHigh = Math.min(feasibleHigh, Math.max(lower, upper));
+                }
+                if (feasibleLow <= feasibleHigh) {
+                    curvedTarget = Math.max(
+                        feasibleLow,
+                        Math.min(feasibleHigh, curvedTarget)
+                    );
+                }
+                return [0, 1, 2].map(channel => {
+                    const requiredNorm = curvedTarget <= 0
+                        ? 0
+                        : Math.pow(curvedTarget, 1 / gamma[channel]);
+                    return Math.max(
+                        -maxOffset,
+                        Math.min(
+                            maxOffset,
+                            minimumDensity[channel]
+                                + requiredNorm * span[channel]
+                                - density0[channel]
+                        )
+                    );
+                });
+            }
             let normalizedTarget = densityLuma(normalized0);
             let feasibleLow = -Infinity;
             let feasibleHigh = Infinity;
