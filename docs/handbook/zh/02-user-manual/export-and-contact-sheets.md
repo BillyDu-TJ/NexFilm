@@ -5,7 +5,7 @@ trackOrder: 2
 chapterOrder: 6
 kicker: "02 / 工作台手册"
 title: "母带级导出、色彩空间管理与接触印样"
-subtitle: "七种导出格式的取舍、七种输出色彩空间与 ICC 匹配、批量令牌重命名，以及物理拟真接触印样"
+subtitle: "七种导出格式的取舍、七种输出色彩空间与 ICC 匹配、下拉命名预设与自定义模板，以及物理拟真接触印样"
 readingTime: 13
 inApp: true
 sinceVersion: "v1.1.0"
@@ -84,28 +84,36 @@ sinceVersion: "v1.1.0"
 - **Standard（标准锐化，默认推荐）**：经过大量测试优化的均衡锐化，赋予画面清澈坚挺的轮廓感，兼顾屏幕浏览与桌面喷墨打印。
 - **High（高锐化）**：强化高频边缘反差，专为大幅缩小至 1024 px 以下的微缩索引图或长边极小的移动端预览图设计。
 
-## 批量命名令牌系统与文件重名策略 {#naming-tokens-and-conflicts}
+## 批量命名方式与文件重名策略 {#naming-tokens-and-conflicts}
 
-批量导出数十张底片时，规范的文件命名是避免项目混乱的生命线。NexFilm 内置了基于令牌的智能文件名重构引擎，支持以下 6 个核心命名变量：
+批量导出数十张底片时，规范的文件命名是避免项目混乱的生命线。在“命名方式”下拉框中选择完整方案，下方的预览会显示当前第一张画面的实际文件名。常用方案包括：
+
+- **胶卷名 + 顺序号（默认）**：例如 `Kodak Gold200_001.jpg`，适合大多数整卷导出；
+- **原始文件名 + 顺序号**：例如 `DSC_1024_001.jpg`，便于对照源扫描文件；
+- **胶卷名 + 原始文件名 + 顺序号**：例如 `Kodak Gold200_DSC_1024_001.jpg`，同时保留胶卷归属和来源；
+- **日期 + 胶卷名 + 顺序号**：例如 `2024-11-05_Kodak Gold200_001.jpg`，适合按拍摄日期整理。
+
+顺序号按本次导出的画面顺序生成，统一为三位数字。日期或胶卷名缺失时，该字段和相邻的多余分隔符会自动省略，预览与导出结果保持一致。
+
+需要其他组合时，在列表末尾选择 **自定义…**。展开“自定义模板”输入框后，可以自由组合以下 6 个变量：
 
 <table class="doc-table">
     <thead>
-        <tr><th>命名令牌变量</th><th>变量提取来源</th><th>实际渲染范例</th><th>应用价值</th></tr>
+        <tr><th>命名变量</th><th>变量提取来源</th><th>实际渲染范例</th><th>应用价值</th></tr>
     </thead>
     <tbody>
         <tr><td><code>{Roll}</code></td><td>胶卷元数据中的胶卷唯一标识或自定卷名。</td><td><code>Roll01</code>, <code>2024_Hokkaido</code></td><td>将胶卷归属明确锁死在文件名头部。</td></tr>
         <tr><td><code>{Camera}</code></td><td>胶卷记录中填写的拍摄相机机身名称。</td><td><code>LeicaM6</code>, <code>Hasselblad503CW</code></td><td>便于按设备管理历史摄影作品。</td></tr>
         <tr><td><code>{Film}</code></td><td>胶卷记录中填写的感光乳剂型号。</td><td><code>Portra400</code>, <code>Tri-X400</code></td><td>直观区分不同乳剂的色彩风格。</td></tr>
-        <tr><td><code>{Date}</code></td><td>导入时录入的拍摄日期或数字化日期。</td><td><code>2024-11-05</code>, <code>Undated</code></td><td>建立时间序列档案。</td></tr>
+        <tr><td><code>{Date}</code></td><td>导入时录入的拍摄日期或数字化日期。</td><td><code>2024-11-05</code></td><td>建立时间序列档案。</td></tr>
         <tr><td><code>{Original}</code></td><td>扫描文件或相机 RAW 在磁盘上的原始主文件名。</td><td><code>DSC_0428</code>, <code>scan_frame01</code></td><td>保留与源片物理扫描资产的溯源关联。</td></tr>
         <tr><td><code>{Seq}</code></td><td>三位补零的卷内自增序列序号。</td><td><code>001</code>, <code>002</code>, <code>036</code></td><td>保证多张导出文件在文件管理器中按序陈列。</td></tr>
     </tbody>
 </table>
 
-**实用命名模板组合示例**：
-- `{Roll}_{Seq}` → 渲染为 `Roll01_001.jpg`（经典标准模板，默认推荐）；
-- `{Date}_{Film}_{Camera}_{Seq}` → 渲染为 `2024-11-05_Portra400_LeicaM6_001.tif`（详尽档案库模板）；
-- `{Roll}_{Original}_{Seq}` → 渲染为 `2024_Tokyo_DSC_1024_001.png`（追溯原片模板）。
+自定义组合示例：
+- `{Date}_{Film}_{Camera}_{Seq}` → 渲染为 `2024-11-05_Portra400_LeicaM6_001.tif`（详尽档案库命名）；
+- `archive_{Roll}_{Original}_{Seq}` → 渲染为 `archive_2024_Tokyo_DSC_1024_001.png`（带项目前缀并追溯原片）。
 
 当多个虚拟子帧共享同一个源文件名时，导出器会自动在每个渲染名后追加稳定的两位子帧序号（如 `strip_02.tif`、`strip_03.tif`），避免同一长条拆出的画面互相覆盖；`{Seq}` 仍保持卷内导出顺序。
 

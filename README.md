@@ -105,11 +105,11 @@ Library 与 Develop 显示当前工作卷；历史胶卷保存在 **Rolls**。�
 #### 3. 导出与归档
 
 1. 在 Library 选择画面，或进入 Rolls 后使用 **Export Roll** 输出整卷。
-2. 在导出窗口设置格式、色彩空间、尺寸、锐化、命名模板与重名策略，然后选择目标文件夹。
+2. 在导出窗口设置格式、色彩空间、尺寸、锐化、命名方式与重名策略，然后选择目标文件夹。
 3. 导出在后台执行，可继续浏览和编辑。正式批量导出前请先检查一张样片。
 4. 在 **Rolls → Roll Contents** 中选择 **Export Contact Sheet** 可先预览排版与片边开关再生成接触印样；源文件移动后使用 **Locate File** 重新关联。
 
-16 位 TIFF 适合存档或继续精修；JPEG 适合日常分享。需要把结果交给其他软件继续调色时，可以选择线性 16 位 TIFF 或线性 DNG（线性光，不带显示曲线，并写入对应色彩空间）；需要原样归档扫描的 RAW 数据时，可以选择相机 RAW DNG，它不参与任何调整，仅适用于相机 RAW 素材，其余画面请改用线性 DNG。命名模板支持 <code>{Roll}</code>、<code>{Camera}</code>、<code>{Film}</code>、<code>{Date}</code>、<code>{Original}</code> 和 <code>{Seq}</code>。
+16 位 TIFF 适合存档或继续精修；JPEG 适合日常分享。需要把结果交给其他软件继续调色时，可以选择线性 16 位 TIFF 或线性 DNG（线性光，不带显示曲线，并写入对应色彩空间）；需要原样归档扫描的 RAW 数据时，可以选择相机 RAW DNG，它不参与任何调整，仅适用于相机 RAW 素材，其余画面请改用线性 DNG。命名方式提供胶卷名、原始文件名、日期和顺序号的常用组合；选择“自定义…”后可组合 <code>{Roll}</code>、<code>{Camera}</code>、<code>{Film}</code>、<code>{Date}</code>、<code>{Original}</code> 和 <code>{Seq}</code>。
 
 ### 文件格式与色彩输出
 
@@ -278,7 +278,7 @@ NexFilm Engine converts camera-scanned or scanner-produced film negatives into p
 - **Selective Copy Settings / Paste Settings** for grade, curve, detail, LUT, sprocket, and geometry groups.
 - **Print-fork and print-film emulation**: 23 bundled true 33³ `.cube.gz` LUTs grouped into color paper, cinema print, B&W multigrade paper, and creative looks: 17 print/cinema models physically built from official Datasheet spectra and H&D curves (GPL-3.0-only) + 6 RawTherapee Film Simulation Collection stylized LUTs (CC BY-SA 4.0). Supports stable logical IDs, custom <code>.cube</code> / <code>.cube.gz</code> files, true 0–100% opacity, an on-demand Display sRGB / Cineon Log input-domain control, paper-base tint, print contrast, and matching tetrahedral interpolation in the preview and CPU export; paper LUTs automatically enter the Cineon fork before Tone Curves.
 - **Non-destructive manual dust and scratch repair**: Source-linear Heal / Clone spots and continuous scratch strokes with brush size, feather, opacity, Visualize Spots, threshold, and Clear All. Shortcuts are <kbd>Q</kbd>/<kbd>J</kbd> for mode, <kbd>[</kbd>/<kbd>]</kbd> for size (<kbd>Shift</kbd> for feather), <kbd>A</kbd> for spot visualization, and <kbd>Alt</kbd> to temporarily pick a clone source. Repairs apply consistently to preview, 16-bit export, and contact sheets.
-- **Complete output tools** for selected frames or a full roll: export currently decoded uninverted originals, 16/8-bit TIFF, 16-bit PNG, JPEG, linear 16-bit TIFF, linear DNG, and camera RAW DNG; virtual subframes receive stable numeric suffixes to avoid filename collisions, while camera RAW DNG does not support virtual subframes (use 16-bit TIFF or linear DNG); output color space, resizing, optional enlargement, sharpening, JPEG quality, filename templates, conflict policies, and optional roll metadata in EXIF.
+- **Complete output tools** for selected frames or a full roll: export currently decoded uninverted originals, 16/8-bit TIFF, 16-bit PNG, JPEG, linear 16-bit TIFF, linear DNG, and camera RAW DNG; virtual subframes receive stable numeric suffixes to avoid filename collisions, while camera RAW DNG does not support virtual subframes (use 16-bit TIFF or linear DNG); output color space, resizing, optional enlargement, sharpening, JPEG quality, naming presets with a custom template option, conflict policies, and optional roll metadata in EXIF.
 - **Contact sheet preview and export**, with strict layouts that include or omit film borders and per-frame high-quality rendering into JPEG or PNG, labeled with film stock, date, camera, and frame number; dust repairs are shared with 16-bit export.
 - **English/Chinese UI and light/dark themes**, with frontend styles bundled for offline use; full user manuals are maintained on the web docs hub and in [docs/handbook](docs/handbook).
 
@@ -303,11 +303,11 @@ Library and Develop show the current working roll; previous rolls remain under *
 #### 3. Export and archive
 
 1. Select frames in Library, or use **Export Roll** from a roll view.
-2. Choose the format, color space, dimensions, sharpening, filename template, conflict policy, and destination.
+2. Choose the format, color space, dimensions, sharpening, naming preset, conflict policy, and destination.
 3. Export runs in the background. Check one test image before committing to a full batch.
 4. Use **Export Contact Sheet** under **Rolls → Roll Contents** to preview the sheet layout and border toggle before exporting; use **Locate File** if source scans have moved.
 
-16-bit TIFF is recommended for archival output or further editing; JPEG is convenient for sharing. Filename tokens are <code>{Roll}</code>, <code>{Camera}</code>, <code>{Film}</code>, <code>{Date}</code>, <code>{Original}</code>, and <code>{Seq}</code>.
+16-bit TIFF is recommended for archival output or further editing; JPEG is convenient for sharing. Naming presets cover common combinations of roll, original filename, date, and sequence number. Choose **Custom…** to combine <code>{Roll}</code>, <code>{Camera}</code>, <code>{Film}</code>, <code>{Date}</code>, <code>{Original}</code>, and <code>{Seq}</code>.
 
 ### File formats and color output
 

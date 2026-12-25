@@ -1,9 +1,12 @@
 const assert = require('node:assert/strict');
 const {
+    NAMING_PRESETS,
     createExportInvokeArgs,
     describeResize,
     findUnknownTokens,
     formatExportTemplate,
+    normalizeNamingPreferences,
+    resolveNamingTemplate,
     sanitizeFileStem,
     validateExportSettings,
 } = require('./export-settings.js');
@@ -17,6 +20,57 @@ assert.equal(
     }),
     '2026-08-01_R_01_DSC_001_007'
 );
+assert.equal(
+    formatExportTemplate('{Date}_{Roll}_{Seq}', { roll: 'Kodak Gold200', seq: '001' }),
+    'Kodak Gold200_001'
+);
+assert.equal(
+    formatExportTemplate('{Date}_{Roll}_{Seq}', { date: '2026-08-01', seq: '007' }),
+    '2026-08-01_007'
+);
+assert.equal(
+    formatExportTemplate('{Roll}_{Original}_{Seq}', { original: 'DSC_1024', seq: '003' }),
+    'DSC_1024_003'
+);
+assert.equal(
+    formatExportTemplate('photo_{Date}_{Seq}', { seq: '002' }),
+    'photo_002'
+);
+assert.equal(formatExportTemplate('{Date}_{Roll}_{Seq}', { seq: '004' }), '004');
+
+assert.deepEqual(
+    NAMING_PRESETS.map(preset => preset.id),
+    ['roll_seq', 'original_seq', 'roll_original_seq', 'date_roll_seq', 'custom']
+);
+assert.equal(resolveNamingTemplate('roll_seq', 'ignored'), '{Roll}_{Seq}');
+assert.equal(resolveNamingTemplate('date_roll_seq', 'ignored'), '{Date}_{Roll}_{Seq}');
+assert.equal(resolveNamingTemplate('custom', 'scan_{Original}'), 'scan_{Original}');
+assert.equal(resolveNamingTemplate('custom', ''), '');
+assert.deepEqual(normalizeNamingPreferences({ namingTemplate: '{Roll}_{Seq}' }), {
+    namingPreset: 'roll_seq',
+    customNamingTemplate: '{Roll}_{Seq}',
+    namingTemplate: '{Roll}_{Seq}',
+});
+assert.deepEqual(normalizeNamingPreferences({ namingTemplate: '{Original}_{Seq}' }), {
+    namingPreset: 'original_seq',
+    customNamingTemplate: '{Roll}_{Seq}',
+    namingTemplate: '{Original}_{Seq}',
+});
+assert.deepEqual(normalizeNamingPreferences({ namingTemplate: 'archive_{Roll}_{Seq}' }), {
+    namingPreset: 'custom',
+    customNamingTemplate: 'archive_{Roll}_{Seq}',
+    namingTemplate: 'archive_{Roll}_{Seq}',
+});
+assert.deepEqual(normalizeNamingPreferences({ namingPreset: 'custom', customNamingTemplate: '', namingTemplate: '{Roll}_{Seq}' }), {
+    namingPreset: 'custom',
+    customNamingTemplate: '',
+    namingTemplate: '',
+});
+assert.deepEqual(normalizeNamingPreferences({ namingPreset: 'date_roll_seq', customNamingTemplate: 'mine_{Seq}', namingTemplate: 'ignored' }), {
+    namingPreset: 'date_roll_seq',
+    customNamingTemplate: 'mine_{Seq}',
+    namingTemplate: '{Date}_{Roll}_{Seq}',
+});
 assert.deepEqual(findUnknownTokens('{Roll}_{Unknown}_{Other}'), ['{Unknown}', '{Other}']);
 assert.equal(validateExportSettings({ namingTemplate: '', resizeMode: 'original' }), 'Enter a filename template.');
 assert.match(
