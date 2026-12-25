@@ -1717,8 +1717,7 @@ mod macos {
         Ok((width as u32, height as u32))
     }
 
-    pub(crate) fn raw_orientation<P: AsRef<Path>>(path: P) -> Result<u16, String> {
-        use std::ffi::CString;
+    pub(crate) fn raw_orientation<P: AsRef<Path>>(path: P) -> std::result::Result<u16, String> {
         let path = path.as_ref();
         let path_text = path
             .to_str()
