@@ -987,16 +987,74 @@ assert.match(mainSource, /let currentUnmixMidtoneGamma = IDENTITY_VEC3;/);
 assert.match(mainSource, /let u_negative_unmix_loc;/);
 assert.match(mainSource, /let u_has_negative_unmix_loc;/);
 assert.match(mainSource, /let u_unmix_midtone_gamma_loc;/);
+const syncNegativeUnmixFunction = mainSource.match(
+    /function syncNegativeUnmixFromReport\(reportOrState\) \{[\s\S]*?\n\}/
+)?.[0] || '';
+assert.ok(
+    syncNegativeUnmixFunction.length > 200,
+    'the negative unmix report synchronizer was not found',
+);
 assert.match(
-    mainSource,
-    /function syncNegativeUnmixFromReport\(report\) \{/,
-    'Auto Invert must synchronize negative unmix metadata from the analysis report',
+    syncNegativeUnmixFunction,
+    /const report = reportOrState\?\.processing_report \?\? reportOrState;/,
+    'Auto Invert must accept either a PipelineState wrapper or a processing report',
 );
 assert.match(
     doAutoColorBody,
-    /if \(limits\.pipeline_state\) \{\s*syncNegativeUnmixFromReport\(limits\.pipeline_state\);/,
+    /if \(limits\.pipeline_state\) \{\s*syncNegativeUnmixFromReport\(limits\.pipeline_state\.processing_report\);/,
     'doAutoColor must synchronize the reported unmix metadata before rendering',
 );
+assert.doesNotMatch(
+    doAutoColorBody,
+    /syncNegativeUnmixFromReport\(limits\.pipeline_state\);/,
+    'doAutoColor must pass the processing report, not the outer PipelineState',
+);
+const runNegativeUnmixReportSync = new Function('reportOrState', `
+    const IDENTITY_MAT3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    const IDENTITY_VEC3 = new Float32Array([1, 1, 1]);
+    let currentNegativeUnmix = IDENTITY_MAT3;
+    let currentHasNegativeUnmix = false;
+    let currentUnmixMidtoneGamma = IDENTITY_VEC3;
+    ${syncNegativeUnmixFunction}
+    syncNegativeUnmixFromReport(reportOrState);
+    return {
+        matrix: Array.from(currentNegativeUnmix),
+        hasUnmix: currentHasNegativeUnmix,
+        gamma: Array.from(currentUnmixMidtoneGamma),
+    };
+`);
+const syncedFromPipelineState = runNegativeUnmixReportSync({
+    processing_report: {
+        negative_unmix_matrix: [1, 0, 0, 0.16, 1, 0, 0.22, 0, 1],
+        negative_unmix_gamma: [0.95, 1.28, 0.72],
+    },
+});
+assert.equal(
+    syncedFromPipelineState.hasUnmix,
+    true,
+    'a real PipelineState-shaped response must keep density unmix active',
+);
+[1, 0.16, 0.22, 0, 1, 0, 0, 0, 1].forEach((expected, index) => assertClose(
+    syncedFromPipelineState.matrix[index],
+    expected,
+    1e-6,
+    `the reported row-major density matrix must be transposed for WebGL at ${index}`,
+));
+[0.95, 1.28, 0.72].forEach((expected, index) => assertClose(
+    syncedFromPipelineState.gamma[index],
+    expected,
+    1e-6,
+    `the reported midtone gamma must synchronize with the density matrix at ${index}`,
+));
+const clearedFromEmptyReport = runNegativeUnmixReportSync({
+    processing_report: {
+        negative_unmix_matrix: null,
+        negative_unmix_gamma: [0.95, 1.28, 0.72],
+    },
+});
+assert.equal(clearedFromEmptyReport.hasUnmix, false);
+assert.deepEqual(clearedFromEmptyReport.matrix, [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+assert.deepEqual(clearedFromEmptyReport.gamma, [1, 1, 1]);
 
 const proxyHeaderParse = mainSource.match(
     /let headerLength = dataView\.byteLength >= 28 \? 28 : 24;[\s\S]*?const pixels = new Uint16Array\(arrayBuffer, byteOffset \+ headerLength, width \* height \* 4\);/

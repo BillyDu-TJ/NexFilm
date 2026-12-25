@@ -14186,7 +14186,8 @@ btnFlipV.addEventListener('click', () => {
     sendGeometrySync();
 });
 
-function syncNegativeUnmixFromReport(report) {
+function syncNegativeUnmixFromReport(reportOrState) {
+    const report = reportOrState?.processing_report ?? reportOrState;
     const matrix = report?.negative_unmix_matrix;
     const validMatrix = matrix != null
         && typeof matrix.length === 'number'
@@ -14240,7 +14241,7 @@ async function doAutoColor(targetId = activeId, generation = developOperationRev
     });
     if (targetId !== activeId || generation !== developOperationRevision) return false;
     if (limits.pipeline_state) {
-        syncNegativeUnmixFromReport(limits.pipeline_state);
+        syncNegativeUnmixFromReport(limits.pipeline_state.processing_report);
         currentPipelineState = limits.pipeline_state;
         currentPipelineContract = currentPipelineState.contract || 'legacy_v1';
         const cached = imageStates.get(targetId);
