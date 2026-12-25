@@ -7,6 +7,13 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '..');
 const uiRoot = path.join(root, 'ui');
 const targetRoot = path.join(root, 'target');
+const appVersion = JSON.parse(
+    fs.readFileSync(path.join(root, 'tauri.conf.json'), 'utf8')
+).version;
+if (typeof appVersion !== 'string' || !appVersion.trim()) {
+    throw new Error('tauri.conf.json must declare a non-empty application version.');
+}
+const displayedAppVersion = `v${appVersion.replace(/^v/, '')}`;
 const browserCandidates = [
     process.env.CHROME_PATH,
     process.env.EDGE_PATH,
@@ -32,7 +39,7 @@ window.__mockState = {
     checkResult: {
         status: 'up_to_date',
         available: false,
-        currentVersion: '1.2.2'
+        currentVersion: ${JSON.stringify(appVersion)}
     }
 };
 window.addEventListener('error', event => window.__uiErrors.push(
@@ -100,7 +107,7 @@ window.__TAURI__ = {
             };
         }
     },
-    app: { getVersion: async () => '1.2.2' }
+    app: { getVersion: async () => ${JSON.stringify(appVersion)} }
 };
 </script>`;
     return source.replace('<head>', `<head>\n<base href="/ui/">\n${stub}`);
@@ -268,9 +275,11 @@ async function main() {
             throw new Error(`Timed out waiting for: ${expression}`);
         };
 
-        await waitFor("document.getElementById('app-version')?.textContent === 'v1.2.2'");
+        await waitFor(
+            `document.getElementById('app-version')?.textContent === ${JSON.stringify(displayedAppVersion)}`
+        );
         const version = await evaluate("document.getElementById('app-version').textContent");
-        assert.equal(version, 'v1.2.2', 'the app version must come from Tauri');
+        assert.equal(version, displayedAppVersion, 'the app version must come from Tauri');
 
         const pillPosition = await evaluate(`(() => {
             setUpdaterPill('available', { version: '1.2.3' });
