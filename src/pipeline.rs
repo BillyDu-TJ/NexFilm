@@ -1,4 +1,6 @@
-use crate::core_math::{apply_matrix_3x3, density_luma, status_m_crosstalk_matrix};
+use crate::core_math::{
+    apply_matrix_3x3, density_luma, is_valid_unmix_matrix, status_m_crosstalk_matrix,
+};
 use nalgebra::{Matrix3, Vector3};
 
 use crate::app_state::{BaseColor, FilmMode, PipelineState, ProcessingContract};
@@ -19,6 +21,8 @@ pub struct FilmPipeline {
     /// 色彩模式 (Color / B&W)
     mode: FilmMode,
     contract: ProcessingContract,
+    /// Optional optical-density dye-unmix matrix for abnormal SourceNative color negatives.
+    density_unmix: Option<[f32; 9]>,
 }
 
 impl Default for FilmPipeline {
@@ -46,6 +50,7 @@ impl FilmPipeline {
             exposure_offset: Vector3::new(exp_offset[0], exp_offset[1], exp_offset[2]),
             mode,
             contract: ProcessingContract::LegacyV1,
+            density_unmix: None,
         }
     }
 
@@ -66,6 +71,7 @@ impl FilmPipeline {
             exposure_offset: Vector3::new(exp_offset[0], exp_offset[1], exp_offset[2]),
             mode,
             contract,
+            density_unmix: None,
         }
     }
 
@@ -94,11 +100,28 @@ impl FilmPipeline {
                 // the zero reference.
                 frame_base_density(state, base_color).unwrap_or([0.0; 3])
             });
+        let density_unmix = if state.contract != ProcessingContract::CaptureCorrectedV11
+            && mode == FilmMode::Color
+            && state.processing_report.camera_to_display.is_none()
+        {
+            state
+                .processing_report
+                .negative_unmix_matrix
+                .filter(|matrix| is_valid_unmix_matrix(*matrix))
+        } else {
+            None
+        };
         Self::new_prophoto(base_density, exp_offset, mode, state.contract)
+            .with_density_unmix(density_unmix)
     }
 
     pub fn contract(&self) -> ProcessingContract {
         self.contract
+    }
+
+    pub fn with_density_unmix(mut self, unmix: Option<[f32; 9]>) -> Self {
+        self.density_unmix = unmix;
+        self
     }
 
     /// 第一性原理线性处理管线 - Phase 3 白平衡与曝光偏移
@@ -125,7 +148,7 @@ impl FilmPipeline {
                     let true_density_vec = self.crosstalk_matrix * delta_d;
                     [true_density_vec.x, true_density_vec.y, true_density_vec.z]
                 } else {
-                    [delta_d.x, delta_d.y, delta_d.z]
+                    apply_density_dye_unmix([delta_d.x, delta_d.y, delta_d.z], self.density_unmix)
                 }
             }
             FilmMode::BW => {
@@ -184,8 +207,19 @@ impl FilmPipeline {
     }
 }
 
-/// Apply the optional pre-log transmittance unmixing matrix and keep every
-/// channel finite and strictly positive before density conversion.
+/// Apply the optional optical-density dye-unmix matrix to a density delta.
+/// `None` is a bit-exact identity; non-finite matrix products become zero.
+#[inline]
+pub fn apply_density_dye_unmix(density_delta: [f32; 3], unmix: Option<[f32; 9]>) -> [f32; 3] {
+    let Some(matrix) = unmix else {
+        return density_delta;
+    };
+    apply_matrix_3x3(density_delta, matrix).map(|value| if value.is_finite() { value } else { 0.0 })
+}
+
+/// Compatibility bridge retained until the Phase 2 caller switches to
+/// density-domain unmixing.
+#[doc(hidden)]
 #[inline]
 pub fn apply_negative_unmix(linear_rgb: [f32; 3], unmix: Option<[f32; 9]>) -> [f32; 3] {
     let Some(matrix) = unmix else {
@@ -275,7 +309,7 @@ pub(crate) fn base_is_frame_measurement(source: &str, base_color: &BaseColor) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_negative_unmix, FilmPipeline};
+    use super::{apply_density_dye_unmix, FilmPipeline};
     use crate::app_state::{
         BaseColor, DensityAnchor, DensityAnchorConfidence, DensityAnchorScope, DensityAnchorSource,
         DensityAnchors, FilmMode, PipelineState, ProcessingContract,
@@ -498,30 +532,145 @@ mod tests {
     }
 
     #[test]
-    fn negative_unmix_none_is_bit_identical() {
+    fn density_dye_unmix_none_is_bit_identical() {
         for input in [
             [0.0, -0.0, 0.25],
             [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
             [0.05, 0.4, 0.9],
         ] {
-            let output = apply_negative_unmix(input, None);
+            let output = apply_density_dye_unmix(input, None);
             assert_eq!(output.map(f32::to_bits), input.map(f32::to_bits));
         }
     }
 
     #[test]
-    fn negative_unmix_preserves_neutral_gray_and_positive_floor() {
-        let unmix = [1.0, 0.0, 0.0, 0.1, 0.9, 0.0, 0.05, 0.05, 0.9];
-        for value in [0.05_f32, 0.25, 0.6, 0.9] {
-            let output = apply_negative_unmix([value; 3], Some(unmix));
-            for channel in output {
-                assert!((channel - value).abs() < 1e-6);
-            }
+    fn density_dye_unmix_applies_matrix_and_zeroes_non_finite_products() {
+        let unmix = [1.0, 0.0, 0.0, 0.16, 1.0, 0.0, 0.22, 0.08, 1.0];
+        let output = apply_density_dye_unmix([1.0, -0.5, 0.25], Some(unmix));
+        for (actual, expected) in output.into_iter().zip([1.0_f32, -0.34, 0.43]) {
+            assert!((actual - expected).abs() < 1e-6, "{output:?}");
         }
-        let clamped = apply_negative_unmix([0.0, 0.0, 0.0], Some(unmix));
-        assert_eq!(clamped, [1.0e-6; 3]);
-        let protected =
-            apply_negative_unmix([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], Some(unmix));
-        assert_eq!(protected, [1.0e-6; 3]);
+        assert_eq!(
+            apply_density_dye_unmix([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], Some(unmix)),
+            [0.0; 3]
+        );
+        assert_eq!(apply_density_dye_unmix([0.0; 3], Some(unmix)), [0.0; 3]);
+    }
+
+    const DENSITY_UNMIX: [f32; 9] = [1.0, 0.0, 0.0, 0.16, 1.0, 0.0, 0.22, 0.08, 1.0];
+
+    fn state_with_unmix(matrix: Option<[f32; 9]>) -> PipelineState {
+        let mut state = PipelineState::smart_auto();
+        state.processing_report.negative_unmix_matrix = matrix;
+        state
+    }
+
+    #[test]
+    fn from_state_gates_density_unmix_by_contract_mode_and_camera_display() {
+        let input = [0.5_f32, 0.25, 0.125];
+        let raw_density = [-input[0].log10(), -input[1].log10(), -input[2].log10()];
+
+        let mut legacy = PipelineState::default();
+        legacy.processing_report.negative_unmix_matrix = Some(DENSITY_UNMIX);
+        let legacy_base = BaseColor {
+            base_r: u16::MAX,
+            base_g: u16::MAX,
+            base_b: u16::MAX,
+        };
+        let legacy_pipeline =
+            FilmPipeline::from_state(&legacy, &legacy_base, [0.0; 3], FilmMode::Color);
+        let legacy_actual = legacy_pipeline.compute_true_density(&input);
+        let legacy_expected =
+            crate::core_math::status_m_crosstalk_matrix() * nalgebra::Vector3::from(raw_density);
+        for (actual, expected) in
+            legacy_actual
+                .into_iter()
+                .zip([legacy_expected.x, legacy_expected.y, legacy_expected.z])
+        {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+
+        let bw_pipeline = FilmPipeline::from_state(
+            &state_with_unmix(Some(DENSITY_UNMIX)),
+            &BaseColor::default(),
+            [0.0; 3],
+            FilmMode::BW,
+        );
+        let bw_actual = bw_pipeline.compute_true_density(&input);
+        let gray = crate::core_math::density_luma(raw_density);
+        assert_eq!(bw_actual, [gray; 3]);
+
+        let mut capture_corrected = state_with_unmix(Some(DENSITY_UNMIX));
+        capture_corrected.contract = ProcessingContract::CaptureCorrectedV11;
+        let capture_pipeline = FilmPipeline::from_state(
+            &capture_corrected,
+            &BaseColor::default(),
+            [0.0; 3],
+            FilmMode::Color,
+        );
+        assert!(capture_pipeline
+            .compute_true_density(&input)
+            .into_iter()
+            .zip(raw_density)
+            .all(|(actual, expected)| (actual - expected).abs() < 1e-6));
+
+        let mut camera = state_with_unmix(Some(DENSITY_UNMIX));
+        camera.processing_report.camera_to_display = Some(crate::core_math::IDENTITY_MATRIX_3X3);
+        let camera_pipeline =
+            FilmPipeline::from_state(&camera, &BaseColor::default(), [0.0; 3], FilmMode::Color);
+        assert!(camera_pipeline
+            .compute_true_density(&input)
+            .into_iter()
+            .zip(raw_density)
+            .all(|(actual, expected)| (actual - expected).abs() < 1e-6));
+
+        let invalid = [1.0, 0.0, 0.0, 0.22, 0.78, 0.0, 0.18, 0.12, 0.70];
+        let invalid_pipeline = FilmPipeline::from_state(
+            &state_with_unmix(Some(invalid)),
+            &BaseColor::default(),
+            [0.0; 3],
+            FilmMode::Color,
+        );
+        assert!(invalid_pipeline
+            .compute_true_density(&input)
+            .into_iter()
+            .zip(raw_density)
+            .all(|(actual, expected)| (actual - expected).abs() < 1e-6));
+    }
+
+    #[test]
+    fn modern_color_density_unmix_is_linear_and_preserves_zero_delta() {
+        let zero_pipeline = FilmPipeline::new_prophoto(
+            [0.0; 3],
+            [0.0; 3],
+            FilmMode::Color,
+            ProcessingContract::SmartAutoProPhotoV11,
+        )
+        .with_density_unmix(Some(DENSITY_UNMIX));
+        assert_eq!(
+            zero_pipeline.compute_true_density(&[1.0, 1.0, 1.0]),
+            [0.0; 3]
+        );
+
+        let base = [0.15_f32, 0.35, 0.55];
+        let input = [0.6_f32, 0.3, 0.2];
+        let pipeline = FilmPipeline::new_prophoto(
+            base,
+            [0.0; 3],
+            FilmMode::Color,
+            ProcessingContract::SmartAutoProPhotoV11,
+        )
+        .with_density_unmix(Some(DENSITY_UNMIX));
+        let actual = pipeline.compute_true_density(&input);
+        let raw_density = [-input[0].log10(), -input[1].log10(), -input[2].log10()];
+        let mapped_raw = crate::core_math::apply_matrix_3x3(raw_density, DENSITY_UNMIX);
+        let mapped_base = crate::core_math::apply_matrix_3x3(base, DENSITY_UNMIX);
+        for channel in 0..3 {
+            let expected = mapped_raw[channel] - mapped_base[channel];
+            assert!(
+                (actual[channel] - expected).abs() < 1e-6,
+                "channel {channel}: actual {actual:?}, expected {expected}"
+            );
+        }
     }
 }

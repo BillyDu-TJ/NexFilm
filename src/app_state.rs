@@ -73,7 +73,11 @@ pub const DENSITY_ANCHOR_ALGORITHM_VERSION: &str = "density_anchor_v2";
 /// 7: raster scans move to `WorkingBasis::SourceNative` with co-sited
 /// achromatic endpoints and optional pre-log crosstalk unmixing, so persisted
 /// raster windows have to be derived once more.
-pub const DENSITY_WINDOW_RULE_VERSION: u32 = 7;
+///
+/// 8: abnormal raster frames move dye unmixing from the linear transmission
+/// domain into the optical-density domain and add bounded midtone H-D power
+/// alignment, so frames analysed under rule 7 have to be derived once more.
+pub const DENSITY_WINDOW_RULE_VERSION: u32 = 8;
 
 fn default_calibration_profile_payload_version() -> u32 {
     CALIBRATION_PROFILE_PAYLOAD_VERSION
@@ -798,12 +802,18 @@ pub struct PipelineProcessingReport {
     /// `camera_to_display`) and legacy ProPhoto records.
     #[serde(default)]
     pub working_to_display: Option<[f32; 9]>,
-    /// Row-major, row-stochastic pre-log transmittance unmixing matrix applied
-    /// to reverse pre-baked positive Sensor->RGB negative-lobe crosstalk.
+    /// Row-major optical-density lower-triangular dye unmixing matrix
+    /// `C = [1, 0, 0, k_gr, 1, 0, k_br, 0, 1]`.
     /// `None` on all healthy negatives, CameraNative RAWs, B&W, and positive
     /// frames.
     #[serde(default)]
     pub negative_unmix_matrix: Option<[f32; 9]>,
+    /// Per-channel midtone H-D power exponent `[g_r, g_g, g_b]` applied to
+    /// normalized `[0, 1]` density ONLY when `negative_unmix_matrix` is active
+    /// on an abnormal `SourceNative` color negative. `None` on all healthy
+    /// negatives, CameraNative RAWs, B&W, and positive frames.
+    #[serde(default)]
+    pub negative_unmix_gamma: Option<[f32; 3]>,
 }
 
 impl PipelineProcessingReport {
@@ -834,6 +844,7 @@ impl PipelineProcessingReport {
             camera_to_display: None,
             working_to_display: None,
             negative_unmix_matrix: None,
+            negative_unmix_gamma: None,
         }
     }
 
@@ -1948,19 +1959,22 @@ mod pipeline_processing_report_tests {
         let object = legacy.as_object_mut().unwrap();
         assert!(object.remove("working_to_display").is_some());
         assert!(object.remove("negative_unmix_matrix").is_some());
+        assert!(object.remove("negative_unmix_gamma").is_some());
 
         let report: PipelineProcessingReport = serde_json::from_value(legacy).unwrap();
         assert_eq!(report.working_to_display, None);
         assert_eq!(report.negative_unmix_matrix, None);
+        assert_eq!(report.negative_unmix_gamma, None);
         assert_eq!(report.analysis_window_rule, DENSITY_WINDOW_RULE_VERSION);
     }
 
     #[test]
-    fn smart_auto_report_initializes_transport_fields_and_uses_rule_version_7() {
-        assert_eq!(DENSITY_WINDOW_RULE_VERSION, 7);
+    fn smart_auto_report_initializes_transport_fields_and_uses_rule_version_8() {
+        assert_eq!(DENSITY_WINDOW_RULE_VERSION, 8);
         let report = PipelineProcessingReport::smart_auto();
         assert_eq!(report.working_to_display, None);
         assert_eq!(report.negative_unmix_matrix, None);
+        assert_eq!(report.negative_unmix_gamma, None);
     }
 
     #[test]
