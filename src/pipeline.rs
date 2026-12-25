@@ -217,23 +217,6 @@ pub fn apply_density_dye_unmix(density_delta: [f32; 3], unmix: Option<[f32; 9]>)
     apply_matrix_3x3(density_delta, matrix).map(|value| if value.is_finite() { value } else { 0.0 })
 }
 
-/// Compatibility bridge retained until the Phase 2 caller switches to
-/// density-domain unmixing.
-#[doc(hidden)]
-#[inline]
-pub fn apply_negative_unmix(linear_rgb: [f32; 3], unmix: Option<[f32; 9]>) -> [f32; 3] {
-    let Some(matrix) = unmix else {
-        return linear_rgb;
-    };
-    apply_matrix_3x3(linear_rgb, matrix).map(|value| {
-        if value.is_finite() {
-            value.max(1.0e-6)
-        } else {
-            1.0e-6
-        }
-    })
-}
-
 #[inline]
 fn density_from_u16(value: u16) -> f32 {
     -(value as f32 / 65535.0).max(1e-6).log10()
