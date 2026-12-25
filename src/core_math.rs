@@ -282,18 +282,6 @@ fn quantile_bucket_edges(sorted: &[f64]) -> [f64; 11] {
     })
 }
 
-fn quantile_bucket_index(edges: &[f64; 11], value: f64) -> Option<usize> {
-    if value < edges[0] || value > edges[10] {
-        return None;
-    }
-    Some(
-        edges
-            .partition_point(|&edge| edge <= value)
-            .saturating_sub(1)
-            .min(9),
-    )
-}
-
 fn ols_slope(xs: &[f64], ys: &[f64]) -> Option<f64> {
     if xs.len() < 2 || xs.len() != ys.len() {
         return None;
@@ -312,140 +300,6 @@ fn ols_slope(xs: &[f64], ys: &[f64]) -> Option<f64> {
         return None;
     }
     Some(covariance / variance)
-}
-
-/// Estimate a bounded pre-log transmittance unmix matrix for negatives whose
-/// encoded RGB contains strong reverse crosstalk (negative lobes).
-pub fn estimate_negative_crosstalk_unmix(samples: &[[f32; 3]]) -> Option<[f32; 9]> {
-    let valid: Vec<[f64; 3]> = samples
-        .iter()
-        .filter_map(|sample| {
-            let values = sample.map(f64::from);
-            values
-                .iter()
-                .all(|value| value.is_finite() && *value > 1e-4 && *value < 0.98)
-                .then_some(values)
-        })
-        .collect();
-    if valid.len() < 200 {
-        return None;
-    }
-
-    let tr_p95 = linear_quantile_sorted(&sorted_f64(valid.iter().map(|sample| sample[0])), 0.95);
-    let tg_p95 = linear_quantile_sorted(&sorted_f64(valid.iter().map(|sample| sample[1])), 0.95);
-    if tr_p95 < 1.20 * tg_p95.max(1e-4) {
-        return None;
-    }
-
-    let mut spans = [0.0_f64; 3];
-    for (channel, span) in spans.iter_mut().enumerate() {
-        let sorted_density = sorted_f64(valid.iter().map(|sample| -sample[channel].log10()));
-        *span = linear_quantile_sorted(&sorted_density, 0.985)
-            - linear_quantile_sorted(&sorted_density, 0.015);
-        if *span < 0.05 {
-            return None;
-        }
-    }
-    let rg_ratio = spans[0] / spans[1];
-    let bg_ratio = spans[2] / spans[1];
-
-    let sorted_tr = sorted_f64(valid.iter().map(|sample| sample[0]));
-    let bucket_edges = quantile_bucket_edges(&sorted_tr);
-    if !bucket_edges[0].is_finite()
-        || !bucket_edges[10].is_finite()
-        || bucket_edges[10] <= bucket_edges[0]
-    {
-        return None;
-    }
-    let mut buckets: [Vec<[f64; 3]>; 10] = std::array::from_fn(|_| Vec::new());
-    for sample in &valid {
-        if let Some(index) = quantile_bucket_index(&bucket_edges, sample[0]) {
-            buckets[index].push(*sample);
-        }
-    }
-
-    let mut tr_b = Vec::with_capacity(10);
-    let mut tg_hi = Vec::with_capacity(10);
-    let mut tb_hi = Vec::with_capacity(10);
-    let mut tg_md = Vec::with_capacity(10);
-    let mut tb_md = Vec::with_capacity(10);
-    for bucket in &buckets {
-        if bucket.len() < 20 {
-            continue;
-        }
-        let sorted_r = sorted_f64(bucket.iter().map(|sample| sample[0]));
-        let sorted_g = sorted_f64(bucket.iter().map(|sample| sample[1]));
-        let sorted_b = sorted_f64(bucket.iter().map(|sample| sample[2]));
-        tr_b.push(linear_quantile_sorted(&sorted_r, 0.5));
-        tg_hi.push(linear_quantile_sorted(&sorted_g, 0.97));
-        tb_hi.push(linear_quantile_sorted(&sorted_b, 0.97));
-        tg_md.push(linear_quantile_sorted(&sorted_g, 0.5));
-        tb_md.push(linear_quantile_sorted(&sorted_b, 0.5));
-    }
-    if tr_b.len() < 6 {
-        return None;
-    }
-
-    let s_tg_hi = ols_slope(&tr_b, &tg_hi)?;
-    let s_tb_hi = ols_slope(&tr_b, &tb_hi)?;
-    let s_tg_md = ols_slope(&tr_b, &tg_md)?;
-    let upper_start = tr_b.len() / 2;
-    let s_tb_sh = ols_slope(&tr_b[upper_start..], &tb_md[upper_start..])?;
-
-    let last = tr_b.len() - 1;
-    let mut a_gr_peak = f64::NEG_INFINITY;
-    let mut a_br_peak = f64::NEG_INFINITY;
-    for index in 0..last {
-        let denominator = (tr_b[last] - tr_b[index]).max(0.05);
-        a_gr_peak = a_gr_peak.max((tg_hi[index] - tg_hi[last]) / denominator);
-        a_br_peak = a_br_peak.max((tb_hi[index] - tb_hi[last]) / denominator);
-    }
-
-    let direct_violation =
-        s_tg_hi < -0.04 || s_tb_hi < -0.04 || a_gr_peak > 0.08 || a_br_peak > 0.08;
-    let green_sandwich_collapse = rg_ratio > 1.85 && bg_ratio > 1.55 && s_tg_md < 0.28;
-    if !direct_violation && !green_sandwich_collapse {
-        return None;
-    }
-
-    let a_gr = 0.0_f64.max(a_gr_peak).max(-s_tg_hi);
-    let a_br = 0.0_f64.max(a_br_peak).max(-s_tb_hi);
-    let w_gr_direct = if direct_violation {
-        (a_gr / (1.0 + a_gr)) * 1.25
-    } else {
-        0.0
-    };
-    let w_br_direct = if direct_violation {
-        (a_br / (1.0 + a_br)) * 1.25
-    } else {
-        0.0
-    };
-    let t_rg = ((rg_ratio - 1.85) / 0.65).clamp(0.0, 1.0);
-    let t_bg = ((bg_ratio - 1.55) / 0.45).clamp(0.0, 1.0);
-    let gate = if direct_violation { 1.0 } else { t_bg };
-    let w_gr_collapse = 0.22 * t_rg * gate;
-    let t_b_flat = ((0.18 - s_tb_sh) / 0.18).clamp(0.0, 1.0);
-    let w_br_collapse = (0.14 + 0.04 * t_b_flat) * t_rg * gate;
-    let w_gr = w_gr_direct.max(w_gr_collapse).clamp(0.0, 0.25);
-    let w_br = w_br_direct.max(w_br_collapse).clamp(0.0, 0.20);
-    let w_bg = (0.65 * w_br).clamp(0.0, 0.14);
-    if w_gr < 1e-4 && w_br < 1e-4 {
-        return None;
-    }
-    let w_gr = w_gr as f32;
-    let w_br = w_br as f32;
-    let w_bg = w_bg as f32;
-    Some([
-        1.0,
-        0.0,
-        0.0,
-        w_gr,
-        1.0 - w_gr,
-        0.0,
-        w_br,
-        w_bg,
-        1.0 - w_br - w_bg,
-    ])
 }
 
 /// Estimate a bounded optical-density dye-unmix matrix for abnormal orange-mask
@@ -1451,14 +1305,13 @@ mod tests {
         co_sited_achromatic_density_extremes, contrast_channel, dehaze_restore,
         dehaze_transmission, density_luma, estimate_density_dye_unmix,
         estimate_unmix_midtone_gamma, finite_soft_clip_highlights_rgb, is_valid_display_matrix,
-        is_valid_unmix_gamma, is_valid_unmix_matrix, linear_quantile_sorted,
-        neutral_density_bounds, neutralize_rgb, normalize_curve_points, normalize_density_channel,
-        normalize_density_channel_unclamped_high, quantile_bucket_edges, quantile_bucket_index,
-        rolloff_highlight_shoulder_rgb, rolloff_prophoto_display_rgb, shader_homography,
-        sharpening_mask_weight, sprocket_white_mask, trim_density_endpoints, DetailSettings,
-        ToneCurveLut, ToneCurveSet, DEFAULT_UNMIX_GAMMA_STRENGTH, IDENTITY_MATRIX_3X3,
-        IDENTITY_UNMIX_GAMMA, LINEAR_HIGHLIGHT_PIVOT, PROPHOTO_DISPLAY_ROLLOFF_CEIL,
-        PROPHOTO_DISPLAY_ROLLOFF_KNEE,
+        is_valid_unmix_gamma, is_valid_unmix_matrix, neutral_density_bounds, neutralize_rgb,
+        normalize_curve_points, normalize_density_channel,
+        normalize_density_channel_unclamped_high, rolloff_highlight_shoulder_rgb,
+        rolloff_prophoto_display_rgb, shader_homography, sharpening_mask_weight,
+        sprocket_white_mask, trim_density_endpoints, DetailSettings, ToneCurveLut, ToneCurveSet,
+        DEFAULT_UNMIX_GAMMA_STRENGTH, IDENTITY_MATRIX_3X3, IDENTITY_UNMIX_GAMMA,
+        LINEAR_HIGHLIGHT_PIVOT, PROPHOTO_DISPLAY_ROLLOFF_CEIL, PROPHOTO_DISPLAY_ROLLOFF_KNEE,
     };
 
     #[test]
@@ -2058,44 +1911,6 @@ mod tests {
                 ])
             })
             .collect()
-    }
-
-    #[test]
-    fn crosstalk_buckets_use_equal_quantile_edges_for_skewed_transmittance() {
-        let exponential_span = 12.0_f64.exp() - 1.0;
-        let sorted_tr: Vec<f64> = (0..1000)
-            .map(|index| {
-                let quantile_position = (index as f64 + 0.5) / 1000.0;
-                0.01 + 0.90 * ((12.0 * quantile_position).exp() - 1.0) / exponential_span
-            })
-            .collect();
-        let edges = quantile_bucket_edges(&sorted_tr);
-        let mut counts = [0_usize; 10];
-        let mut included = 0_usize;
-        for &value in &sorted_tr {
-            if let Some(index) = quantile_bucket_index(&edges, value) {
-                counts[index] += 1;
-                included += 1;
-            }
-        }
-        assert_eq!(included, 960, "p2..p98 samples must not be dropped");
-        assert_eq!(counts, [96; 10], "quantile buckets must keep equal counts");
-
-        let range_low = linear_quantile_sorted(&sorted_tr, 0.02);
-        let range_high = linear_quantile_sorted(&sorted_tr, 0.98);
-        let width = (range_high - range_low) / 10.0;
-        let mut width_counts = [0_usize; 10];
-        for &value in &sorted_tr {
-            if value >= range_low && value <= range_high {
-                let index = (((value - range_low) / width).floor() as isize).clamp(0, 9) as usize;
-                width_counts[index] += 1;
-            }
-        }
-        let valid_width_buckets = width_counts.iter().filter(|&&count| count >= 20).count();
-        assert!(
-            valid_width_buckets < 6,
-            "equal-width value bins should fail on this skewed distribution: {width_counts:?}"
-        );
     }
 
     #[test]
