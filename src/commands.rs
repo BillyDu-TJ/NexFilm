@@ -2631,6 +2631,34 @@ fn is_scanner_fff_tiff(path: &str) -> bool {
     is_rendered_scanner_page(&directory) && !fff_has_camera_raw_page(path, &directory)
 }
 
+/// True when a `.fff` is an ordinary rendered RGB TIFF re-exported by a
+/// third-party editor. FlexColor writes its scan settings before IFD0, whereas
+/// these exports put IFD0 at the file head and carry Photoshop/XMP metadata.
+fn fff_was_reexported_as_generic_tiff(path: &str) -> bool {
+    if !is_fff_extension(path) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut metadata = vec![0u8; FFF_SCANNER_METADATA_LIMIT as usize];
+    let Ok(read) = file.read(&mut metadata) else {
+        return false;
+    };
+    metadata.truncate(read);
+    let has_editor_metadata = contains_ascii_identifier(&metadata, b"Adobe Photoshop")
+        || contains_ascii_identifier(&metadata, b"xmpmeta");
+    if !has_editor_metadata || contains_hasselblad_imacon_scanner_identifier(&metadata) {
+        return false;
+    }
+    let Ok(directory) = read_classic_tiff_directory(path, 0) else {
+        return false;
+    };
+    directory.ifd_offset < 0x1_0000
+        && is_rendered_scanner_page(&directory)
+        && !fff_has_camera_raw_page(path, &directory)
+}
+
 fn decode_scanner_fff_tiff_page(
     path: &str,
     page: usize,
@@ -4496,8 +4524,16 @@ fn normalize_path(path: &str) -> String {
     path.replace('\\', "/").to_lowercase()
 }
 
+fn film_border_cache_roll_prefix(roll_id: &str) -> String {
+    format!("{roll_id}::")
+}
+
 fn film_border_cache_prefix(roll_id: &str, file_path: &str) -> String {
-    format!("{}::{}::", roll_id, normalize_path(file_path))
+    format!(
+        "{}{}::",
+        film_border_cache_roll_prefix(roll_id),
+        normalize_path(file_path)
+    )
 }
 
 fn film_border_cache_key(roll_id: &str, file_path: &str, geom: Option<&GeometryState>) -> String {
@@ -9521,6 +9557,18 @@ fn resolve_input_domain(
                     profile.manufacturer,
                     profile.model
                 ),
+            };
+        }
+        if container.is_none() && fff_was_reexported_as_generic_tiff(path) {
+            return InputDomainRecord {
+                primaries: ScannerFffInput::DOCUMENTED_DEFAULT.primaries,
+                transfer: ScannerFffInput::DOCUMENTED_DEFAULT.transfer_curve(),
+                reference: InputReference::LinearTransmission,
+                normalization: "rendered_tiff_default_full_range".to_string(),
+                source: InputDomainSource::DeviceIdentification,
+                confidence: InputDomainConfidence::Estimated,
+                estimated: true,
+                detail: "rendered_tiff_without_scanner_record".to_string(),
             };
         }
         return match container {
@@ -16301,6 +16349,26 @@ fn clear_strip_parent_decode_cache(state: &EngineState) {
     if let Ok(mut cache) = state.strip_parent_decode_cache.write() {
         *cache = None;
     }
+}
+
+fn clear_deleted_roll_caches(
+    state: &EngineState,
+    deleted_roll_ids: &HashSet<&str>,
+    deleted_frame_ids: &HashSet<String>,
+) {
+    for frame_id in deleted_frame_ids {
+        state.dust_work_proxies.remove(frame_id);
+    }
+    let roll_prefixes: Vec<String> = deleted_roll_ids
+        .iter()
+        .map(|roll_id| film_border_cache_roll_prefix(roll_id))
+        .collect();
+    state
+        .film_border_cache
+        .retain(|key, _| !roll_prefixes.iter().any(|prefix| key.starts_with(prefix)));
+    // The one-slot parent decode cache has no roll identifier; dropping the
+    // slot is safe and avoids retaining a decoded parent from a deleted roll.
+    clear_strip_parent_decode_cache(state);
 }
 
 fn evict_strip_parent_decode_cache_if_path_changed(state: &EngineState, file_path: &str) {
@@ -25526,6 +25594,10 @@ pub async fn render_contact_sheet_frame(
             })
             .filter(|record| record_is_current(record))
             .map(|record| record.profile);
+        // Drain queued dust writes before opening the WAL read transaction so
+        // the contact sheet sees the latest repairs without waiting while
+        // holding a database snapshot.
+        flush_dust_spots_persist_queue();
         let transaction = connection
             .transaction()
             .map_err(|error| format!("Failed to start contact sheet snapshot: {error}"))?;
@@ -28749,14 +28821,16 @@ pub async fn delete_rolls(
     }
 
     let deleted_roll_ids: HashSet<&str> = roll_ids.iter().map(String::as_str).collect();
-    let (remaining_rolls, source_paths, removed_roll_count) = {
+    let (remaining_rolls, source_paths, removed_roll_count, deleted_roll_frame_ids) = {
         let _mutation = state.roll_mutation.lock().await;
         let rolls = read_lock(&state.rolls).clone();
         let mut paths = HashMap::new();
+        let mut deleted_roll_frame_ids = HashSet::new();
         for roll in rolls
             .iter()
             .filter(|roll| deleted_roll_ids.contains(roll.roll_id.as_str()))
         {
+            deleted_roll_frame_ids.extend(roll.frame_ids.iter().cloned());
             for path in &roll.image_paths {
                 paths
                     .entry(normalize_path(path))
@@ -28772,6 +28846,7 @@ pub async fn delete_rolls(
         let persisted_rolls = remaining.clone();
         let persisted_ids = roll_ids.clone();
         tokio::task::spawn_blocking(move || {
+            flush_dust_spots_persist_queue();
             let mut connection = persistence::open_connection()
                 .map_err(|error| format!("Failed to open roll database: {error}"))?;
             persistence::delete_rolls_and_states(&mut connection, &persisted_ids, &persisted_rolls)
@@ -28782,7 +28857,7 @@ pub async fn delete_rolls(
         .await
         .map_err(|error| format!("Roll deletion worker failed: {error}"))??;
         *write_lock(&state.rolls) = remaining.clone();
-        (remaining, paths, removed_roll_count)
+        (remaining, paths, removed_roll_count, deleted_roll_frame_ids)
     };
 
     let mut source_paths = source_paths;
@@ -28807,6 +28882,9 @@ pub async fn delete_rolls(
         state.items.remove(&id);
         state.strip_candidate_cache.remove(&id);
     }
+    let mut removed_frame_ids = removed_ids.clone();
+    removed_frame_ids.extend(deleted_roll_frame_ids);
+    clear_deleted_roll_caches(state.inner(), &deleted_roll_ids, &removed_frame_ids);
     state
         .item_order
         .write()
@@ -28997,6 +29075,61 @@ mod image_deletion_tests {
             roll.image_paths,
             vec!["a.dng", "strip.tif", "strip.tif", "b.dng"]
         );
+    }
+
+    #[test]
+    fn deleting_a_roll_clears_only_its_runtime_caches() {
+        let state = EngineState::new();
+        let target_frame = "frame:target".to_string();
+        let other_frame = "frame:other".to_string();
+        for frame_id in [&target_frame, &other_frame] {
+            state
+                .dust_work_proxies
+                .insert(frame_id.clone(), Arc::new(RwLock::new(None)));
+        }
+
+        let target_key = film_border_cache_key("roll-a", "target.tif", None);
+        let target_second_key = film_border_cache_key("roll-a", "second.tif", None);
+        let prefixed_other_key = film_border_cache_key("roll-a-other", "target.tif", None);
+        let other_key = film_border_cache_key("roll-b", "other.tif", None);
+        for key in [
+            &target_key,
+            &target_second_key,
+            &prefixed_other_key,
+            &other_key,
+        ] {
+            state.film_border_cache.insert(
+                key.clone(),
+                crate::film_border::FilmBorderDetection::fallback(),
+            );
+        }
+        *write_lock(&state.strip_parent_decode_cache) =
+            Some(Arc::new(crate::app_state::CachedParentDecode {
+                key: crate::app_state::CachedParentDecodeKey {
+                    normalized_file_path: normalize_path("target.tif"),
+                    contract_tag: "legacy-v1".to_string(),
+                    scanner_profile_id: None,
+                    decode_mode: "develop_proxy".to_string(),
+                    use_compat_proxy: false,
+                },
+                estimated_bytes: 1,
+                payload: crate::app_state::CachedParentDecodePayload::Subframes {
+                    target_long_edge: 1024,
+                    frames: HashMap::new(),
+                },
+            }));
+
+        let deleted_roll_ids = HashSet::from(["roll-a"]);
+        let deleted_frame_ids = HashSet::from([target_frame.clone()]);
+        clear_deleted_roll_caches(&state, &deleted_roll_ids, &deleted_frame_ids);
+
+        assert!(!state.dust_work_proxies.contains_key(&target_frame));
+        assert!(state.dust_work_proxies.contains_key(&other_frame));
+        assert!(!state.film_border_cache.contains_key(&target_key));
+        assert!(!state.film_border_cache.contains_key(&target_second_key));
+        assert!(state.film_border_cache.contains_key(&prefixed_other_key));
+        assert!(state.film_border_cache.contains_key(&other_key));
+        assert!(read_lock(&state.strip_parent_decode_cache).is_none());
     }
 }
 
@@ -31953,9 +32086,10 @@ mod import_contract_tests {
         detect_frame_highlight_fraction, dng_linear_raw_directory, dng_sample_kind,
         embedded_input_profile, encode_export_buffer, encode_prophoto_transport_sample,
         encoded_pixel_to_prophoto_estimate, encoded_pixel_to_prophoto_estimate_with_transfer,
-        estimate_film_base_f32, extract_tiff_jpeg_preview, film_block_luma_profile,
-        fixed_roll_density_mapping, frame_needs_analysis_geometry_reanalysis,
-        frame_needs_window_reanalysis, highlight_block_index, input_domain_fallback_reasons,
+        estimate_film_base_f32, extract_tiff_jpeg_preview, fff_was_reexported_as_generic_tiff,
+        film_block_luma_profile, fixed_roll_density_mapping,
+        frame_needs_analysis_geometry_reanalysis, frame_needs_window_reanalysis,
+        highlight_block_index, input_domain_fallback_reasons,
         invalidate_analysis_if_geometry_changed, is_better_preview_edge, is_dng_extension,
         is_lightweight_direct_preview, is_noritsu_rendered_image, is_raw_extension,
         is_scanner_fff_tiff, is_smart_auto_compatibility, is_tiff_extension, jpeg_dimensions,
@@ -31968,11 +32102,12 @@ mod import_contract_tests {
         render_f32_shader_equivalent, render_shader_equivalent, resolve_direct_encoded_space,
         resolve_input_domain, rgb16_image_from_bytes, roll_density_mapping_with_frame_base,
         roll_physical_density_span, sample_reference_frame_path, sampled_frame_paths_from_anchors,
-        share_smart_auto_density_scale, smart_auto_working_basis, srgb_proxy_u16_to_prophoto_f32,
-        suppress_raw_density_chroma_noise, tiff_smart_auto_input_is_estimated,
-        trim_density_endpoints, write_linear_dng_export, AutoColorLimits, DecodeMode,
-        DngSampleKind, FilmBaseState, CAMERA_DISPLAY_GAMMA_TOE, CHANNEL_CONTROL_SCALE,
-        IMPORT_PREVIEW_LONG_EDGE, MINIMUM_USABLE_CONTENT_SPAN, PROXY_LONG_EDGE,
+        scanner_fff_container_input, share_smart_auto_density_scale, smart_auto_working_basis,
+        srgb_proxy_u16_to_prophoto_f32, suppress_raw_density_chroma_noise,
+        tiff_smart_auto_input_is_estimated, trim_density_endpoints, write_linear_dng_export,
+        AutoColorLimits, DecodeMode, DngSampleKind, FilmBaseState, CAMERA_DISPLAY_GAMMA_TOE,
+        CHANNEL_CONTROL_SCALE, IMPORT_PREVIEW_LONG_EDGE, MINIMUM_USABLE_CONTENT_SPAN,
+        PROXY_LONG_EDGE,
     };
     use super::{
         export_base_color_from_snapshot, export_render_inputs_from_snapshot, pipeline_image_kind,
@@ -32847,6 +32982,39 @@ mod import_contract_tests {
         let camera_scan = write_fixture("camera-scan-page.fff", 8, 0, true);
         assert!(!is_scanner_fff_tiff(camera_scan.to_string_lossy().as_ref()));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn editor_reexported_rgb_fff_does_not_report_an_unreadable_scanner_record() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_picture");
+        let rendered = root.join("哈苏FFF").join("3 001.fff");
+        if !rendered.is_file() {
+            return;
+        }
+        let rendered = rendered.to_string_lossy().to_string();
+        assert!(is_scanner_fff_tiff(&rendered));
+        assert!(fff_was_reexported_as_generic_tiff(&rendered));
+
+        let domain = resolve_input_domain(&rendered, None);
+        assert_eq!(domain.detail, "rendered_tiff_without_scanner_record");
+        assert_eq!(domain.normalization, "rendered_tiff_default_full_range");
+        assert_eq!(domain.transfer, InputTransferCurve::Gamma18);
+        assert!(domain.estimated);
+        assert!(
+            input_domain_fallback_reasons(&domain).is_empty(),
+            "an editor-reexported RGB TIFF has no scanner record to fail"
+        );
+
+        let native = root.join("扫描件").join("003.fff");
+        if native.is_file() {
+            let native = native.to_string_lossy().to_string();
+            assert!(is_scanner_fff_tiff(&native));
+            assert!(!fff_was_reexported_as_generic_tiff(&native));
+            assert!(
+                scanner_fff_container_input(&native).is_some(),
+                "a native Flextight container must keep its parsed scan record"
+            );
+        }
     }
 
     fn patch_little_endian_tiff_short_tag(path: &std::path::Path, tag: u16, value: u16) {
@@ -36113,7 +36281,10 @@ mod import_contract_tests {
             let v: Vec<f32> = crop.split(',').map(|s| s.parse().unwrap()).collect();
             let (w, h) = estimate.dimensions();
             let (x0, y0) = ((v[0] * w as f32) as u32, (v[1] * h as f32) as u32);
-            let (cw, ch) = (((v[2] - v[0]) * w as f32) as u32, ((v[3] - v[1]) * h as f32) as u32);
+            let (cw, ch) = (
+                ((v[2] - v[0]) * w as f32) as u32,
+                ((v[3] - v[1]) * h as f32) as u32,
+            );
             estimate = image::imageops::crop_imm(&estimate, x0, y0, cw, ch).to_image();
         }
         if std::env::var("PROMO_FLIPV").is_ok() {
@@ -36144,8 +36315,7 @@ mod import_contract_tests {
             roll_physical_density_span(&state.density_anchors, base),
         )
         .unwrap();
-        let (offsets, _) =
-            prepare_content_render_limits(&mut limits, &state.density_anchors, base);
+        let (offsets, _) = prepare_content_render_limits(&mut limits, &state.density_anchors, base);
         state.render_mapping.mode = RenderMode::PreserveTone;
         state.render_mapping.density_low = limits.d_min;
         state.render_mapping.density_high = limits.d_max;
@@ -36184,7 +36354,11 @@ mod import_contract_tests {
                 parsed.as_ref(),
             );
             ab_save_preview(out.join(format!("{name}.png")), &rendered);
-            println!("[PROMO] wrote {name}.png {}x{}", rendered.width(), rendered.height());
+            println!(
+                "[PROMO] wrote {name}.png {}x{}",
+                rendered.width(),
+                rendered.height()
+            );
         }
     }
 
@@ -52094,6 +52268,10 @@ mod dust_persistence_tests {
                 "pub async fn delete_images(",
                 "delete_images_records_with_connection(&db_prepared, &mut connection)",
             ),
+            (
+                "pub async fn delete_rolls(",
+                "persistence::delete_rolls_and_states",
+            ),
         ] {
             let start = source
                 .find(function)
@@ -52110,6 +52288,43 @@ mod dust_persistence_tests {
                 "{function} must flush queued dust writes before {marker}"
             );
         }
+    }
+
+    #[test]
+    fn contact_sheet_flushes_dust_persist_queue_before_snapshot_transaction() {
+        let source = include_str!("commands.rs");
+        let start = source
+            .find("pub async fn render_contact_sheet_frame(")
+            .expect("render_contact_sheet_frame is missing");
+        let end = source[start..]
+            .find("pub async fn batch_export_images(")
+            .map(|offset| start + offset)
+            .expect("batch_export_images is missing");
+        let body = &source[start..end];
+        let flush = body
+            .find("flush_dust_spots_persist_queue()")
+            .expect("render_contact_sheet_frame must flush queued dust writes");
+        let transaction = body
+            .find(".transaction()")
+            .expect("render_contact_sheet_frame must snapshot persisted state");
+        let snapshot = body
+            .find("load_export_snapshot_from_connection(")
+            .expect("render_contact_sheet_frame must load the export snapshot once");
+
+        assert!(
+            !body[..flush].contains(".transaction()"),
+            "render_contact_sheet_frame must not hold a SQLite transaction while flushing"
+        );
+        assert!(
+            flush < transaction && transaction < snapshot,
+            "render_contact_sheet_frame must flush before opening its snapshot transaction"
+        );
+        assert_eq!(
+            body.matches("load_export_snapshot_from_connection(")
+                .count(),
+            1,
+            "render_contact_sheet_frame must not bypass the flushed snapshot"
+        );
     }
 }
 
@@ -56204,6 +56419,40 @@ mod strip_subframe_regression_tests {
             .filter(|frame| frame.x > 0.54)
             .count();
         assert_eq!(left_lane, 6, "{detection:?}");
+        assert_eq!(right_lane, 6, "{detection:?}");
+    }
+
+    #[test]
+    fn real_scan_partial_fff_does_not_pad_blank_frames() {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("test_picture")
+            .join("哈苏FFF")
+            .join("3 001.fff");
+        if !sample.is_file() {
+            return;
+        }
+        let image = decode_strip_analysis_image(&sample.to_string_lossy()).unwrap();
+        let detection = crate::strip_split::detect_strip_frames_with_format(
+            &image,
+            Some("135"),
+            0.015,
+            0.165,
+            Some(1.5),
+        )
+        .unwrap();
+        assert_eq!(detection.axis, "vertical");
+        assert_eq!(detection.frames.len(), 10, "{detection:?}");
+        let left_lane = detection
+            .frames
+            .iter()
+            .filter(|frame| frame.x + frame.width < 0.45)
+            .count();
+        let right_lane = detection
+            .frames
+            .iter()
+            .filter(|frame| frame.x > 0.54)
+            .count();
+        assert_eq!(left_lane, 4, "{detection:?}");
         assert_eq!(right_lane, 6, "{detection:?}");
     }
 

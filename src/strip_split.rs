@@ -305,23 +305,88 @@ fn runs(mask: &[bool], minimum_len: usize) -> Vec<(usize, usize)> {
     output
 }
 
-fn fallback_runs(axis_len: usize, perp_len: usize, pitch_ratio: f32) -> Vec<(usize, usize)> {
+fn fallback_runs(
+    axis_start: usize,
+    axis_end: usize,
+    perp_len: usize,
+    pitch_ratio: f32,
+) -> Vec<(usize, usize)> {
+    let span = axis_end.saturating_sub(axis_start);
+    if span < 4 {
+        return Vec::new();
+    }
     let expected = (perp_len as f32 * pitch_ratio.max(0.25)).max(1.0) as usize;
-    let count = ((axis_len as f32 / (expected as f32 * 1.06)).round() as usize)
-        .clamp(1, MAX_FRAMES_PER_LANE);
+    let count =
+        ((span as f32 / (expected as f32 * 1.06)).round() as usize).clamp(1, MAX_FRAMES_PER_LANE);
     let gap = (expected as f32 * 0.04).round().max(1.0) as usize;
-    let usable = axis_len.saturating_sub(gap.saturating_mul(count.saturating_sub(1)));
+    let usable = span.saturating_sub(gap.saturating_mul(count.saturating_sub(1)));
     let frame_len = (usable / count).max(1);
     (0..count)
         .map(|index| {
-            let start = index * (frame_len + gap);
+            let start = axis_start + index * (frame_len + gap);
             (
-                start.min(axis_len.saturating_sub(1)),
-                (start + frame_len).min(axis_len),
+                start.min(axis_end.saturating_sub(1)),
+                (start + frame_len).min(axis_end),
             )
         })
         .filter(|(start, end)| end > start)
         .collect()
+}
+
+fn frame_content_evidence(act: &[f32], gap: &[f32], frame: (usize, usize)) -> (f32, f32) {
+    let (start, end) = frame;
+    let start = start.min(act.len());
+    let end = end.min(act.len());
+    if end <= start {
+        return (0.0, 1.0);
+    }
+    let length = end - start;
+    let margin = ((length as f32 * 0.12).round() as usize).max(1);
+    let inner_start = (start + margin).min(end);
+    let inner_end = end.saturating_sub(margin).max(inner_start);
+    let (inner_start, inner_end) = if inner_end > inner_start {
+        (inner_start, inner_end)
+    } else {
+        (start, end)
+    };
+    let activity = percentile(&act[inner_start..inner_end], 0.75);
+    let gap_like_fraction = gap
+        .get(inner_start..inner_end)
+        .map(|values| {
+            values.iter().filter(|value| **value >= 0.50).count() as f32
+                / values.len().max(1) as f32
+        })
+        .unwrap_or(1.0);
+    (activity, gap_like_fraction)
+}
+
+fn trim_unbacked_blank_frames(frames: &mut Vec<(usize, usize)>, act: &[f32], gap: &[f32]) {
+    if frames.len() < 2 {
+        return;
+    }
+    let reference_activity = frames
+        .iter()
+        .map(|frame| frame_content_evidence(act, gap, *frame).0)
+        .fold(0.0f32, f32::max);
+    if reference_activity <= 1.0e-4 {
+        return;
+    }
+    let activity_limit = reference_activity * 0.25;
+    let is_blank = |frame: (usize, usize)| {
+        let (activity, gap_like_fraction) = frame_content_evidence(act, gap, frame);
+        activity < activity_limit && gap_like_fraction >= 0.50
+    };
+    loop {
+        if frames.len() > 1 && frames.last().copied().is_some_and(is_blank) {
+            frames.pop();
+            continue;
+        }
+        if frames.len() > 1 && frames.first().copied().is_some_and(is_blank) {
+            frames.remove(0);
+            continue;
+        }
+        break;
+    }
 }
 
 /// Segment one lane along its long axis using a signed net-gain DP when
@@ -1131,8 +1196,10 @@ fn detect_frames_in_lane_evidence(
     let strip_span = strip_end.saturating_sub(strip_start);
     if strip_span < 4 {
         return if allow_fallback {
+            let mut frames = fallback_runs(strip_start, strip_end, lane_h, prior_ratio);
+            trim_unbacked_blank_frames(&mut frames, &act, &gap);
             LaneFrameDetection {
-                frames: fallback_runs(axis_len, lane_h, prior_ratio),
+                frames,
                 ..Default::default()
             }
         } else {
@@ -1271,6 +1338,7 @@ fn detect_frames_in_lane_evidence(
 
     if found_multi_frame_gap {
         if let Some(mut frames) = best_frames {
+            trim_unbacked_blank_frames(&mut frames, &act, &gap);
             trim_outer_frame_borders(
                 &mut frames,
                 lane_h,
@@ -1318,6 +1386,7 @@ fn detect_frames_in_lane_evidence(
     let expected = (lane_h as f32 * prior_ratio.max(0.25)).max(4.0).round() as usize;
     let mut detected = refine_with_dynamic_programming(&dp_score, expected, axis_len);
     detected.retain(|(start, end)| end > start && *end <= axis_len);
+    trim_unbacked_blank_frames(&mut detected, &act, &gap);
     if !detected.is_empty() && detected.len() <= MAX_FRAMES_PER_LANE {
         return LaneFrameDetection {
             frames: detected,
@@ -1330,8 +1399,10 @@ fn detect_frames_in_lane_evidence(
             ..Default::default()
         };
     }
+    let mut frames = fallback_runs(strip_start, strip_end, lane_h, prior_ratio);
+    trim_unbacked_blank_frames(&mut frames, &act, &gap);
     LaneFrameDetection {
-        frames: fallback_runs(axis_len, lane_h, prior_ratio),
+        frames,
         ..Default::default()
     }
 }
@@ -1973,8 +2044,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn multi_lane_vertical_negative_strip_detects_both_lanes_and_twelve_frames() {
+    fn dual_lane_strip(left_frames: u32, right_frames: u32) -> DynamicImage {
         // Mirror a Flextight dual-lane vertical 135 negative scan: two 6-frame
         // strips separated by a black central divider, with bright clear-base
         // inter-frame gaps.
@@ -1982,13 +2052,13 @@ mod tests {
         let mut image = RgbImage::from_pixel(width, height, Rgb([0, 0, 0]));
         let gap_y = 6u32;
         let frame_h = (height - 7 * gap_y) / 6;
-        for &(x0, x1) in &[(4u32, 84u32), (114u32, 194u32)] {
+        for &(x0, x1, exposed) in &[(4u32, 84u32, left_frames), (114u32, 194u32, right_frames)] {
             for y in 0..height {
                 for x in x0..x1 {
                     image.put_pixel(x, y, Rgb([185, 185, 185]));
                 }
             }
-            for frame in 0..6u32 {
+            for frame in 0..exposed.min(6) {
                 let y0 = gap_y + frame * (frame_h + gap_y);
                 for y in y0..(y0 + frame_h).min(height) {
                     for x in x0..x1 {
@@ -2002,8 +2072,13 @@ mod tests {
                 }
             }
         }
+        DynamicImage::ImageRgb8(image)
+    }
+
+    #[test]
+    fn multi_lane_vertical_negative_strip_detects_both_lanes_and_twelve_frames() {
         let detection = detect_strip_frames_with_format(
-            &DynamicImage::ImageRgb8(image),
+            &dual_lane_strip(6, 6),
             Some("135"),
             0.015,
             0.165,
@@ -2023,6 +2098,32 @@ mod tests {
             .filter(|frame| frame.x > 0.54)
             .count();
         assert_eq!(left_count, 6, "{detection:?}");
+        assert_eq!(right_count, 6, "{detection:?}");
+    }
+
+    #[test]
+    fn partial_dual_lane_strip_does_not_pad_unexposed_capacity_slots() {
+        let detection = detect_strip_frames_with_format(
+            &dual_lane_strip(4, 6),
+            Some("135"),
+            0.015,
+            0.165,
+            Some(1.5),
+        )
+        .unwrap();
+        assert_eq!(detection.axis, "vertical");
+        assert_eq!(detection.frames.len(), 10, "{detection:?}");
+        let left_count = detection
+            .frames
+            .iter()
+            .filter(|frame| frame.x + frame.width < 0.46)
+            .count();
+        let right_count = detection
+            .frames
+            .iter()
+            .filter(|frame| frame.x > 0.54)
+            .count();
+        assert_eq!(left_count, 4, "{detection:?}");
         assert_eq!(right_count, 6, "{detection:?}");
     }
 

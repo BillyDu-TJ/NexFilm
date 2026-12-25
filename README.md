@@ -54,13 +54,15 @@
 
 ### v1.3.0 更新内容
 
-这次更新补齐了正片、长条扫描、相纸 LUT、手动除尘与本地片门检测链路。`v1.2.2` 与 `v1.2.3` 用户可以直接在应用内检查并安装 `v1.3.0`，安装前会自动备份数据；`v1.2.1` 及更早版本需要手动安装一次，之后即可在应用内更新。
+这一版是一个比较大的功能更新，补齐了正片（反转片）处理、整条扫描拆帧、手动除尘、更多相纸模拟 LUT 和导出命名预设，同时也修复了此前反馈较多的一批偏色、白平衡吸管和图库显示问题。`v1.2.2` 与 `v1.2.3` 用户可以直接在应用内检查并安装 `v1.3.0`，安装前会自动备份数据；`v1.2.1` 及更早版本需要手动安装一次，之后即可在应用内更新。
 
-- **正片物理透射密度与 Decode ≠ Develop**：新增正片物理透射密度路径和“负片 / 正片 / 黑白”三态切换；导入后默认显示未反相解码状态，必须手动执行 Auto Invert 才会进入负片显影。
-- **1×N 长条自动拆帧与虚拟子帧**：自动识别长条扫描，在拆帧工作台中校核并拆为共享源文件的虚拟子帧，各帧独立保存调整而不修改母片。
-- **相纸分叉 3D LUT**：内置 23 款 33³ 分组相纸/风格 LUT，预览与导出共用四面体插值；相纸类自动进入 Cineon Log 前段分叉，支持纸基白点与印片反差。
-- **非破坏性手动除尘与划痕修复**：在源线性域使用 Heal / Clone 修复灰尘与连续划痕，支持污点检视及 Q/J、[/]、A、Alt 快捷键，结果同步用于预览、16-bit 导出和接触印样。
-- **本地 AI 胶片选区与脱敏标注导出**：三阶段片门检测、EXIF 方向自动对齐，并可将已确认选区与脱敏预览导出供本地模型评估与训练。
+- **正片（反转片）支持与导入流程调整**：工作台支持 **负片 / 正片 / 黑白** 三态切换（支持撤销）；导入时会自动识别明显的彩色反转片并标为正片，按卷选择或输入常见正片型号也会联动。正片跳过负片反相，直接按透射密度处理，并提供单张 **预处理** 和 **预处理整卷**（自动避开黑边、校正曝光与轻微色偏，滑块保持从 0 起调）。负片导入后默认先显示未反相原样，点击 **自动反相** 才进入显影，未反相原片也可以直接预览和导出。
+- **长条扫描自动拆帧**：新增 **Tools → Strip Auto-Crop** 拆帧工作台，支持自动识别或手动增删整条扫描里的单张画面，可调引导线、90° 朝向、倾角和安全内缩，并应用到同卷其余长条。确认后生成共享同一源文件的虚拟子帧，每张单独调色、裁切与除尘，不改动原文件，也可随时恢复原长条；子帧支持局部高清读取，放大和切帧不再发糊卡顿。
+- **手动除尘与去划痕**：工作台顶栏新增除尘入口，提供 **修复（Heal）** 和 **仿制（Clone）** 两种模式，支持单点灰尘和连续划痕，可调笔刷大小、羽化、不透明度，带污点检视视图与快捷键（`Q`/`J` 切模式、`[`/`]` 调大小、`A` 切换污点检视、`Alt` 选源点，仿制模式支持粘性源点）。修复结果非破坏保存，预览、16 位导出和接触印样同步生效。
+- **更多内置相纸与印片 LUT**：内置 23 款 33³ 分组相纸和风格 LUT（17 款基于官方手册数据建模的彩色相纸、电影印片与黑白多反差相纸 + 6 款开源风格 LUT），预览与导出统一采用四面体插值；相纸类 LUT 位于曲线之前，并提供纸基白点与印片反差调节。
+- **片门自动框选改进与标注导出**：改进 135 齿孔与画幅片门检测，导入时自动按 EXIF 方向对齐；新增 **Tools → Export Annotations**，可导出已确认范围的脱敏预览与标注，方便后续继续改进框选准确度。
+- **导出命名预设与自定义模板**：导出窗口新增常用命名组合（胶卷名、原始文件名、日期、顺序号等），选择“自定义…”后可自由组合 `{Roll}`、`{Camera}`、`{Film}`、`{Date}`、`{Original}`、`{Seq}`，缺失字段会自动省略。
+- **色彩、吸管与日常体验修复**：改进无 ICC、弱橙罩等特殊扫描负片的反相还原，为彩色负片显示端补上保色高光滚降；重写负片与正片的白平衡吸管计算并修复亮色主题下激活态看不清的问题；修复 macOS 图库多图偶发叠成一张、默认窗口英文顶栏按钮溢出、除尘放大连点误重置缩放以及代理加载期间旋转/翻转无视觉反馈等小问题。
 
 此前 `v1.2.3` 修复了 8/16 位灰度 TIFF 与灰度 ICC 解析、多页扫描件预览保护；`v1.2.2` 引入了应用内更新、整卷文件重定位、稳定性与导出修复；`v1.2.1` 完成了直接 ProPhoto 解码、LinearRaw DNG 支持、Canon CR2 预览与统一现代解码入口。
 
@@ -71,15 +73,15 @@ NexFilm Engine 用于将相机翻拍或扫描仪输出的胶片负片转换为�
 ### 主要功能
 
 - **胶卷与散张工作流**：按画幅、相机、胶片型号、日期和备注导入整卷，也可直接拖入散张；备注用于区分同一款胶片的多卷素材，并显示在胶卷卡片与胶卷资料中；支持继续编辑、追加画面、修改胶卷信息、筛选归档、重定位缺失文件和删除记录。
-- **本地 AI 胶片范围识别**：三阶段片门检测结合 135 齿孔先验、格式候选框四角神经网络验证与梯度/轮廓兜底，自动对齐 EXIF 方向；可拖动四角或边缘手动修正，固定机位时可批量应用到同卷其他画面。范围仅用于内容分析与边缘排除，不自动改变透视；顶部 **Tools → Export Annotations** 可导出已确认选区的脱敏预览与标签。
-- **正片、负片与 Decode ≠ Develop**：基于线性透射率进行密度转换、片基扣除与统一的通道响应补偿，输入域逐帧记录；提供 **负片 / 正片 / 黑白** 三态切换，正片直接走物理透射密度路径，负片需手动执行 Auto Invert 才进入显影；支持 D-Min / D-Max、Printer Lights、曝光、Gamma、对比度、高光、阴影、饱和度、色温和色调控制。算法细节见 [统一密度管线说明](docs/unified-density-pipeline.md) 与 [数据处理管线说明](data_process_pipeline_doc.md)。
-- **1×N 长条拆帧与虚拟子帧**：顶部 **Tools → Strip Auto-Crop**（或 Library 右键）打开拆帧工作台，自动识别或手工增删长条画幅，支持引导线、倾角、安全内缩与应用到本卷其余长条；确认后创建共享源文件的虚拟子帧并独立保存每帧调整，不改动原始扫描文件，可随时恢复原长条。
+- **自动胶片范围识别**：结合 135 齿孔先验、格式候选框四角验证与梯度/轮廓兜底，自动对齐 EXIF 方向；可拖动四角或边缘手动修正，固定机位时可批量应用到同卷其他画面。范围仅用于内容分析与边缘排除，不自动改变透视；顶部 **Tools → Export Annotations** 可导出已确认选区的脱敏预览与标注。
+- **正片与负片双路径**：基于线性透射率进行密度转换、片基扣除与统一的通道响应补偿，输入域逐帧记录；提供 **负片 / 正片 / 黑白** 三态切换（支持撤销）。导入时会自动识别明显的彩色反转片并标为正片，正片直接走透射密度路径并提供单张 **预处理** 与 **预处理整卷**；负片导入后默认保留未反相原样，点击 **Auto Invert** 才进入显影；支持 D-Min / D-Max、Printer Lights、曝光、Gamma、对比度、高光、阴影、饱和度、色温和色调控制。算法细节见 [统一密度管线说明](docs/unified-density-pipeline.md) 与 [数据处理管线说明](data_process_pipeline_doc.md)。
+- **1×N 长条拆帧与虚拟子帧**：顶部 **Tools → Strip Auto-Crop**（或 Library 右键）打开拆帧工作台，自动识别或手工增删长条画幅，支持引导线、90° 朝向、倾角、安全内缩与应用到本卷其余长条；确认后创建共享源文件的虚拟子帧并独立保存每帧调整，支持局部高清读取，不改动原始扫描文件，可随时恢复原长条。
 - **曲线与细节**：印片光之后是四条控制点曲线（RGB 主曲线加红绿蓝分通道，带直方图背景，可拖动、加点、删点；首尾端点可自由横移并显示实时坐标），观感调整之后是细节分组：锐化的数量 / 半径 / 细节 / 蒙版，以及纹理、清晰度、去朦胧。按住 <kbd>Alt</kbd> 拖动锐化参数可在预览中查看锐化信号或蒙版的灰度视图。半径按长边 2560 像素换算，预览与导出观感一致；每个分组标题右侧的三角可收起参数，状态全局保留。
 - **整卷标定与实验性硬件校正**：可按卷标定共享白点并整卷自动反相；硬件校正视图可管理采集校正配置（dark / open gate / flat / 透射目标）与扫描仪输入配置，用于固定的翻拍或扫描设备。该部分仍标记为实验性。
 - **实时 Develop 工作区**：WebGL 交互预览，支持裁切、拉直、透视、90 度旋转、水平/垂直翻转、缩放平移，以及直方图和波形图。顶部工具栏提供 **Dust & Scratch** 入口，打开独占的除尘与去划痕面板。
 - **设置复制与批处理**：可按类别选择要复制的校色、曲线、细节、LUT、齿孔和几何参数，再粘贴到其他相似画面。
-- **相纸分叉与打印胶片模拟**：内置 23 款真 33³ `.cube.gz` LUT，按彩色相纸、电影印片、黑白多反差相纸和创意风格分组；17 款基于官方 Datasheet 光谱与 H&D 曲线物理建模的相纸/电影印片（GPL-3.0-only）+ 6 款 RawTherapee Film Simulation Collection 风格化 LUT（CC BY-SA 4.0）。支持稳定逻辑 ID、自定义 <code>.cube</code> / <code>.cube.gz</code>、0–100% 强度、按需显示 Display sRGB / Cineon Log 输入域、纸基白点暖冷与印片反差；相纸类 LUT 自动进入 Tone Curves 前的 Cineon 前段分叉，预览与 CPU 导出共用四面体插值。
-- **非破坏性手动除尘与划痕修复**：在源线性域使用 Heal / Clone 修复灰尘、划痕与连续轨迹，支持笔刷大小、羽化、不透明度、污点检视与阈值、清除全部污点；快捷键为 <kbd>Q</kbd>/<kbd>J</kbd> 切换模式、<kbd>[</kbd>/<kbd>]</kbd> 调整大小（按住 <kbd>Shift</kbd> 调整羽化）、<kbd>A</kbd> 切换污点检视、<kbd>Alt</kbd> 临时选取仿制源点。除尘结果同步用于预览、16-bit 导出与接触印样。
+- **相纸与印片模拟**：内置 23 款真 33³ `.cube.gz` LUT，按彩色相纸、电影印片、黑白多反差相纸和创意风格分组；17 款基于官方 Datasheet 光谱与 H&D 曲线建模的相纸/电影印片（GPL-3.0-only）+ 6 款 RawTherapee Film Simulation Collection 风格化 LUT（CC BY-SA 4.0）。支持稳定逻辑 ID、自定义 <code>.cube</code> / <code>.cube.gz</code>、0–100% 强度、按需显示 Display sRGB / Cineon Log 输入域、纸基白点暖冷与印片反差；相纸类 LUT 自动进入 Tone Curves 前的 Cineon 前段分叉，预览与 CPU 导出共用四面体插值。
+- **非破坏性手动除尘与划痕修复**：在源线性域使用 Heal / Clone 修复灰尘、划痕与连续轨迹，支持笔刷大小、羽化、不透明度、污点检视与阈值、清除全部污点；快捷键为 <kbd>Q</kbd>/<kbd>J</kbd> 切换模式、<kbd>[</kbd>/<kbd>]</kbd> 调整大小（按住 <kbd>Shift</kbd> 调整羽化）、<kbd>A</kbd> 切换污点检视、<kbd>Alt</kbd> 临时选取源点（Clone 模式下支持粘性源点偏移）。除尘结果同步用于预览、16-bit 导出与接触印样。
 - **完整输出工具**：可导出选中画面或整卷，支持未反相原片的当前解码状态导出，以及 16/8 位 TIFF、16 位 PNG、JPEG、线性 16 位 TIFF、线性 DNG 和相机 RAW DNG；虚拟子帧自动追加稳定序号防止重名，Camera RAW DNG 不支持虚拟子帧（请改用 16-bit TIFF 或线性 DNG）；提供输出色彩空间、尺寸、放大策略、锐化、JPEG 质量、命名模板、重名策略和可选 EXIF 胶卷信息。
 - **胶卷接触印样**：导出前预览整卷排版，支持包含或省略片边的严格排布，并以逐帧高清渲染合成带胶片型号、拍摄日期、相机和画面编号的 JPEG / PNG Contact Sheet；除尘修复结果与 16-bit 导出同步生效。
 - **本地化与主题**：提供中文/英文界面和浅色/深色主题；前端样式随安装包本地打包，可离线使用，完整使用手册维护在 [docs/handbook](docs/handbook) 与官网文档中心。
@@ -99,7 +101,7 @@ Library 与 Develop 显示当前工作卷；历史胶卷保存在 **Rolls**。�
 1. 在 **Library** 选择画面并进入 **Develop**。
 2. 首次编辑先选择 **Set Film Area → Auto Area**。检查检测结果，必要时拖动四角、边缘或整框调整范围，也可切换画幅比例锁，再选择 **Save Area**。
 3. 同卷画面位置一致时使用 **Batch Apply**；位置不一致时应逐张确认。
-4. 选择 **Auto Invert** 生成正片，再使用密度、印片光、曲线、观感调整、细节、色彩平衡和 LUT 完成调整。
+4. 负片导入后默认显示未反相原样，点击 **Auto Invert** 生成正片；如果是正片/反转片，跳过反相并直接点击 **Preprocess**（或 **Preprocess Roll**）完成基础校正，再使用密度、印片光、曲线、观感调整、细节、色彩平衡和 LUT 完成调整。
 5. 齿孔或边框干扰校色时，可使用 **Sample Sprocket Hole** 采样；相似画面可通过 **Copy Settings / Paste Settings** 复用参数。
 
 #### 3. 导出与归档
@@ -155,25 +157,46 @@ cargo tauri dev
 
 ~~~powershell
 cargo fmt --check
-cargo check --locked
+cargo fmt --manifest-path tools/film_gate_eval/Cargo.toml -- --check
 cargo test --locked --lib
+cargo test --manifest-path tools/film_gate_eval/Cargo.toml --locked --offline
 node --check ui/main.js
+node --check ui/strip-workbench.js
+node --check ui/develop-interactions.js
+node --check ui/settings-copy.js
+node --check ui/selection.js
 node --check ui/geometry.js
 node --check ui/contact-sheet.js
 node --check ui/density-math.js
 node --check ui/tone-curve.js
-node --test ui/tone-curve.test.js
+node --test ui/*.test.js
+node --test scripts/sync-release-to-r2.test.mjs
 node scripts/verify-contact-sheet.cjs
-node scripts/verify-develop-detail-ui.cjs
 node scripts/verify-density-contract.cjs
+node scripts/verify-i18n-contract.cjs
 node scripts/verify-histogram-contract.cjs
 node scripts/verify-geometry-contract.cjs
-node scripts/verify-i18n-contract.cjs
 node scripts/verify-library-management-contract.cjs
 node scripts/verify-ui-startup-order.cjs
+node scripts/verify-runtime-assets.cjs
+node scripts/verify-slider-contract.cjs
 node scripts/verify-updater-contract.cjs
+node scripts/verify-updater-ui.cjs
 node scripts/verify-webgl-shaders.cjs
-node --test scripts/sync-release-to-r2.test.mjs
+node scripts/verify-develop-detail-ui.cjs
+node scripts/verify-webgl-context-recovery.cjs
+node scripts/verify-webgl-preview-quality.cjs
+node scripts/verify-roll-notes-and-linear-export.cjs
+node scripts/verify-library-grid-layout.cjs
+node scripts/verify-film-area-ui.cjs
+node scripts/verify-calibration-profile-ui.cjs
+node scripts/verify-handbook-sync.cjs
+node scripts/verify-polarity-contract.cjs
+node scripts/verify-strip-split-contract.cjs
+node scripts/verify-lut-contract.cjs
+node scripts/verify-lut-parity.cjs
+node scripts/verify-luts.cjs
+node scripts/verify-film-gate-contract.cjs
 ~~~
 
 本地打包：
@@ -252,13 +275,15 @@ The automatically generated <code>Source code</code> archives are not applicatio
 
 ### What's new in v1.3.0
 
-This release completes the physical positive path, strip auto-splitting, print LUTs, manual dust repair, and local film-gate detection. Users on v1.2.2 or v1.2.3 can update to v1.3.0 directly from inside the app, with automatic backup before installation; users on v1.2.1 or older need to install v1.3.0 manually once to enable in-app updates going forward.
+This is a substantial feature release covering positive (slide) film, long-strip splitting, manual dust and scratch repair, additional print-film LUTs, and export naming presets, along with fixes for several color-cast, white-balance eyedropper, and library display issues. Users on `v1.2.2` or `v1.2.3` can update to `v1.3.0` directly from inside the app, with automatic backup before installation; users on `v1.2.1` or older need to install `v1.3.0` manually once to enable in-app updates going forward.
 
-- **Positive physical transmission density & Decode ≠ Develop**: Adds a physical transmission-density route for positive film and a three-state Negative / Positive / B&W selector; imports stay in the uninverted decoded state until Auto Invert is explicitly triggered.
-- **1×N strip auto-splitting & virtual subframes**: Detects long strip scans, reviews them in the split workbench, and creates virtual subframes that share the source file while keeping independent edit state and leaving the source untouched.
-- **Print-fork 3D LUTs**: 23 true 33³ grouped print/style LUTs with matching tetrahedral interpolation in preview and export; print LUTs enter the Cineon Log front fork before Tone Curves, with paper-base tint and print contrast.
-- **Non-destructive manual dust & scratch repair**: Source-linear Heal / Clone, continuous scratch strokes, Visualize Spots, and Q/J, [/], A, Alt shortcuts; repairs are shared by preview, 16-bit export, and contact sheets.
-- **Local AI film-area detection & sanitized annotation export**: Three-stage film-gate detection, EXIF orientation alignment, and privacy-sanitized preview/label export for local model evaluation and training.
+- **Positive (slide) film support and import flow**: Develop now supports a three-state **Negative / Positive / B&W** selector (with undo). Obvious color reversal scans are automatically tagged as positive on import, and selecting or typing common slide film stocks also switches polarity. Positives skip negative inversion and use transmission density with **Preprocess** and **Preprocess Roll** (excluding black borders, calibrating exposure and mild color casts, while leaving sliders at 0). Newly imported negatives stay in their uninverted preview until **Auto Invert** is clicked, and uninverted frames can be previewed and exported directly.
+- **Automatic strip splitting**: Adds the **Tools → Strip Auto-Crop** workbench to detect or manually adjust individual frames on long strip scans, with guides, 90° orientation, tilt, safe inset, and apply-to-rest-of-roll controls. Confirming creates virtual subframes sharing one source file with independent edits, crop, and dust repairs without modifying the original scan, and you can restore the strip anytime; local high-resolution reading keeps zooming and frame switching sharp and responsive.
+- **Manual dust and scratch repair**: Adds a **Dust & Scratch** tool in the Develop toolbar with **Heal** and **Clone** modes for spots and continuous scratches, brush size, feather, opacity, Visualize Spots, and shortcuts (`Q`/`J` mode, `[`/`]` size, `A` visualize spots, `Alt` pick source with sticky offset in Clone mode). Repairs are non-destructive and apply consistently to preview, 16-bit export, and contact sheets.
+- **More built-in paper and print LUTs**: Includes 23 grouped 33³ paper and style LUTs (17 color paper, cinema print, and B&W multigrade models built from official datasheet data + 6 open-source style LUTs). Preview and export share tetrahedral interpolation; print LUTs run before Tone Curves with paper-base tint and print contrast controls.
+- **Film-gate detection improvements and annotation export**: Improves 135 sprocket and gate detection with automatic EXIF orientation alignment, and adds **Tools → Export Annotations** to export sanitized previews and labels for confirmed selections to support future detection tuning.
+- **Export naming presets and custom templates**: Adds common naming presets (roll name, original filename, date, sequence number, etc.) plus a **Custom…** template supporting `{Roll}`, `{Camera}`, `{Film}`, `{Date}`, `{Original}`, and `{Seq}`, omitting missing metadata segments automatically.
+- **Color, eyedropper, and everyday fixes**: Improves inversion and adds color-preserving highlight rolloff for weak-mask or ICC-less negative scans; rewrites white-balance eyedropper math for both negatives and positives and fixes its active style in light theme; fixes macOS multi-photo library grid stacking, English top-toolbar overflow at default window size, accidental zoom reset when double-clicking in dust mode, and rotate/flip feedback while a proxy is still loading.
 
 Earlier releases added grayscale TIFF/ICC handling and preview protection in `v1.2.3`, in-app updates, roll relocation, and stability fixes in `v1.2.2`, and direct ProPhoto decoding, LinearRaw DNG support, Canon CR2 preview recovery, and the unified modern decode entry in `v1.2.1`.
 
@@ -269,15 +294,15 @@ NexFilm Engine converts camera-scanned or scanner-produced film negatives into p
 ### Features
 
 - **Roll and loose-frame workflows** with format, camera, film stock, date, and note metadata. The note tells several rolls of the same film stock apart and appears on the roll card and in the roll details; drag-and-drop import, archived-roll editing, append, metadata editing, missing-file relocation, and deletion are all supported.
-- **Local AI film-area detection**: Three-stage film-gate detection combines 135 sprocket priors, a corner neural verifier over format-prior candidate boxes, and gradient/contour fallback; EXIF orientation is applied automatically. Corners and edges remain manually adjustable and can be batch-applied to consistently positioned frames. The area guides analysis and edge exclusion without changing perspective; **Tools → Export Annotations** exports sanitized previews and labels for confirmed selections.
-- **Positive film, negatives, and Decode ≠ Develop**: Per-channel film-base subtraction, a shared channel-response stage, and per-frame input-domain tracking; a Negative / Positive / B&W selector routes positive frames directly through physical transmission density while negatives require an explicit Auto Invert. Includes D-Min / D-Max, Printer Lights, exposure, gamma, contrast, highlights, shadows, saturation, temperature, and tint. See the [unified density pipeline](docs/unified-density-pipeline.md) and the [data-processing pipeline](data_process_pipeline_doc.md) for implementation details.
-- **1×N strip splitting and virtual subframes**: Open the split workbench from **Tools → Strip Auto-Crop** or the Library context menu to detect or draw strip frames, adjust guides, tilt, and safe insets, and apply the layout to other strips in the roll. Confirming creates virtual subframes that share one source file, keep independent edits, and can be restored to the original strip at any time.
+- **Automatic film-area detection**: Combines 135 sprocket priors, a corner verifier over format-prior candidate boxes, and gradient/contour fallback, with automatic EXIF orientation alignment. Corners and edges remain manually adjustable and can be batch-applied to consistently positioned frames. The area guides analysis and edge exclusion without changing perspective; **Tools → Export Annotations** exports sanitized previews and labels for confirmed selections.
+- **Negative and positive film paths**: Per-channel film-base subtraction, a shared channel-response stage, and per-frame input-domain tracking; a **Negative / Positive / B&W** selector (with undo) routes obvious slide scans automatically detected on import straight through transmission density with **Preprocess** and **Preprocess Roll**, while negatives stay uninverted until **Auto Invert** is clicked. Includes D-Min / D-Max, Printer Lights, exposure, gamma, contrast, highlights, shadows, saturation, temperature, and tint. See the [unified density pipeline](docs/unified-density-pipeline.md) and the [data-processing pipeline](data_process_pipeline_doc.md) for implementation details.
+- **1×N strip splitting and virtual subframes**: Open the split workbench from **Tools → Strip Auto-Crop** or the Library context menu to detect or draw strip frames, adjust guides, 90° orientation, tilt, and safe insets, and apply the layout to other strips in the roll. Confirming creates virtual subframes that share one source file, read high-resolution regions locally, keep independent edits, and can be restored to the original strip at any time.
 - **Tone curve and Detail**: four point curves after Printer Lights (composite RGB plus red, green, and blue channels, drawn over the frame's histogram, with dragging, adding, removing, and freely movable endpoints with a live coordinate readout), and a Detail group after Aesthetics covering sharpening (amount, radius, detail, masking) plus texture, clarity, and dehaze. Holding <kbd>Alt</kbd> while dragging a Sharpening control shows the sharpening signal or the mask as a grayscale view. Every radius is quoted at a 2560 px long edge, so the preview and the export show the same work; a triangle at the right of each section title folds the controls away and the state is remembered.
 - **Roll calibration and experimental hardware calibration**: measure a shared roll white point and run Roll auto invert; the calibration view manages capture profiles (dark / open gate / flat / transmission target) and scanner input profiles for a fixed copy stand or scanner. This part is still marked experimental.
 - **Real-time Develop workspace** powered by WebGL, with crop, straighten, perspective, quarter-turn rotation, horizontal/vertical flip, zoom/pan, histogram, and waveform. The top toolbar exposes **Dust & Scratch**, which opens an exclusive repair panel.
 - **Selective Copy Settings / Paste Settings** for grade, curve, detail, LUT, sprocket, and geometry groups.
-- **Print-fork and print-film emulation**: 23 bundled true 33³ `.cube.gz` LUTs grouped into color paper, cinema print, B&W multigrade paper, and creative looks: 17 print/cinema models physically built from official Datasheet spectra and H&D curves (GPL-3.0-only) + 6 RawTherapee Film Simulation Collection stylized LUTs (CC BY-SA 4.0). Supports stable logical IDs, custom <code>.cube</code> / <code>.cube.gz</code> files, true 0–100% opacity, an on-demand Display sRGB / Cineon Log input-domain control, paper-base tint, print contrast, and matching tetrahedral interpolation in the preview and CPU export; paper LUTs automatically enter the Cineon fork before Tone Curves.
-- **Non-destructive manual dust and scratch repair**: Source-linear Heal / Clone spots and continuous scratch strokes with brush size, feather, opacity, Visualize Spots, threshold, and Clear All. Shortcuts are <kbd>Q</kbd>/<kbd>J</kbd> for mode, <kbd>[</kbd>/<kbd>]</kbd> for size (<kbd>Shift</kbd> for feather), <kbd>A</kbd> for spot visualization, and <kbd>Alt</kbd> to temporarily pick a clone source. Repairs apply consistently to preview, 16-bit export, and contact sheets.
+- **Paper and print-film emulation**: 23 bundled true 33³ `.cube.gz` LUTs grouped into color paper, cinema print, B&W multigrade paper, and creative looks: 17 print/cinema models built from official Datasheet spectra and H&D curves (GPL-3.0-only) + 6 RawTherapee Film Simulation Collection stylized LUTs (CC BY-SA 4.0). Supports stable logical IDs, custom <code>.cube</code> / <code>.cube.gz</code> files, true 0–100% opacity, an on-demand Display sRGB / Cineon Log input-domain control, paper-base tint, print contrast, and matching tetrahedral interpolation in the preview and CPU export; paper LUTs automatically enter the Cineon fork before Tone Curves.
+- **Non-destructive manual dust and scratch repair**: Source-linear Heal / Clone spots and continuous scratch strokes with brush size, feather, opacity, Visualize Spots, threshold, and Clear All. Shortcuts are <kbd>Q</kbd>/<kbd>J</kbd> for mode, <kbd>[</kbd>/<kbd>]</kbd> for size (<kbd>Shift</kbd> for feather), <kbd>A</kbd> for spot visualization, and <kbd>Alt</kbd> to pick a source point (with a sticky offset in Clone mode). Repairs apply consistently to preview, 16-bit export, and contact sheets.
 - **Complete output tools** for selected frames or a full roll: export currently decoded uninverted originals, 16/8-bit TIFF, 16-bit PNG, JPEG, linear 16-bit TIFF, linear DNG, and camera RAW DNG; virtual subframes receive stable numeric suffixes to avoid filename collisions, while camera RAW DNG does not support virtual subframes (use 16-bit TIFF or linear DNG); output color space, resizing, optional enlargement, sharpening, JPEG quality, naming presets with a custom template option, conflict policies, and optional roll metadata in EXIF.
 - **Contact sheet preview and export**, with strict layouts that include or omit film borders and per-frame high-quality rendering into JPEG or PNG, labeled with film stock, date, camera, and frame number; dust repairs are shared with 16-bit export.
 - **English/Chinese UI and light/dark themes**, with frontend styles bundled for offline use; full user manuals are maintained on the web docs hub and in [docs/handbook](docs/handbook).
@@ -297,7 +322,7 @@ Library and Develop show the current working roll; previous rolls remain under *
 1. Select a frame in **Library** and open **Develop**.
 2. On first edit, choose **Set Film Area → Auto Area**. Review the result, adjust corners, edges, the whole frame box, or aspect locks if needed, then choose **Save Area**.
 3. Use **Batch Apply** only when the scans share the same placement.
-4. Choose **Auto Invert**, then refine Density Limits, Printer Lights, the Tone Curve, Aesthetics, Detail, Color Balance, and LUT settings.
+4. Newly imported negatives stay uninverted until you choose **Auto Invert**. For positive/slide frames, skip inversion and use **Preprocess** (or **Preprocess Roll**) instead, then refine Density Limits, Printer Lights, the Tone Curve, Aesthetics, Detail, Color Balance, and LUT settings.
 5. Use **Sample Sprocket Hole** when perforations or borders affect the grade, and **Copy Settings / Paste Settings** for similar frames.
 
 #### 3. Export and archive
