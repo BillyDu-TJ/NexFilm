@@ -81,13 +81,13 @@ assert.match(
 );
 assert.match(
     measureFrameFilmBaseBody,
-    /let unmixed = unmix\.map\(\|matrix\| apply_negative_unmix_to_buffer\(proxy, matrix\)\);\s*let measured = unmixed\.as_ref\(\)\.unwrap_or\(proxy\);/,
-    'Film-base helper must unmix the target frame proxy before measuring it',
+    /estimate_film_base_f32_with_unmix\(\s*proxy,\s*&item\.geom,\s*unmix\.is_some\(\),\s*smart_auto_working_basis\(&item\.file_path\) == WorkingBasis::CameraNative,\s*\)/,
+    'Film-base helper must measure the raw target frame proxy inside item.geom, pass whether density unmix is active, and preserve the CameraNative channel clamp',
 );
-assert.match(
-    measureFrameFilmBaseBody,
-    /estimate_film_base_f32_with_unmix\(\s*measured,\s*&item\.geom,\s*unmix\.is_some\(\),\s*smart_auto_working_basis\(&item\.file_path\) == WorkingBasis::CameraNative,\s*\)/,
-    'Film-base helper must measure the target frame proxy inside item.geom, pass whether unmix was applied, and preserve the CameraNative channel clamp',
+assert.doesNotMatch(
+    commandSource,
+    /balance_collapsed_green_shadow_floor|apply_negative_unmix_to_buffer/,
+    'Density-domain unmixing must not restore the transmission-domain clone or green shadow-floor hacks',
 );
 assert.match(
     commandSource,
@@ -326,14 +326,24 @@ function negativeNormalized(transmission, config, exposureOffsets) {
     let density = transmission.map((sample, channel) =>
         -Math.log10(Math.max(sample, 1e-6)) - (Number(baseDensity[channel]) || 0)
     );
+    if (!config.isLegacy && config.negativeUnmix) {
+        density = multiplyColumnMajorMatrix3(config.negativeUnmix, density);
+    }
     if (config.isLegacy) {
         const masterExposure = Number(config.masterExposure) || 0;
         density = applyStatusMToPrintingDensity(density).map(value => value + masterExposure);
     }
-    return density.map((value, channel) =>
+    let normalized = density.map((value, channel) =>
         (value + exposureOffsets[channel] - config.dMin[channel])
         / (config.dMax[channel] - config.dMin[channel])
     );
+    if (!config.isLegacy && config.unmixMidtoneGamma) {
+        normalized = normalized.map((value, channel) => value <= 0
+            ? 0
+            : Math.pow(Math.max(value, 1e-7), config.unmixMidtoneGamma[channel])
+        );
+    }
+    return normalized;
 }
 
 function transmissionForNegativeNormalized(normalized, config) {
@@ -958,8 +968,14 @@ assert.match(
     'the preview canvas must pin a dark background behind the alpha-capable context',
 );
 
-// v1.3 Phase 3: proxy metadata for SourceNative display and pre-log negative
-// unmixing, plus the matching WebGL and eyedropper guards.
+// v1.3 Phase 3: proxy metadata for SourceNative display, optical-density
+// negative unmixing and bounded midtone H-D gamma, plus the matching WebGL
+// and eyedropper guards.
+assert.match(
+    mainSource,
+    /const IDENTITY_VEC3 = new Float32Array\(\[1, 1, 1\]\);/,
+    'the identity gamma vector must be available for proxy defaults and resets',
+);
 assert.match(
     mainSource,
     /const IDENTITY_MAT3 = new Float32Array\(\[1, 0, 0, 0, 1, 0, 0, 0, 1\]\);/,
@@ -967,8 +983,20 @@ assert.match(
 );
 assert.match(mainSource, /let currentNegativeUnmix = IDENTITY_MAT3;/);
 assert.match(mainSource, /let currentHasNegativeUnmix = false;/);
+assert.match(mainSource, /let currentUnmixMidtoneGamma = IDENTITY_VEC3;/);
 assert.match(mainSource, /let u_negative_unmix_loc;/);
 assert.match(mainSource, /let u_has_negative_unmix_loc;/);
+assert.match(mainSource, /let u_unmix_midtone_gamma_loc;/);
+assert.match(
+    mainSource,
+    /function syncNegativeUnmixFromReport\(report\) \{/,
+    'Auto Invert must synchronize negative unmix metadata from the analysis report',
+);
+assert.match(
+    doAutoColorBody,
+    /if \(limits\.pipeline_state\) \{\s*syncNegativeUnmixFromReport\(limits\.pipeline_state\);/,
+    'doAutoColor must synchronize the reported unmix metadata before rendering',
+);
 
 const proxyHeaderParse = mainSource.match(
     /let headerLength = dataView\.byteLength >= 28 \? 28 : 24;[\s\S]*?const pixels = new Uint16Array\(arrayBuffer, byteOffset \+ headerLength, width \* height \* 4\);/
@@ -976,6 +1004,7 @@ const proxyHeaderParse = mainSource.match(
 assert.ok(proxyHeaderParse.length > 500, 'the proxy header parser was not found');
 assert.match(proxyHeaderParse, /let negativeUnmix = IDENTITY_MAT3;/);
 assert.match(proxyHeaderParse, /let hasNegativeUnmix = false;/);
+assert.match(proxyHeaderParse, /let unmixMidtoneGamma = IDENTITY_VEC3;/);
 assert.match(
     proxyHeaderParse,
     /if \(\(flags & 8\) !== 0 && dataView\.byteLength >= headerLength \+ 36\) \{/
@@ -988,10 +1017,23 @@ assert.match(
     proxyHeaderParse,
     /if \(\(flags & 32\) !== 0 && dataView\.byteLength >= headerLength \+ 36\) \{/
 );
+assert.match(
+    proxyHeaderParse,
+    /if \(\(flags & 64\) !== 0 && dataView\.byteLength >= headerLength \+ 12\) \{/
+);
+assert.ok(
+    proxyHeaderParse.indexOf('(flags & 32)') < proxyHeaderParse.indexOf('(flags & 64)'),
+    'flag 64 must be read after the optional density unmix matrix',
+);
 assert.equal(
     (proxyHeaderParse.match(/headerLength \+= 36;/g) || []).length,
     3,
     'each optional proxy matrix header must append exactly 36 bytes',
+);
+assert.match(
+    proxyHeaderParse,
+    /headerLength \+= 12;/,
+    'flag 64 must append exactly 12 bytes',
 );
 const sourceNativeHeaderBranch = proxyHeaderParse.match(
     /else if \(\(flags & 16\) !== 0[\s\S]*?(?=\n        \}\n        if \(\(flags & 32\))/
@@ -1031,21 +1073,41 @@ assert.match(
 );
 assert.match(negativeUnmixHeaderBranch, /hasNegativeUnmix = true;/);
 assert.match(negativeUnmixHeaderBranch, /headerLength \+= 36;/);
+const midtoneGammaHeaderBranch = proxyHeaderParse.match(
+    /if \(\(flags & 64\) !== 0[\s\S]*?headerLength \+= 12;/
+)?.[0] || '';
+assert.ok(
+    midtoneGammaHeaderBranch.length > 100,
+    'the midtone gamma proxy header branch was not found',
+);
+assert.match(midtoneGammaHeaderBranch, /dataView\.getFloat32\(headerLength \+ index \* 4, true\)/);
+assert.match(
+    midtoneGammaHeaderBranch,
+    /gammaValues\.every\(value => Number\.isFinite\(value\) && value >= 0\.50 && value <= 1\.75\)/,
+    'flag 64 must validate the bounded midtone gamma before accepting it',
+);
+assert.match(
+    midtoneGammaHeaderBranch,
+    /if \(hasNegativeUnmix/,
+    'flag 64 must require an accepted density unmix matrix',
+);
+assert.match(midtoneGammaHeaderBranch, /unmixMidtoneGamma = new Float32Array\(gammaValues\);/);
 assert.match(
     mainSource,
-    /currentPositiveToDisplay = positiveToDisplay;[\s\S]{0,120}?currentCameraNativeDisplay = cameraNativeDisplay;[\s\S]{0,120}?currentNegativeUnmix = negativeUnmix;[\s\S]{0,120}?currentHasNegativeUnmix = hasNegativeUnmix;/,
-    'proxy matrices must commit atomically with the texture metadata',
+    /currentPositiveToDisplay = positiveToDisplay;[\s\S]{0,120}?currentCameraNativeDisplay = cameraNativeDisplay;[\s\S]{0,120}?currentNegativeUnmix = negativeUnmix;[\s\S]{0,120}?currentHasNegativeUnmix = hasNegativeUnmix;[\s\S]{0,120}?currentUnmixMidtoneGamma = unmixMidtoneGamma;/,
+    'proxy matrices and midtone gamma must commit atomically with the texture metadata',
 );
 const resetWebGLRefsBody = mainSource.match(
     /function resetWebGLObjectReferences\([\s\S]*?\n\}/
 )?.[0] || '';
 assert.match(
     resetWebGLRefsBody,
-    /if \(clearProxyData\) \{\s*proxyPixels = null;[\s\S]{0,120}?currentNegativeUnmix = IDENTITY_MAT3;[\s\S]{0,80}?currentHasNegativeUnmix = false;/,
-    'clearing proxy data must reset the negative unmix matrix',
+    /if \(clearProxyData\) \{\s*proxyPixels = null;[\s\S]{0,120}?currentNegativeUnmix = IDENTITY_MAT3;[\s\S]{0,80}?currentHasNegativeUnmix = false;[\s\S]{0,80}?currentUnmixMidtoneGamma = IDENTITY_VEC3;/,
+    'clearing proxy data must reset the negative unmix matrix and midtone gamma',
 );
 assert.match(selectImageReset, /currentNegativeUnmix = IDENTITY_MAT3;/);
 assert.match(selectImageReset, /currentHasNegativeUnmix = false;/);
+assert.match(selectImageReset, /currentUnmixMidtoneGamma = IDENTITY_VEC3;/);
 
 const fragmentShaderSource = mainSource.match(
     /const fsSource = `([\s\S]*?)`;\n/
@@ -1053,15 +1115,45 @@ const fragmentShaderSource = mainSource.match(
 assert.ok(fragmentShaderSource.length > 1000, 'the WebGL fragment shader was not found');
 assert.match(fragmentShaderSource, /uniform mat3 u_negative_unmix;/);
 assert.match(fragmentShaderSource, /uniform int u_has_negative_unmix;/);
+assert.match(fragmentShaderSource, /uniform vec3 u_unmix_midtone_gamma;/);
+assert.doesNotMatch(
+    fragmentShaderSource,
+    /vec3 neg_rgb/,
+    'negative unmixing must not run before the logarithm',
+);
 assert.match(
     fragmentShaderSource,
-    /if \(u_film_polarity != 0\) \{[\s\S]*?\} else \{\s*vec3 neg_rgb = raw_rgb;\s*if \(u_has_negative_unmix != 0 && u_legacy_pipeline == 0 && u_capture_corrected_pipeline == 0 && u_camera_native_display == 0 && u_mode == 0\) \{\s*neg_rgb = max\(u_negative_unmix \* raw_rgb, vec3\(epsilon\)\);\s*\}\s*float t_r = u_capture_corrected_pipeline != 0 \? neg_rgb\.r : max\(neg_rgb\.r, epsilon\);\s*float t_g = u_capture_corrected_pipeline != 0 \? neg_rgb\.g : max\(neg_rgb\.g, epsilon\);\s*float t_b = u_capture_corrected_pipeline != 0 \? neg_rgb\.b : max\(neg_rgb\.b, epsilon\);/,
-    'negative unmixing must run only in the modern colour-negative branch before -log10',
+    /float t_r = u_capture_corrected_pipeline != 0 \? raw_rgb\.r : max\(raw_rgb\.r, epsilon\);\s*float t_g = u_capture_corrected_pipeline != 0 \? raw_rgb\.g : max\(raw_rgb\.g, epsilon\);\s*float t_b = u_capture_corrected_pipeline != 0 \? raw_rgb\.b : max\(raw_rgb\.b, epsilon\);/,
+    'negative densities must be computed directly from the raw transmission sample',
+);
+assert.match(
+    fragmentShaderSource,
+    /\} else if \(u_has_negative_unmix != 0 && u_capture_corrected_pipeline == 0 && u_camera_native_display == 0\) \{\s*density = u_negative_unmix \* delta;\s*\} else \{\s*density = delta;/,
+    'optical-density negative unmixing must apply the matrix to delta after -log10',
+);
+assert.doesNotMatch(
+    mainSource,
+    /u_negative_unmix\s*\*\s*raw_rgb/,
+    'negative unmixing must not be applied in the pre-log transmission domain',
+);
+assert.match(
+    fragmentShaderSource,
+    /if \(u_has_negative_unmix != 0 && u_legacy_pipeline == 0 && u_capture_corrected_pipeline == 0 && u_camera_native_display == 0 && u_mode == 0\) \{\s*vec3 safe_gamma = clamp\(u_unmix_midtone_gamma, vec3\(0\.50\), vec3\(1\.75\)\);\s*norm = mix\(vec3\(0\.0\), pow\(max\(norm, vec3\(1e-7\)\), safe_gamma\), greaterThan\(norm, vec3\(0\.0\)\)\);\s*\}/,
+    'the shader must apply bounded midtone gamma only to active modern colour-negative unmixing',
 );
 assert.doesNotMatch(
     stagingBranch,
     /u_negative_unmix/,
     'the staging negative view must never apply negative unmixing',
+);
+assert.doesNotMatch(
+    stagingBranch,
+    /u_unmix_midtone_gamma/,
+    'the staging negative view must never apply midtone gamma',
+);
+assert.match(
+    mainSource,
+    /u_unmix_midtone_gamma_loc = gl\.getUniformLocation\(shaderProgram, "u_unmix_midtone_gamma"\);/,
 );
 assert.match(
     mainSource,
@@ -1069,9 +1161,19 @@ assert.match(
     'negative unmixing must be gated off for CameraNative, positives, and B&W',
 );
 assert.match(
+    mainSource,
+    /baseUniform3fv\(u_unmix_midtone_gamma_loc, currentUnmixMidtoneGamma\);/,
+    'the renderer must upload the active midtone gamma with the negative unmix state',
+);
+assert.match(
     wbHandler,
     /negativeUnmix:\s*\(!isLegacy && !isCaptureCorrected && !currentCameraNativeDisplay && currentFilmPolarity !== 'positive' && currentHasNegativeUnmix\)\s*\? currentNegativeUnmix : null/,
     'the white-balance eyedropper must use the active negative unmix matrix',
+);
+assert.match(
+    wbHandler,
+    /unmixMidtoneGamma:\s*\(!isLegacy && !isCaptureCorrected && !currentCameraNativeDisplay && currentFilmPolarity !== 'positive' && currentHasNegativeUnmix\)\s*\? currentUnmixMidtoneGamma : null/,
+    'the white-balance eyedropper must use the active bounded midtone gamma',
 );
 
 const autoColorDMinIndex = doAutoColorBody.indexOf('currentDMin = batchState.dmin;');
@@ -1092,44 +1194,76 @@ const negativeUnmixConfig = {
     baseDensity: [0.08, 0.10, 0.06],
 };
 const negativeUnmixColumnMajor = [
-    1.00, 0.25, 0.12,
-    0.00, 0.75, 0.08,
-    0.00, 0.00, 0.80,
+    1.00, 0.16, 0.22,
+    0.00, 1.00, 0.00,
+    0.00, 0.00, 1.00,
 ];
+const unmixMidtoneGamma = [0.95, 1.28, 0.72];
 const negativeUnmixInput = [0.52, 0.34, 0.21];
-const negativeUnmixTransmission = multiplyColumnMajorMatrix3(
-    negativeUnmixColumnMajor,
-    negativeUnmixInput
-).map(value => Math.max(value, 1e-6));
 const negativeUnmixOffsets = solveWhiteBalanceExposureOffsets({
     transmission: negativeUnmixInput,
     baseDensity: negativeUnmixConfig.baseDensity,
     dMin: negativeUnmixConfig.dMin,
     dMax: negativeUnmixConfig.dMax,
     negativeUnmix: negativeUnmixColumnMajor,
+    unmixMidtoneGamma,
 });
-assert.ok(Array.isArray(negativeUnmixOffsets), 'negative unmix white-balance solve failed');
+assert.ok(Array.isArray(negativeUnmixOffsets), 'density unmix and midtone gamma white-balance solve failed');
+assert.ok(
+    negativeUnmixOffsets.every(value => Number.isFinite(value) && Math.abs(value) <= 0.5 + 1e-12),
+    `density unmix offsets must stay bounded: ${negativeUnmixOffsets}`,
+);
 const negativeUnmixRendered = negativeNormalized(
-    negativeUnmixTransmission,
-    negativeUnmixConfig,
+    negativeUnmixInput,
+    {
+        ...negativeUnmixConfig,
+        negativeUnmix: negativeUnmixColumnMajor,
+        unmixMidtoneGamma,
+    },
     negativeUnmixOffsets
 );
 assert.ok(
     valueRange(negativeUnmixRendered) < 1e-6,
-    `unmix -> -log10 -> norm stayed split: ${negativeUnmixRendered}`,
+    `delta -> C*delta -> offsets -> norm -> pow(gamma) stayed split: ${negativeUnmixRendered}`,
 );
-const directUnmixedOffsets = solveWhiteBalanceExposureOffsets({
-    transmission: negativeUnmixTransmission,
+const matrixOnlyOffsets = solveWhiteBalanceExposureOffsets({
+    transmission: negativeUnmixInput,
     baseDensity: negativeUnmixConfig.baseDensity,
     dMin: negativeUnmixConfig.dMin,
     dMax: negativeUnmixConfig.dMax,
+    negativeUnmix: negativeUnmixColumnMajor,
 });
-negativeUnmixOffsets.forEach((value, channel) => assertClose(
-    value,
-    directUnmixedOffsets[channel],
-    1e-12,
-    `negative unmix channel ${channel} drifted from pre-unmixed transmission`,
-));
+assert.ok(Array.isArray(matrixOnlyOffsets), 'density unmix-only white-balance solve failed');
+const matrixOnlyRendered = negativeNormalized(
+    negativeUnmixInput,
+    {
+        ...negativeUnmixConfig,
+        negativeUnmix: negativeUnmixColumnMajor,
+    },
+    matrixOnlyOffsets
+);
+assert.ok(
+    valueRange(matrixOnlyRendered) < 1e-6,
+    `density delta -> C*delta -> offsets -> norm stayed split: ${matrixOnlyRendered}`,
+);
+assert.notDeepEqual(
+    negativeUnmixOffsets,
+    matrixOnlyOffsets,
+    'the nonzero midtone gamma fixture must change the solved offsets',
+);
+const identityGammaOffsets = solveWhiteBalanceExposureOffsets({
+    transmission: negativeUnmixInput,
+    baseDensity: negativeUnmixConfig.baseDensity,
+    dMin: negativeUnmixConfig.dMin,
+    dMax: negativeUnmixConfig.dMax,
+    negativeUnmix: negativeUnmixColumnMajor,
+    unmixMidtoneGamma: [1, 1, 1],
+});
+assert.deepEqual(
+    identityGammaOffsets,
+    matrixOnlyOffsets,
+    'an identity midtone gamma must preserve the linear density solve bit for bit',
+);
 const negativeUnmixIgnoredRendered = negativeNormalized(
     negativeUnmixInput,
     negativeUnmixConfig,
@@ -1137,7 +1271,48 @@ const negativeUnmixIgnoredRendered = negativeNormalized(
 );
 assert.ok(
     valueRange(negativeUnmixIgnoredRendered) > 1e-4,
-    'the negative unmix fixture must distinguish applying the matrix from ignoring it',
+    'the fixture must distinguish applying the density matrix and gamma from ignoring them',
+);
+const negativeUnmixIgnoredGammaRendered = negativeNormalized(
+    negativeUnmixInput,
+    {
+        ...negativeUnmixConfig,
+        negativeUnmix: negativeUnmixColumnMajor,
+    },
+    negativeUnmixOffsets
+);
+assert.ok(
+    valueRange(negativeUnmixIgnoredGammaRendered) > 1e-4,
+    'the fixture must distinguish applying midtone gamma from the linear solve',
+);
+const linearOffsetsWithoutUnmix = solveWhiteBalanceExposureOffsets({
+    transmission: negativeUnmixInput,
+    baseDensity: negativeUnmixConfig.baseDensity,
+    dMin: negativeUnmixConfig.dMin,
+    dMax: negativeUnmixConfig.dMax,
+});
+assert.deepEqual(
+    solveWhiteBalanceExposureOffsets({
+        transmission: negativeUnmixInput,
+        baseDensity: negativeUnmixConfig.baseDensity,
+        dMin: negativeUnmixConfig.dMin,
+        dMax: negativeUnmixConfig.dMax,
+        unmixMidtoneGamma,
+    }),
+    linearOffsetsWithoutUnmix,
+    'midtone gamma without a valid density unmix matrix must be ignored bit for bit',
+);
+assert.deepEqual(
+    solveWhiteBalanceExposureOffsets({
+        transmission: negativeUnmixInput,
+        baseDensity: negativeUnmixConfig.baseDensity,
+        dMin: negativeUnmixConfig.dMin,
+        dMax: negativeUnmixConfig.dMax,
+        negativeUnmix: negativeUnmixColumnMajor,
+        unmixMidtoneGamma: [0.40, 1.20, 0.70],
+    }),
+    matrixOnlyOffsets,
+    'out-of-range midtone gamma must fall back to the linear density solve bit for bit',
 );
 
 const positiveIgnoredUnmix = solveWhiteBalanceExposureOffsets({
@@ -1146,11 +1321,12 @@ const positiveIgnoredUnmix = solveWhiteBalanceExposureOffsets({
     dMax: positivePlainConfig.dMax,
     isPositive: true,
     negativeUnmix: negativeUnmixColumnMajor,
+    unmixMidtoneGamma,
 });
 assert.deepEqual(
     positiveIgnoredUnmix,
     positivePlainOffsets,
-    'isPositive must ignore negativeUnmix bit for bit',
+    'isPositive must ignore negativeUnmix and unmixMidtoneGamma bit for bit',
 );
 const legacyIgnoredUnmix = solveWhiteBalanceExposureOffsets({
     transmission: legacyTransmission,
@@ -1160,11 +1336,12 @@ const legacyIgnoredUnmix = solveWhiteBalanceExposureOffsets({
     isLegacy: true,
     masterExposure: legacyNegativeConfig.masterExposure,
     negativeUnmix: negativeUnmixColumnMajor,
+    unmixMidtoneGamma,
 });
 assert.deepEqual(
     legacyIgnoredUnmix,
     legacyOffsets,
-    'isLegacy must ignore negativeUnmix bit for bit',
+    'isLegacy must ignore negativeUnmix and unmixMidtoneGamma bit for bit',
 );
 
 console.log('Density-domain white balance contract verified.');
