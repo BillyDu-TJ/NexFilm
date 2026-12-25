@@ -223,6 +223,32 @@ window.__TAURI__ = {
 
 const probe = `<script>
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const waitFor = async (predicate, attempts = 100) => {
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+        if (predicate()) return true;
+        await wait(50);
+    }
+    return Boolean(predicate());
+};
+const syncScopeReadback = async () => {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+        if (!histogramReadbackReady) {
+            renderWebGL({ skipInstantThumbnail: true });
+        }
+        if (histogramReadbackReady) updateDataViz(histogramPixels);
+        if (lastPixels && lastPixels.length) return true;
+        await wait(50);
+    }
+    return Boolean(lastPixels && lastPixels.length);
+};
+const countNonZeroPixels = () => {
+    if (!lastPixels || !lastPixels.length) return 0;
+    let nonZero = 0;
+    for (let index = 0; index < lastPixels.length; index += 4) {
+        if (lastPixels[index] || lastPixels[index + 1] || lastPixels[index + 2]) nonZero += 1;
+    }
+    return nonZero;
+};
 setTimeout(() => {
     const results = window.__probeResults || (window.__probeResults = {});
     results.errors = window.__uiErrors || [];
@@ -313,7 +339,8 @@ setTimeout(async () => {
     try {
         switchView('develop');
         await selectImage('a-1');
-        await wait(400);
+        await waitFor(() => activeProxyIsFull && Boolean(currentProxyDomain));
+        await wait(100);
         results.proxyFull = activeProxyIsFull;
         results.glFailures = [];
         if (gl) {
@@ -336,6 +363,7 @@ setTimeout(async () => {
         invalidateCurveLut();
         requestRender();
         await wait(250);
+        await syncScopeReadback();
 
         // The Detail controls have to be on for the chain to run at all.
         sliders.sharpeningAmount.el.value = '60';
@@ -345,13 +373,8 @@ setTimeout(async () => {
         sliders.dehaze.el.value = '15';
         requestRender();
         await wait(250);
-        results.histogramBefore = (() => {
-            let nonZero = 0;
-            for (let index = 0; index < lastPixels.length; index += 4) {
-                if (lastPixels[index] || lastPixels[index + 1] || lastPixels[index + 2]) nonZero += 1;
-            }
-            return nonZero;
-        })();
+        await syncScopeReadback();
+        results.histogramBefore = countNonZeroPixels();
 
         const rect = toneCurveCanvas.getBoundingClientRect();
         const fire = (type, x, y) => toneCurveCanvas.dispatchEvent(new PointerEvent(type, {
@@ -1056,16 +1079,11 @@ setTimeout(async () => {
         lastHistogramReadAt = 0;
         renderFrame();
         await wait(50);
+        await syncScopeReadback();
 
         gl.drawArrays = originalDrawArrays;
 
-        results.histogramAfter = (() => {
-            let nonZero = 0;
-            for (let index = 0; index < lastPixels.length; index += 4) {
-                if (lastPixels[index] || lastPixels[index + 1] || lastPixels[index + 2]) nonZero += 1;
-            }
-            return nonZero;
-        })();
+        results.histogramAfter = countNonZeroPixels();
         results.glErrorAfter = gl ? gl.getError() : null;
     } catch (error) {
         results.previewError = String(error) + ' :: ' + (error.stack || '').split('\\n')[1];
