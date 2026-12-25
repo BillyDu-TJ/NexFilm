@@ -31,7 +31,10 @@ const {
     validateContactSheetFilename,
     contactSheetExtension,
 } = window.NexFilmContactSheet;
-const { getNeutralExposureOffsets } = window.NexFilmDensity;
+const {
+    getNeutralExposureOffsets,
+    solveWhiteBalanceExposureOffsets,
+} = window.NexFilmDensity;
 const {
     getHistogramScale,
     getHistogramY,
@@ -1728,6 +1731,9 @@ function resetWorkingLibrary() {
     currentInversionEnabled = false;
     activeFrameKeepsRollAnchorNegative = false;
     proxyPixels = null;
+    currentNegativeUnmix = IDENTITY_MAT3;
+    currentHasNegativeUnmix = false;
+    currentUnmixMidtoneGamma = IDENTITY_VEC3;
     proxyWidth = 0;
     proxyHeight = 0;
     currentRollViewId = null;
@@ -2414,6 +2420,9 @@ async function requestImageDeletion(ids) {
             activeProxyIsFull = false;
             hasProcessedActiveImage = false;
             proxyPixels = null;
+            currentNegativeUnmix = IDENTITY_MAT3;
+            currentHasNegativeUnmix = false;
+            currentUnmixMidtoneGamma = IDENTITY_VEC3;
             proxyWidth = 0;
             proxyHeight = 0;
             if (removedIds.has(missingFileId)) missingFileId = null;
@@ -4291,6 +4300,9 @@ let u_has_curve_loc;
 let u_alpha_guard_loc;
 let u_positive_to_display_loc;
 let u_camera_native_display_loc;
+let u_negative_unmix_loc;
+let u_has_negative_unmix_loc;
+let u_unmix_midtone_gamma_loc;
 // 1x1 textures that keep every sampler of the base program bound to a texture
 // of the right type. WebGL raises INVALID_OPERATION on a draw when a sampler3D
 // finds a 2D texture on its unit (or the reverse), even if the branch that
@@ -4308,6 +4320,8 @@ function baseColorFromDensity(density) {
         base_b: channel(density?.[2] || 0),
     };
 }
+const IDENTITY_VEC3 = new Float32Array([1, 1, 1]);
+const IDENTITY_MAT3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 // Standard ROMM RGB (D50) to linear sRGB (D65), including Bradford chromatic
 // adaptation, column-major as uniformMatrix3fv expects. It is the display
 // matrix of every ProPhoto-estimate proxy.
@@ -4319,6 +4333,9 @@ const PROPHOTO_TO_LINEAR_SRGB = new Float32Array([
 // The loaded proxy's positive -> linear sRGB matrix (column-major).
 let currentPositiveToDisplay = PROPHOTO_TO_LINEAR_SRGB;
 let currentCameraNativeDisplay = false;
+let currentNegativeUnmix = IDENTITY_MAT3;
+let currentHasNegativeUnmix = false;
+let currentUnmixMidtoneGamma = IDENTITY_VEC3;
 let proxyHasAnalyzedBase = false;
 let currentPipelineState = { contract: 'legacy_v1', density_anchors: {} };
 let currentPipelineContract = 'legacy_v1';
@@ -4534,6 +4551,19 @@ function updatePolarityUI() {
         needsPrimaryAction,
     );
     updateAutoInvertAvailability();
+    updateWbEyedropperAvailability();
+}
+
+function updateWbEyedropperAvailability() {
+    if (typeof btnWbEyedropper === 'undefined' || !btnWbEyedropper) return;
+    const unavailable = !activeId
+        || currentFilmMode === 'BW'
+        || (currentFilmPolarity !== 'positive'
+            && !(currentInversionEnabled && proxyHasAnalyzedBase));
+    btnWbEyedropper.disabled = unavailable;
+    if (unavailable && isEyedropperActive) {
+        setEyedropperActive(false);
+    }
 }
 // Base analysis belongs to an image, not to the currently displayed buffer.
 // Keep it while a proxy is reloaded after Auto Invert.
@@ -4662,6 +4692,11 @@ function initWebGL({ quiet = false } = {}) {
     // Flag 8 in the proxy header: the positive carries a camera-native
     // display matrix and uses the hue-preserving highlight shoulder.
     uniform int u_camera_native_display;
+    // Flag 32 in the proxy header: optical-density dye unmixing.
+    uniform mat3 u_negative_unmix;
+    uniform int u_has_negative_unmix;
+    // Flag 64 in the proxy header: bounded per-channel midtone H-D power alignment.
+    uniform vec3 u_unmix_midtone_gamma;
 
     const mat3 STATUS_M = mat3(
         1.0197, -0.0052, 0.0131,
@@ -4875,6 +4910,22 @@ function initWebGL({ quiet = false } = {}) {
         float excess = maximum - knee;
         float compressed = knee + (span * excess) / (span + excess);
         return rgb * (compressed / maximum);
+    }
+
+    vec3 rolloffProPhotoDisplay(vec3 rgb) {
+        float min_c = min(rgb.r, min(rgb.g, rgb.b));
+        if (min_c < 0.0) {
+            float y = max(getLuma(rgb), 0.0);
+            float denom = y - min_c;
+            if (denom > 1e-6) {
+                float t = clamp(y / denom, 0.0, 1.0);
+                rgb = vec3(y) + (rgb - vec3(y)) * t;
+            } else {
+                rgb = vec3(y);
+            }
+        }
+        rgb = max(rgb, vec3(0.0));
+        return rolloffHighlights(rgb, 0.88, 1.0);
     }
 
     float applyCameraDisplayGammaChannel(float value, float inv_gamma) {
@@ -5264,7 +5315,13 @@ function initWebGL({ quiet = false } = {}) {
 
             if (u_mode == 0) {
                 vec3 delta = density - u_base_density;
-                density = u_legacy_pipeline != 0 ? STATUS_M * delta : delta;
+                if (u_legacy_pipeline != 0) {
+                    density = STATUS_M * delta;
+                } else if (u_has_negative_unmix != 0 && u_capture_corrected_pipeline == 0 && u_camera_native_display == 0) {
+                    density = u_negative_unmix * delta;
+                } else {
+                    density = delta;
+                }
             } else {
                 density = density - u_base_density;
                 float gray = getLuma(density);
@@ -5286,10 +5343,15 @@ function initWebGL({ quiet = false } = {}) {
             // positive ramps upward from D-min (clear film base) to D-max (fully
             // exposed leader). Roll anchors only choose the endpoints.
             norm = mix(vec3(0.0), (density - effective_dmin) / safe_range, valid_range);
+            if (u_has_negative_unmix != 0 && u_legacy_pipeline == 0 && u_capture_corrected_pipeline == 0 && u_camera_native_display == 0 && u_mode == 0) {
+                vec3 safe_gamma = clamp(u_unmix_midtone_gamma, vec3(0.50), vec3(1.75));
+                norm = mix(vec3(0.0), pow(max(norm, vec3(1e-7)), safe_gamma), greaterThan(norm, vec3(0.0)));
+            }
         }
         
         bool modernPipeline = u_legacy_pipeline == 0 && u_capture_corrected_pipeline == 0;
         bool cameraNativeDisplay = modernPipeline && u_mode == 0 && u_camera_native_display != 0;
+        bool proPhotoNegativeDisplay = modernPipeline && u_film_polarity == 0 && u_mode == 0 && !cameraNativeDisplay;
         vec3 work = modernPipeline ? max(norm, 0.0) : clamp(norm, 0.0, 1.0);
         if (u_film_polarity != 0) {
             if (modernPipeline && u_mode == 0) {
@@ -5319,7 +5381,9 @@ function initWebGL({ quiet = false } = {}) {
         float safe_gamma = max(u_gamma, 1e-6);
         vec3 display_linear = cameraNativeDisplay
             ? rolloffHighlights(work, 0.85, 0.990)
-            : clamp(work, 0.0, 1.0);
+            : proPhotoNegativeDisplay
+                ? rolloffProPhotoDisplay(work)
+                : clamp(work, 0.0, 1.0);
         bool hasPrintLut = u_has_lut == 1 && u_lut_stage == 1;
         vec3 base_display = u_film_polarity != 0
             ? linearSrgbToDisplay(pow(display_linear, vec3(1.0 / safe_gamma)))
@@ -5544,6 +5608,9 @@ function initWebGL({ quiet = false } = {}) {
     u_alpha_guard_loc = gl.getUniformLocation(shaderProgram, "u_alpha_guard");
     u_positive_to_display_loc = gl.getUniformLocation(shaderProgram, "u_positive_to_display");
     u_camera_native_display_loc = gl.getUniformLocation(shaderProgram, "u_camera_native_display");
+    u_negative_unmix_loc = gl.getUniformLocation(shaderProgram, "u_negative_unmix");
+    u_has_negative_unmix_loc = gl.getUniformLocation(shaderProgram, "u_has_negative_unmix");
+    u_unmix_midtone_gamma_loc = gl.getUniformLocation(shaderProgram, "u_unmix_midtone_gamma");
     
     gl.getExtension("OES_texture_float_linear");
     probePreviewTextureSupport();
@@ -7596,6 +7663,12 @@ function applyDevelopUniforms({
         u_camera_native_display_loc,
         currentCameraNativeDisplay && mode === 0 ? 1 : 0
     );
+    baseUniformMatrix3fv(u_negative_unmix_loc, false, currentNegativeUnmix);
+    baseUniform1i(
+        u_has_negative_unmix_loc,
+        currentHasNegativeUnmix && !currentCameraNativeDisplay && currentFilmPolarity !== 'positive' && mode === 0 ? 1 : 0
+    );
+    baseUniform3fv(u_unmix_midtone_gamma_loc, currentUnmixMidtoneGamma);
     baseUniform4f(u_crop_loc, cropRect.x, cropRect.y, cropRect.width, cropRect.height);
     
     const geometryUv = NexFilmGeometry.createInverseGeometryMatrix(
@@ -8324,8 +8397,14 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
         let headerLength = dataView.byteLength >= 28 ? 28 : 24;
         let positiveToDisplay = PROPHOTO_TO_LINEAR_SRGB;
         let cameraNativeDisplay = false;
-        if ((flags & 8) !== 0 && dataView.byteLength >= 64) {
-            const rowMajor = Array.from({ length: 9 }, (_, index) => dataView.getFloat32(28 + index * 4, true));
+        let negativeUnmix = IDENTITY_MAT3;
+        let hasNegativeUnmix = false;
+        let unmixMidtoneGamma = IDENTITY_VEC3;
+        if ((flags & 8) !== 0 && dataView.byteLength >= headerLength + 36) {
+            const rowMajor = Array.from(
+                { length: 9 },
+                (_, index) => dataView.getFloat32(28 + index * 4, true)
+            );
             if (rowMajor.every(Number.isFinite)) {
                 positiveToDisplay = new Float32Array([
                     rowMajor[0], rowMajor[3], rowMajor[6],
@@ -8334,7 +8413,49 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
                 ]);
                 cameraNativeDisplay = true;
             }
-            headerLength = 64;
+            headerLength += 36;
+        } else if ((flags & 16) !== 0 && dataView.byteLength >= headerLength + 36) {
+            // Flag 16: SourceNative display matrix (including Identity).
+            const rowMajor = Array.from(
+                { length: 9 },
+                (_, index) => dataView.getFloat32(28 + index * 4, true)
+            );
+            if (rowMajor.every(Number.isFinite)) {
+                positiveToDisplay = new Float32Array([
+                    rowMajor[0], rowMajor[3], rowMajor[6],
+                    rowMajor[1], rowMajor[4], rowMajor[7],
+                    rowMajor[2], rowMajor[5], rowMajor[8]
+                ]);
+            }
+            cameraNativeDisplay = false;
+            headerLength += 36;
+        }
+        if ((flags & 32) !== 0 && dataView.byteLength >= headerLength + 36) {
+            // Flag 32: optical-density dye unmixing matrix.
+            const rowMajor = Array.from(
+                { length: 9 },
+                (_, index) => dataView.getFloat32(headerLength + index * 4, true)
+            );
+            if (rowMajor.every(Number.isFinite)) {
+                negativeUnmix = new Float32Array([
+                    rowMajor[0], rowMajor[3], rowMajor[6],
+                    rowMajor[1], rowMajor[4], rowMajor[7],
+                    rowMajor[2], rowMajor[5], rowMajor[8]
+                ]);
+                hasNegativeUnmix = true;
+            }
+            headerLength += 36;
+        }
+        if ((flags & 64) !== 0 && dataView.byteLength >= headerLength + 12) {
+            // Flag 64: bounded per-channel midtone H-D gamma for unmixed abnormal negatives.
+            const gammaValues = [0, 1, 2].map(index =>
+                dataView.getFloat32(headerLength + index * 4, true)
+            );
+            if (hasNegativeUnmix
+                && gammaValues.every(value => Number.isFinite(value) && value >= 0.50 && value <= 1.75)) {
+                unmixMidtoneGamma = new Float32Array(gammaValues);
+            }
+            headerLength += 12;
         }
         const pixels = new Uint16Array(arrayBuffer, byteOffset + headerLength, width * height * 4);
         const wasShowingAnalyzedPositive = currentFilmPolarity === 'positive'
@@ -8365,6 +8486,9 @@ async function loadProxyImage(token = null, loadedGeom = current_geom, options =
         tex = nextTexture;
         currentPositiveToDisplay = positiveToDisplay;
         currentCameraNativeDisplay = cameraNativeDisplay;
+        currentNegativeUnmix = negativeUnmix;
+        currentHasNegativeUnmix = hasNegativeUnmix;
+        currentUnmixMidtoneGamma = unmixMidtoneGamma;
         proxyTextureRevision += 1;
         previewMipmapDirty = false;
         previewMipmapFilterLowered = false;
@@ -8440,6 +8564,7 @@ function setMode(mode) {
         sliders.tint.el.disabled = true;
     }
     updateFilmModeButtons();
+    updateWbEyedropperAvailability();
 }
 
 function updateDMinMaxDisplay() {
@@ -9439,7 +9564,7 @@ function enableUI() {
 
     document.getElementById('btn-copy-settings').disabled = false;
     if (copiedSettings) document.getElementById('btn-paste-settings').disabled = false;
-    document.getElementById('btn-wb-eyedropper').disabled = false;
+    updateWbEyedropperAvailability();
     void renderDevelopCalibrationProfile();
     // `enableUI` runs after the active pipeline is loaded and re-enables all
     // sliders in its generic setup. Re-apply the route-specific lock here.
@@ -9485,7 +9610,9 @@ function disableUI() {
 
     document.getElementById('btn-copy-settings').disabled = true;
     document.getElementById('btn-paste-settings').disabled = true;
-    document.getElementById('btn-wb-eyedropper').disabled = true;
+    updateWbEyedropperAvailability();
+    if (isEyedropperActive) setEyedropperActive(false);
+    btnWbEyedropper.disabled = true;
     developCalibrationProfileSelect.disabled = true;
     updateLutControlAvailability();
     updateFilmModeButtons();
@@ -10724,9 +10851,11 @@ function mountVirtualLibraryGrid(items) {
                 libraryGrid.appendChild(element);
             }
             element.style.position = 'absolute';
+            element.style.left = `${column * (itemWidth + gap)}px`;
+            element.style.top = `${row * rowStride}px`;
             element.style.width = `${itemWidth}px`;
             element.style.height = `${itemHeight}px`;
-            element.style.transform = `translate3d(${column * (itemWidth + gap)}px, ${row * rowStride}px, 0)`;
+            element.style.transform = 'none';
         }
     };
 
@@ -12071,6 +12200,9 @@ async function selectImage(id, { force = false, skipSave = false } = {}) {
             }
         }
         proxyPixels = null;
+        currentNegativeUnmix = IDENTITY_MAT3;
+        currentHasNegativeUnmix = false;
+        currentUnmixMidtoneGamma = IDENTITY_VEC3;
         proxyWidth = 0;
         proxyHeight = 0;
         readyProxyIds.delete(id);
@@ -14054,6 +14186,51 @@ btnFlipV.addEventListener('click', () => {
     sendGeometrySync();
 });
 
+function syncNegativeUnmixFromReport(reportOrState) {
+    const report = reportOrState?.processing_report ?? reportOrState;
+    const matrix = report?.negative_unmix_matrix;
+    const validMatrix = matrix != null
+        && typeof matrix.length === 'number'
+        && matrix.length === 9
+        && [0, 1, 2, 3, 4, 5, 6, 7, 8].every(index => Number.isFinite(matrix[index]))
+        && Math.abs(matrix[0] - 1) <= 1e-3
+        && Math.abs(matrix[4] - 1) <= 1e-3
+        && Math.abs(matrix[8] - 1) <= 1e-3
+        && Math.abs(matrix[1]) <= 1e-4
+        && Math.abs(matrix[2]) <= 1e-4
+        && Math.abs(matrix[5]) <= 1e-4
+        && matrix[3] >= 0 && matrix[3] <= 0.35
+        && matrix[6] >= 0 && matrix[6] <= 0.40
+        && matrix[7] >= 0 && matrix[7] <= 0.20;
+    if (validMatrix) {
+        currentNegativeUnmix = new Float32Array([
+            matrix[0], matrix[3], matrix[6],
+            matrix[1], matrix[4], matrix[7],
+            matrix[2], matrix[5], matrix[8],
+        ]);
+        currentHasNegativeUnmix = true;
+        const gamma = report?.negative_unmix_gamma;
+        if (gamma != null
+            && typeof gamma.length === 'number'
+            && gamma.length === 3
+            && [0, 1, 2].every(index =>
+                Number.isFinite(gamma[index])
+                && gamma[index] >= 0.50
+                && gamma[index] <= 1.75
+            )) {
+            currentUnmixMidtoneGamma = new Float32Array([
+                gamma[0], gamma[1], gamma[2],
+            ]);
+        } else {
+            currentUnmixMidtoneGamma = IDENTITY_VEC3;
+        }
+        return;
+    }
+    currentNegativeUnmix = IDENTITY_MAT3;
+    currentHasNegativeUnmix = false;
+    currentUnmixMidtoneGamma = IDENTITY_VEC3;
+}
+
 async function doAutoColor(targetId = activeId, generation = developOperationRevision) {
     if (!targetId || targetId !== activeId || !gl) return false;
     // The backend selects the capture representation from the versioned
@@ -14064,6 +14241,7 @@ async function doAutoColor(targetId = activeId, generation = developOperationRev
     });
     if (targetId !== activeId || generation !== developOperationRevision) return false;
     if (limits.pipeline_state) {
+        syncNegativeUnmixFromReport(limits.pipeline_state.processing_report);
         currentPipelineState = limits.pipeline_state;
         currentPipelineContract = currentPipelineState.contract || 'legacy_v1';
         const cached = imageStates.get(targetId);
@@ -14104,6 +14282,7 @@ async function doAutoColor(targetId = activeId, generation = developOperationRev
 
     await updateBackendParams(targetId, saveCurrentState(), generation);
     if (targetId !== activeId || generation !== developOperationRevision) return false;
+    histogramReadbackReady = false;
     renderWebGL();
     return true;
 }
@@ -15218,20 +15397,20 @@ function updateDevelopSamplingCursor() {
 function setSprocketPickerActive(active) {
     isSprocketPickerActive = Boolean(active);
     btnSprocketPicker.classList.toggle('bg-zinc-600', isSprocketPickerActive);
-    if (isSprocketPickerActive) {
-        isEyedropperActive = false;
-        btnWbEyedropper.classList.remove('text-white');
-    }
+    if (isSprocketPickerActive && isEyedropperActive) setEyedropperActive(false);
     updateDevelopSamplingCursor();
 }
 
 function setEyedropperActive(active) {
     isEyedropperActive = Boolean(active);
-    btnWbEyedropper.classList.toggle('text-white', isEyedropperActive);
+    btnWbEyedropper.classList.toggle('is-active', isEyedropperActive);
+    btnWbEyedropper.setAttribute('aria-pressed', String(isEyedropperActive));
     if (isEyedropperActive) {
-        isSprocketPickerActive = false;
-        btnSprocketPicker.classList.remove('bg-zinc-600');
+        if (isSprocketPickerActive) setSprocketPickerActive(false);
         if (isCropMode) setCropMode(false);
+        if (isDustMode) setDustMode(false);
+        if (isPerspectiveMode) setPerspectiveMode(false);
+        if (isCalibrationMode) exitCalibrationMode();
     }
     updateDevelopSamplingCursor();
 }
@@ -15240,7 +15419,8 @@ function clearDevelopSamplingTools() {
     isSprocketPickerActive = false;
     isEyedropperActive = false;
     btnSprocketPicker.classList.remove('bg-zinc-600');
-    btnWbEyedropper.classList.remove('text-white');
+    btnWbEyedropper.classList.toggle('is-active', isEyedropperActive);
+    btnWbEyedropper.setAttribute('aria-pressed', String(isEyedropperActive));
     updateDevelopSamplingCursor();
 }
 
@@ -16113,8 +16293,12 @@ function bindPreviewCanvasInteractions() {
 }
 
 function handlePreviewCanvasClick(e) {
-    if (!isEyedropperActive || !proxyPixels || !activeId) return;
-    
+    if (!isEyedropperActive || !proxyPixels || !activeId
+        || currentFilmMode === 'BW' || isSpacePressed || isPanning) return;
+    if (currentFilmPolarity !== 'positive'
+        && !(currentInversionEnabled && proxyHasAnalyzedBase)) return;
+    if (proxyWidth <= 0 || proxyHeight <= 0) return;
+
     const rect = previewCanvas.getBoundingClientRect();
     const displayU = (e.clientX - rect.left) / rect.width;
     const displayV = (e.clientY - rect.top) / rect.height;
@@ -16137,9 +16321,18 @@ function handlePreviewCanvasClick(e) {
         )
         : null;
     if (!sourceUv || sourceUv.some(value => !Number.isFinite(value) || value < 0 || value > 1)) return;
+
+    const isLegacy = currentPipelineContract === 'legacy_v1'
+        || currentProxyDomain === 'legacy_linear_srgb';
+    const isCaptureCorrected = currentProxyDomain === 'relative_transmission_rgb';
+    const decodeTransport = !isLegacy && !isCaptureCorrected;
+    const toTransmission = decodeTransport
+        ? sample => NexFilmColorScience.decodeProPhotoTransportSample(sample / 65535.0)
+        : sample => sample / 65535.0;
+
     const px = Math.min(proxyWidth - 1, Math.floor(sourceUv[0] * proxyWidth));
     const py = Math.min(proxyHeight - 1, Math.floor(sourceUv[1] * proxyHeight));
-    
+
     let sumR = 0, sumG = 0, sumB = 0;
     let count = 0;
     const radius = 2;
@@ -16149,58 +16342,88 @@ function handlePreviewCanvasClick(e) {
             const ny = py + dy;
             if (nx >= 0 && nx < proxyWidth && ny >= 0 && ny < proxyHeight) {
                 const idx = (ny * proxyWidth + nx) * 4;
-                sumR += proxyPixels[idx];
-                sumG += proxyPixels[idx + 1];
-                sumB += proxyPixels[idx + 2];
+                if (isCaptureCorrected) {
+                    const aNorm = proxyPixels[idx + 3] / 65535.0;
+                    if (aNorm < 0.5) continue;
+                    const alpha = Math.max(aNorm, 1e-5);
+                    sumR += toTransmission(proxyPixels[idx]) / alpha;
+                    sumG += toTransmission(proxyPixels[idx + 1]) / alpha;
+                    sumB += toTransmission(proxyPixels[idx + 2]) / alpha;
+                } else {
+                    sumR += toTransmission(proxyPixels[idx]);
+                    sumG += toTransmission(proxyPixels[idx + 1]);
+                    sumB += toTransmission(proxyPixels[idx + 2]);
+                }
                 count++;
             }
         }
     }
-    
-    if (count > 0) {
-        const avgR = sumR / count;
-        const avgG = sumG / count;
-        const avgB = sumB / count;
-        const isLegacy = currentPipelineContract === 'legacy_v1'
-            || currentProxyDomain === 'legacy_linear_srgb';
-        const isCaptureCorrected = currentProxyDomain === 'relative_transmission_rgb';
-        const decodeTransport = !isLegacy && !isCaptureCorrected;
-        const toTransmission = decodeTransport
-            ? sample => NexFilmColorScience.decodeProPhotoTransportSample(sample / 65535.0)
-            : sample => sample / 65535.0;
-        
-        const epsilon = 1e-6;
-        const tR = Math.max(toTransmission(avgR), epsilon);
-        const tG = Math.max(toTransmission(avgG), epsilon);
-        const tB = Math.max(toTransmission(avgB), epsilon);
-        
-        const rawDensity = [
-            -Math.log10(tR) - currentBaseDensity[0],
-            -Math.log10(tG) - currentBaseDensity[1],
-            -Math.log10(tB) - currentBaseDensity[2],
-        ];
-        const currentExpG = parseFloat(sliders.expg.el.value) * CHANNEL_CONTROL_SCALE;
-        const [targetExpR, , targetExpB] = getNeutralExposureOffsets(rawDensity, currentExpG);
-        const sliderExpR = Math.max(-1, Math.min(1, targetExpR / CHANNEL_CONTROL_SCALE));
-        const sliderExpB = Math.max(-1, Math.min(1, targetExpB / CHANNEL_CONTROL_SCALE));
-        
-        pushUndoState();
-        
-        sliders.expr.el.value = sliderExpR;
-        sliders.expb.el.value = sliderExpB;
-        
-        sliders.expr.val.textContent = sliderExpR.toFixed(3);
-        sliders.expb.val.textContent = sliderExpB.toFixed(3);
-        
-        updateSliderTrack(sliders.expr.el);
-        updateSliderTrack(sliders.expb.el);
-        
-        updateBackendParams();
-        requestRender();
-        
+
+    if (count === 0) {
         setEyedropperActive(false);
-        showToast("White Balance updated.", "success");
+        showToast("Unable to sample white balance from this area.", "error");
+        return;
     }
+    const avgR = sumR / count;
+    const avgG = sumG / count;
+    const avgB = sumB / count;
+    const { dMin: effectiveDMin, dMax: effectiveDMax } = effectiveDensityEndpoints();
+    const offsets = solveWhiteBalanceExposureOffsets({
+        transmission: [avgR, avgG, avgB],
+        baseDensity: currentBaseDensity,
+        dMin: effectiveDMin,
+        dMax: effectiveDMax,
+        isLegacy,
+        isPositive: currentFilmPolarity === 'positive',
+        masterExposure: parseFloat(sliders.exposure.el.value) || 0,
+        positivePreprocess: currentFilmPolarity === 'positive'
+            ? normalizePositivePreprocess(currentPositivePreprocess)
+            : null,
+        positiveToDisplay: (!isLegacy && !isCaptureCorrected)
+            ? currentPositiveToDisplay
+            : null,
+        negativeUnmix: (!isLegacy && !isCaptureCorrected && !currentCameraNativeDisplay && currentFilmPolarity !== 'positive' && currentHasNegativeUnmix) ? currentNegativeUnmix : null,
+        unmixMidtoneGamma: (!isLegacy && !isCaptureCorrected && !currentCameraNativeDisplay && currentFilmPolarity !== 'positive' && currentHasNegativeUnmix) ? currentUnmixMidtoneGamma : null,
+        maxOffset: CHANNEL_CONTROL_SCALE,
+    });
+    if (!offsets) {
+        setEyedropperActive(false);
+        showToast("Unable to sample white balance from this area.", "error");
+        return;
+    }
+
+    const sliderValues = offsets.map(
+        value => Math.max(-1, Math.min(1, value / CHANNEL_CONTROL_SCALE))
+    );
+    pushUndoState();
+    sliders.expr.el.value = sliderValues[0];
+    sliders.expg.el.value = sliderValues[1];
+    sliders.expb.el.value = sliderValues[2];
+    sliders.expr.val.textContent = sliderValues[0].toFixed(3);
+    sliders.expg.val.textContent = sliderValues[1].toFixed(3);
+    sliders.expb.val.textContent = sliderValues[2].toFixed(3);
+    updateSliderTrack(sliders.expr.el);
+    updateSliderTrack(sliders.expg.el);
+    updateSliderTrack(sliders.expb.el);
+
+    const sampledId = activeId;
+    const generation = developOperationRevision;
+    const paramsSnapshot = saveCurrentState();
+    histogramReadbackReady = false;
+    setEyedropperActive(false);
+    requestRender();
+    void updateBackendParams(sampledId, paramsSnapshot, generation)
+        .then(() => {
+            if (sampledId === activeId && generation === developOperationRevision) {
+                requestThumbnailSync();
+                showToast("White Balance updated.", "success");
+            }
+        })
+        .catch(error => {
+            if (String(error).includes('STALE_DEVELOPMENT_OPERATION')) return;
+            console.error('Failed to save white balance', error);
+            showToast('Could not save white balance: ' + error, 'error');
+        });
 }
 
 // Contact sheet preview and high-quality export.
@@ -17715,7 +17938,10 @@ document.addEventListener('click', event => {
     if (!event.target.closest('#native-menu-bar .menu-group')) closeApplicationMenus();
 });
 document.addEventListener('keydown', event => {
-    if (event.key === 'Escape') closeApplicationMenus({ restoreFocus: true });
+    if (event.key === 'Escape') {
+        if (isEyedropperActive) setEyedropperActive(false);
+        closeApplicationMenus({ restoreFocus: true });
+    }
 });
 
 document.getElementById('menu-view-library')?.addEventListener('click', () => {
@@ -18329,6 +18555,9 @@ function resetWebGLObjectReferences({ clearProxyData = false, clearContext = fal
     }
     if (clearProxyData) {
         proxyPixels = null;
+        currentNegativeUnmix = IDENTITY_MAT3;
+        currentHasNegativeUnmix = false;
+        currentUnmixMidtoneGamma = IDENTITY_VEC3;
         proxyCache.clear();
         readyProxyIds.clear();
     }
