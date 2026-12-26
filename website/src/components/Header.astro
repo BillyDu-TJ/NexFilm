@@ -40,11 +40,16 @@ const communityNav = [
     label: lang === 'zh' ? '关于' : 'About',
     desc: lang === 'zh' ? '项目初衷、架构与开源协议' : 'Philosophy, architecture & GPL-3.0'
   },
+  { 
+    href: withBase(`/${lang}/#contact`), 
+    label: lang === 'zh' ? '联系我们' : 'Contact Us',
+    desc: lang === 'zh' ? '微信 / 小红书用户群与开发者邮箱' : 'WeChat / RedNote groups & developer email'
+  },
 ];
 
 const downloadPath = withBase(`/${lang}/download/`);
 const isDownloadActive = isRouteActive(currentPath, downloadPath);
-const isCommunityActive = communityNav.some(item => isRouteActive(currentPath, item.href));
+const isCommunityActive = communityNav.some(item => !item.href.includes('#') && isRouteActive(currentPath, item.href));
 ---
 
 <header class="sticky top-0 z-50 glass-nav transition-all duration-200">
@@ -116,7 +121,7 @@ const isCommunityActive = communityNav.some(item => isRouteActive(currentPath, i
           class="absolute right-0 top-full mt-1.5 w-60 rounded-xl border border-darkroom-line-strong bg-darkroom-panel/95 backdrop-blur-xl p-1.5 shadow-2xl opacity-0 invisible transition-all duration-150 z-50 pointer-events-none"
         >
           {communityNav.map((sub) => {
-            const subActive = isRouteActive(currentPath, sub.href);
+            const subActive = !sub.href.includes('#') && isRouteActive(currentPath, sub.href);
             return (
               <a 
                 href={sub.href}
@@ -231,7 +236,7 @@ const isCommunityActive = communityNav.some(item => isRouteActive(currentPath, i
         <a 
           href={sub.href} 
           class={`block px-3.5 py-2 rounded-lg text-xs ${
-            isRouteActive(currentPath, sub.href)
+            !sub.href.includes('#') && isRouteActive(currentPath, sub.href)
               ? 'bg-darkroom-raised text-accent'
               : 'text-text-secondary hover:text-text-primary hover:bg-darkroom-panel'
           }`}
@@ -317,6 +322,24 @@ const isCommunityActive = communityNav.some(item => isRouteActive(currentPath, i
         }
       });
     }
+
+    document.querySelectorAll('#community-dropdown a').forEach((link) => {
+      const anchor = link as HTMLAnchorElement;
+      if (anchor.dataset.closeBound === 'true') return;
+      anchor.dataset.closeBound = 'true';
+      anchor.addEventListener('click', () => {
+        closeCommunityDropdown();
+      });
+    });
+
+    document.querySelectorAll('#mobile-menu a').forEach((link) => {
+      const anchor = link as HTMLAnchorElement;
+      if (anchor.dataset.closeBound === 'true') return;
+      anchor.dataset.closeBound = 'true';
+      anchor.addEventListener('click', () => {
+        menu?.classList.add('hidden');
+      });
+    });
 
     // Attach document singleton listeners only once
     const win = window as any;

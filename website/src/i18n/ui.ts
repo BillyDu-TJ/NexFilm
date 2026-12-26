@@ -16,6 +16,7 @@ export const ui = {
     'nav.faq': '常见问题',
     'nav.feedback': '反馈交流',
     'nav.about': '关于',
+    'nav.contact': '联系我们',
 
     'hero.badge': 'NexFilm Engine v1.3.0 稳定版已发布',
     'hero.title_pre': '科学级',
@@ -61,6 +62,7 @@ export const ui = {
     'nav.faq': 'FAQ',
     'nav.feedback': 'Feedback',
     'nav.about': 'About',
+    'nav.contact': 'Contact Us',
 
     'hero.badge': 'NexFilm Engine v1.3.0 Released',
     'hero.title_pre': 'Scientific',

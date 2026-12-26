@@ -24,6 +24,7 @@ const { lang } = Astro.props;
       </p>
       <div class="text-[11px] text-text-muted space-y-1 font-mono">
         <p>{lang === 'zh' ? '软件作者: Billy_Du · UI 设计: lonely-xmw' : 'Author: Billy_Du · UI Design: lonely-xmw'}</p>
+        <p>{lang === 'zh' ? '联系邮箱: ' : 'Email: '}<a href="mailto:790704944@qq.com" class="text-text-secondary hover:text-accent transition-colors">790704944@qq.com</a></p>
         <p>{lang === 'zh' ? '采用 GNU General Public License v3.0 协议开源' : 'Licensed under GNU General Public License v3.0'}</p>
       </div>
     </div>
@@ -54,6 +55,7 @@ const { lang } = Astro.props;
         <li><a href={withBase(`/${lang}/faq/`)} class="hover:text-accent transition-colors">{lang === 'zh' ? '常见问题' : 'FAQ'}</a></li>
         <li><a href={withBase(`/${lang}/feedback/`)} class="hover:text-accent transition-colors">{lang === 'zh' ? '反馈与赞赏' : 'Feedback & Sponsor'}</a></li>
         <li><a href={withBase(`/${lang}/about/`)} class="hover:text-accent transition-colors">{lang === 'zh' ? '关于 NexFilm' : 'About'}</a></li>
+        <li><a href={withBase(`/${lang}/#contact`)} class="hover:text-accent transition-colors">{lang === 'zh' ? '联系我们' : 'Contact Us'}</a></li>
         <li><a href="https://github.com/BillyDu-TJ/NexFilm" target="_blank" rel="noopener noreferrer" class="hover:text-accent transition-colors">GitHub Repository</a></li>
         <li><a href="https://github.com/BillyDu-TJ/NexFilm/releases" target="_blank" rel="noopener noreferrer" class="hover:text-accent transition-colors">GitHub Releases</a></li>
         <li><a href="https://github.com/BillyDu-TJ/NexFilm/issues" target="_blank" rel="noopener noreferrer" class="hover:text-accent transition-colors">Issue Tracker</a></li>

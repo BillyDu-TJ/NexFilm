@@ -1,0 +1,302 @@
+---
+import { withBase } from '../utils/urls';
+
+interface Props {
+  lang: 'zh' | 'en';
+  variant?: 'section' | 'embedded';
+}
+
+const { lang, variant = 'section' } = Astro.props;
+
+const email = '790704944@qq.com';
+const copy = {
+  zh: {
+    eyebrow: 'CONTACT US · 联系与交流',
+    title: '联系我们',
+    subtitle: '欢迎扫码加入 NexFilm 微信或小红书用户群交流胶片翻拍与调色经验，或通过邮件直接联系开发者反馈问题与合作建议。',
+    groupTitle: '微信用户交流群',
+    groupSubtitle: '群聊：NexFilm 用户群',
+    qrAlt: 'NexFilm 微信用户群二维码',
+    groupDesc: '打开微信「扫一扫」加入群聊，分享样片、交流翻拍方案或第一时间获取测试版动态。如遇群码过期，可发邮件联系获取最新入群二维码。',
+    xhsTitle: '小红书交流群',
+    xhsSubtitle: '群聊：NexFilm 交流群',
+    xhsQrAlt: 'NexFilm 小红书交流群二维码',
+    xhsDesc: '打开小红书「扫一扫」加入群聊，分享胶片成片、交流翻拍心得与调色配方。如遇群码过期，可发邮件获取最新入群二维码。',
+    emailTitle: '开发者邮箱',
+    emailSubtitle: '问题反馈 · 交流合作',
+    emailDesc: '如果遇到 RAW / 扫描仪解码异常、色彩管线疑问、功能建议或希望提供样片协助优化，欢迎直接发送邮件与我们联系。',
+    emailLabel: 'EMAIL',
+    sendBtn: '发送邮件',
+    copyBtn: '复制邮箱',
+    copiedBtn: '已复制 ✓',
+    maintainerLabel: '项目维护',
+    feedbackLink: '反馈与赞赏页 →',
+  },
+  en: {
+    eyebrow: 'CONTACT US · COMMUNITY & DIRECT EMAIL',
+    title: 'Contact Us',
+    subtitle: 'Scan a QR code to join the NexFilm WeChat or RedNote (Xiaohongshu) community groups, or email the developer directly for feedback and collaboration.',
+    groupTitle: 'WeChat User Group',
+    groupSubtitle: 'Group: NexFilm 用户群',
+    qrAlt: 'NexFilm WeChat User Group QR Code',
+    groupDesc: 'Scan with WeChat to join the community, share scans, and discuss workflows. If the 7-day group QR has expired, email us for a fresh invite.',
+    xhsTitle: 'RedNote Group',
+    xhsSubtitle: 'Group: NexFilm 交流群',
+    xhsQrAlt: 'NexFilm RedNote (Xiaohongshu) Group QR Code',
+    xhsDesc: 'Scan with RedNote (Xiaohongshu) to join our group, share inverted scans, and exchange grading recipes. Email us if the QR has expired.',
+    emailTitle: 'Developer Email',
+    emailSubtitle: 'Feedback · Support · Collaboration',
+    emailDesc: 'For RAW or scanner decoding issues, color pipeline questions, feature requests, or sample film submissions, feel free to email us directly.',
+    emailLabel: 'EMAIL',
+    sendBtn: 'Send Email',
+    copyBtn: 'Copy Email',
+    copiedBtn: 'Copied ✓',
+    maintainerLabel: 'Maintainer',
+    feedbackLink: 'Feedback & Sponsor →',
+  },
+}[lang];
+
+const sectionClass = variant === 'section'
+  ? 'py-20 border-t border-darkroom-line bg-darkroom-canvas scroll-mt-20'
+  : 'border-t border-darkroom-line pt-16 mb-20 scroll-mt-24';
+
+const innerClass = variant === 'section'
+  ? 'max-w-6xl mx-auto px-4 sm:px-6 lg:px-8'
+  : '';
+---
+
+<section id="contact" class={sectionClass}>
+  <div class={innerClass}>
+    <!-- Section Header -->
+    <div class="text-center max-w-2xl mx-auto mb-12">
+      <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-darkroom-line bg-darkroom-panel text-xs font-mono text-accent mb-3">
+        <span class="w-1.5 h-1.5 rounded-full bg-accent"></span>
+        <span>{copy.eyebrow}</span>
+      </div>
+      <h2 class="text-3xl sm:text-4xl font-sans font-bold text-text-primary tracking-tight">
+        {copy.title}
+      </h2>
+      <p class="text-text-secondary text-sm sm:text-base mt-3 leading-relaxed font-sans">
+        {copy.subtitle}
+      </p>
+    </div>
+
+    <!-- 3-Column Contact Cards -->
+    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 items-stretch">
+      <!-- Card 1: WeChat User Group -->
+      <div class="p-6 rounded-2xl border border-darkroom-line bg-darkroom-panel hover:border-emerald-500/40 transition-all shadow-darkroom-card flex flex-col justify-between">
+        <div>
+          <div class="flex items-center gap-3.5">
+            <div class="w-11 h-11 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
+              <svg class="w-6 h-6" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M8.691 2.188C3.891 2.188 0 5.476 0 9.53c0 2.212 1.17 4.203 3.002 5.55a.59.59 0 0 1 .213.665l-.39 1.48c-.019.07-.048.141-.048.213 0 .163.13.295.29.295a.326.326 0 0 0 .167-.054l1.903-1.114a.864.864 0 0 1 .717-.098 10.16 10.16 0 0 0 2.837.403c.276 0 .543-.027.811-.05-.857-2.578.157-4.972 1.932-6.446 1.703-1.415 3.882-1.98 5.853-1.838-.576-3.583-4.196-6.348-8.596-6.348zM5.785 5.991c.642 0 1.162.529 1.162 1.18a1.17 1.17 0 0 1-1.162 1.178A1.17 1.17 0 0 1 4.623 7.17c0-.651.52-1.18 1.162-1.18zm5.813 0c.642 0 1.162.529 1.162 1.18a1.17 1.17 0 0 1-1.162 1.178 1.17 1.17 0 0 1-1.162-1.178c0-.651.52-1.18 1.162-1.18zm5.34 2.867c-1.797-.052-3.746.512-5.28 1.786-1.72 1.428-2.687 3.72-1.78 6.22.942 2.453 3.666 4.229 6.884 4.229.826 0 1.622-.12 2.361-.336a.722.722 0 0 1 .598.082l1.584.926a.272.272 0 0 0 .14.045c.134 0 .24-.111.24-.247 0-.06-.023-.12-.038-.177l-.327-1.233a.582.582 0 0 1-.023-.156.49.49 0 0 1 .201-.398C23.024 18.48 24 16.82 24 14.98c0-3.21-2.931-5.837-6.656-6.088V8.89c-.135-.01-.27-.027-.407-.032zm-2.53 3.274c.535 0 .969.44.969.982a.976.976 0 0 1-.969.983.976.976 0 0 1-.969-.983c0-.542.434-.982.97-.982zm4.844 0c.535 0 .969.44.969.982a.976.976 0 0 1-.969.983.976.976 0 0 1-.969-.983c0-.542.434-.982.969-.982z" />
+              </svg>
+            </div>
+            <div>
+              <h3 class="text-lg font-sans font-bold text-text-primary">{copy.groupTitle}</h3>
+              <p class="text-xs font-mono text-emerald-400 mt-0.5">{copy.groupSubtitle}</p>
+            </div>
+          </div>
+
+          <div class="mt-5 flex justify-center">
+            <div class="rounded-2xl overflow-hidden border border-darkroom-line-strong bg-white p-2 shadow-lg">
+              <img
+                src={withBase('/assets/wechat-group-qr.png')}
+                alt={copy.qrAlt}
+                width="540"
+                height="816"
+                loading="lazy"
+                class="h-[290px] w-auto max-w-full object-contain block rounded-lg"
+              />
+            </div>
+          </div>
+        </div>
+
+        <p class="mt-5 text-xs text-text-secondary leading-relaxed text-center font-sans">
+          {copy.groupDesc}
+        </p>
+      </div>
+
+      <!-- Card 2: Xiaohongshu (RedNote) Group -->
+      <div class="p-6 rounded-2xl border border-darkroom-line bg-darkroom-panel hover:border-rose-500/40 transition-all shadow-darkroom-card flex flex-col justify-between">
+        <div>
+          <div class="flex items-center gap-3.5">
+            <div class="w-11 h-11 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 flex items-center justify-center shrink-0">
+              <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" />
+              </svg>
+            </div>
+            <div>
+              <h3 class="text-lg font-sans font-bold text-text-primary">{copy.xhsTitle}</h3>
+              <p class="text-xs font-mono text-rose-400 mt-0.5">{copy.xhsSubtitle}</p>
+            </div>
+          </div>
+
+          <div class="mt-5 flex justify-center">
+            <div class="rounded-2xl overflow-hidden border border-rose-500/30 bg-darkroom-canvas shadow-lg">
+              <img
+                src={withBase('/assets/xiaohongshu-group-qr.jpg')}
+                alt={copy.xhsQrAlt}
+                width="788"
+                height="1344"
+                loading="lazy"
+                class="h-[306px] w-auto max-w-full object-contain block"
+              />
+            </div>
+          </div>
+        </div>
+
+        <p class="mt-5 text-xs text-text-secondary leading-relaxed text-center font-sans">
+          {copy.xhsDesc}
+        </p>
+      </div>
+
+      <!-- Card 3: Developer Email & Direct Channels -->
+      <div class="p-6 rounded-2xl border border-darkroom-line bg-darkroom-panel hover:border-accent/50 transition-all shadow-darkroom-card flex flex-col justify-between md:col-span-2 lg:col-span-1">
+        <div>
+          <div class="flex items-center gap-3.5">
+            <div class="w-11 h-11 rounded-xl bg-accent-soft border border-accent/30 text-accent flex items-center justify-center shrink-0">
+              <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
+              </svg>
+            </div>
+            <div>
+              <h3 class="text-lg font-sans font-bold text-text-primary">{copy.emailTitle}</h3>
+              <p class="text-xs font-mono text-accent mt-0.5">{copy.emailSubtitle}</p>
+            </div>
+          </div>
+
+          <p class="mt-5 text-sm text-text-secondary leading-relaxed font-sans">
+            {copy.emailDesc}
+          </p>
+
+          <!-- Highlighted Email Box -->
+          <div class="mt-6 p-4 rounded-xl bg-darkroom-canvas border border-darkroom-line-strong space-y-3">
+            <div class="text-[11px] font-mono uppercase tracking-widest text-text-muted">
+              {copy.emailLabel}
+            </div>
+            <a
+              href={`mailto:${email}`}
+              class="block text-base font-mono font-semibold text-accent hover:text-accent-hover transition-colors break-all"
+            >
+              {email}
+            </a>
+            <div class="flex flex-wrap gap-2.5 pt-1">
+              <a
+                href={`mailto:${email}`}
+                class="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-accent hover:bg-accent-hover text-darkroom-canvas font-semibold text-xs transition-all shadow-sm"
+              >
+                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
+                </svg>
+                <span>{copy.sendBtn}</span>
+              </a>
+              <button
+                type="button"
+                data-copy-email={email}
+                data-label-default={copy.copyBtn}
+                data-label-copied={copy.copiedBtn}
+                class="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg border border-darkroom-line-strong bg-darkroom-panel hover:bg-darkroom-raised text-text-primary font-semibold text-xs transition-all"
+              >
+                <span>{copy.copyBtn}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Quick Info Block -->
+        <div class="mt-6 pt-5 border-t border-darkroom-line space-y-2.5 text-xs text-text-secondary">
+          <div class="flex items-center justify-between gap-2 font-mono">
+            <span class="text-text-muted">{copy.maintainerLabel}</span>
+            <span class="text-text-primary">Billy_Du (@BillyDu-TJ)</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2 pt-1 font-sans">
+            <a
+              href="https://github.com/BillyDu-TJ/NexFilm/issues"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-text-secondary hover:text-accent transition-colors underline underline-offset-4 decoration-darkroom-line-strong hover:decoration-accent"
+            >
+              GitHub Issues
+            </a>
+            <a
+              href="https://github.com/BillyDu-TJ/NexFilm/discussions"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-text-secondary hover:text-accent transition-colors underline underline-offset-4 decoration-darkroom-line-strong hover:decoration-accent"
+            >
+              GitHub Discussions
+            </a>
+            {variant === 'section' && (
+              <a
+                href={withBase(`/${lang}/feedback/`)}
+                class="text-accent hover:text-accent-hover transition-colors font-medium"
+              >
+                {copy.feedbackLink}
+              </a>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  function copyTextFallback(text: string): boolean {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    document.body.appendChild(textarea);
+    textarea.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    document.body.removeChild(textarea);
+    return ok;
+  }
+
+  function setupContactCopy() {
+    const buttons = document.querySelectorAll<HTMLButtonElement>('[data-copy-email]');
+    buttons.forEach((btn) => {
+      if (btn.dataset.copyBound === 'true') return;
+      btn.dataset.copyBound = 'true';
+
+      let resetTimer: number | undefined;
+      btn.addEventListener('click', async () => {
+        const email = btn.dataset.copyEmail || '';
+        const defaultLabel = btn.dataset.labelDefault || 'Copy Email';
+        const copiedLabel = btn.dataset.labelCopied || 'Copied ✓';
+        const labelEl = btn.querySelector('span') || btn;
+
+        let copied = false;
+        if (navigator.clipboard && window.isSecureContext) {
+          try {
+            await navigator.clipboard.writeText(email);
+            copied = true;
+          } catch {
+            copied = copyTextFallback(email);
+          }
+        } else {
+          copied = copyTextFallback(email);
+        }
+
+        if (!copied) return;
+        labelEl.textContent = copiedLabel;
+        btn.classList.add('border-emerald-500/50', 'text-emerald-400');
+        if (resetTimer) window.clearTimeout(resetTimer);
+        resetTimer = window.setTimeout(() => {
+          labelEl.textContent = defaultLabel;
+          btn.classList.remove('border-emerald-500/50', 'text-emerald-400');
+        }, 2000);
+      });
+    });
+  }
+
+  document.addEventListener('astro:page-load', setupContactCopy);
+</script>

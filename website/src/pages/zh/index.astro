@@ -3,6 +3,7 @@ import BaseLayout from '../../layouts/BaseLayout.astro';
 import DownloadButtons from '../../components/DownloadButtons.astro';
 import BeforeAfter from '../../components/BeforeAfter.astro';
 import WorkspaceShowcase from '../../components/WorkspaceShowcase.astro';
+import ContactSection from '../../components/ContactSection.astro';
 import { getLatestRelease } from '../../utils/github-releases';
 import { withBase } from '../../utils/urls';
 
@@ -262,4 +263,7 @@ const fallbackData = JSON.stringify({
       <DownloadButtons lang="zh" variant="full" />
     </div>
   </section>
+
+  <!-- Contact Us Section -->
+  <ContactSection lang="zh" />
 </BaseLayout>
