@@ -12,6 +12,7 @@ rolls.json
 .claude/settings.local.json
 .zcodeignore
 .smoke-data/
+/.visual-baselines/
 
 reference_divere/
 test_picture/

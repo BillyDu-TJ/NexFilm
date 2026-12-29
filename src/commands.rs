@@ -57578,3 +57578,546 @@ mod phase_c_positive_preprocess_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod visual_regression_harness {
+    use super::*;
+    use crate::app_state::{
+        FilmMode, FilmPolarity, GeometryState, PipelineState, RenderMode, TuningParams,
+        WorkingBasis,
+    };
+    use crate::film_border::DetectionConfidence;
+    use image::imageops::FilterType;
+    use serde::{Deserialize, Serialize};
+    use std::path::{Path, PathBuf};
+    use std::time::Instant;
+
+    #[derive(Debug, Deserialize)]
+    struct VisualManifest {
+        samples: Vec<VisualManifestSample>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct VisualManifestSample {
+        id: String,
+        category: String,
+        relative_path: String,
+        mode: String,
+        expected_polarity: String,
+        #[serde(default)]
+        assert_auto_polarity: bool,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct VisualSampleMetrics {
+        id: String,
+        category: String,
+        mode: String,
+        expected_polarity: String,
+        assert_auto_polarity: bool,
+        detected_polarity: String,
+        polarity_confidence: String,
+        working_basis: String,
+        has_unmix: bool,
+        border_confidence: String,
+        mean_rgb_255: [f64; 3],
+        p05_rgb_255: [f64; 3],
+        p95_rgb_255: [f64; 3],
+        shadow_clip_pct: f64,
+        highlight_clip_pct: f64,
+        dark_chroma: f64,
+        has_nan: bool,
+        elapsed_ms: u64,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct VisualRunReport {
+        git_head: String,
+        timestamp_unix: u64,
+        samples: Vec<VisualSampleMetrics>,
+    }
+
+    fn is_inside_dir(candidate: &Path, protected: &Path) -> bool {
+        let norm_candidate = candidate
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let norm_protected = protected
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        norm_candidate == norm_protected
+            || norm_candidate.starts_with(&format!("{norm_protected}\\"))
+    }
+
+    fn current_git_head() -> String {
+        std::process::Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .output()
+            .ok()
+            .and_then(|out| {
+                out.status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
+    fn compute_metrics(
+        image: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+    ) -> ([f64; 3], [f64; 3], [f64; 3], f64, f64, f64, bool) {
+        let total = image.pixels().len().max(1);
+        let mut sums = [0.0f64; 3];
+        let mut ch_vals: [Vec<f64>; 3] = [
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+        ];
+        let mut luma_chroma: Vec<(f64, f64)> = Vec::with_capacity(total);
+        let mut shadow_clipped = 0usize;
+        let mut highlight_clipped = 0usize;
+        let mut has_nan = false;
+
+        for pixel in image.pixels() {
+            let rgb = [
+                pixel.0[0] as f64 / 257.0,
+                pixel.0[1] as f64 / 257.0,
+                pixel.0[2] as f64 / 257.0,
+            ];
+            if rgb.iter().any(|v| !v.is_finite()) {
+                has_nan = true;
+            }
+            if rgb.iter().any(|&v| v <= 2.0) {
+                shadow_clipped += 1;
+            }
+            if rgb.iter().any(|&v| v >= 253.0) {
+                highlight_clipped += 1;
+            }
+            for c in 0..3 {
+                sums[c] += rgb[c];
+                ch_vals[c].push(rgb[c]);
+            }
+            let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
+            let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+            luma_chroma.push((luma, (max_c - min_c) / 255.0));
+        }
+
+        let mean = sums.map(|s| s / total as f64);
+        let mut p05 = [0.0f64; 3];
+        let mut p95 = [0.0f64; 3];
+        for c in 0..3 {
+            ch_vals[c].sort_unstable_by(|a, b| a.total_cmp(b));
+            let i05 = ((total as f64 * 0.05) as usize).min(total - 1);
+            let i95 = ((total as f64 * 0.95) as usize).min(total - 1);
+            p05[c] = ch_vals[c][i05];
+            p95[c] = ch_vals[c][i95];
+        }
+
+        luma_chroma.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let tail = ((total as f64 * 0.05).ceil() as usize).clamp(1, total);
+        let dark_chroma = luma_chroma[..tail].iter().map(|(_, ch)| *ch).sum::<f64>() / tail as f64;
+
+        (
+            mean,
+            p05,
+            p95,
+            shadow_clipped as f64 * 100.0 / total as f64,
+            highlight_clipped as f64 * 100.0 / total as f64,
+            dark_chroma,
+            has_nan,
+        )
+    }
+
+    fn save_render_jpeg(image: &ImageBuffer<Rgb<u16>, Vec<u16>>, path: &Path) {
+        let (w, h) = image.dimensions();
+        let long_edge = w.max(h).max(1) as f32;
+        let scaled = if long_edge > 960.0 {
+            let ratio = 960.0 / long_edge;
+            image::imageops::resize(
+                image,
+                (w as f32 * ratio).max(1.0) as u32,
+                (h as f32 * ratio).max(1.0) as u32,
+                FilterType::Triangle,
+            )
+        } else {
+            image.clone()
+        };
+        let mut rgb8 = RgbImage::new(scaled.width(), scaled.height());
+        for (dst, src) in rgb8.pixels_mut().zip(scaled.pixels()) {
+            dst.0 = [
+                (src.0[0] >> 8) as u8,
+                (src.0[1] >> 8) as u8,
+                (src.0[2] >> 8) as u8,
+            ];
+        }
+        let mut file = std::fs::File::create(path)
+            .unwrap_or_else(|e| panic!("failed to create {}: {e}", path.display()));
+        rgb8.write_to(&mut file, image::ImageOutputFormat::Jpeg(90))
+            .unwrap_or_else(|e| panic!("failed to save {}: {e}", path.display()));
+    }
+
+    fn render_sample_via_production_pipeline(
+        path_text: &str,
+        sample: &VisualManifestSample,
+        out_dir: &Path,
+    ) -> VisualSampleMetrics {
+        let started = Instant::now();
+        let preview = decode_import_preview_result(path_text, IMPORT_PREVIEW_LONG_EDGE)
+            .unwrap_or_else(|e| panic!("{}: preview decode failed: {e}", sample.id));
+        let polarity = estimate_import_preview_polarity(&preview);
+        let detected_polarity = match polarity.polarity {
+            FilmPolarity::Positive => "positive",
+            FilmPolarity::Negative => "negative",
+        }
+        .to_string();
+        let polarity_confidence = format!("{:?}", polarity.confidence);
+        if sample.assert_auto_polarity {
+            assert_eq!(
+                detected_polarity, sample.expected_polarity,
+                "{}: auto polarity mismatch (got {detected_polarity}, expected {})",
+                sample.id, sample.expected_polarity
+            );
+        }
+
+        let decoded = decode_modern_input(
+            path_text,
+            DecodeMode::DevelopProxy,
+            None,
+            PROXY_LONG_EDGE as u32,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("{}: modern decode failed: {e}", sample.id));
+
+        let border = general_purpose::STANDARD
+            .decode(&preview)
+            .ok()
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .map(|img| crate::film_border::detect_film_border(&img))
+            .unwrap_or_else(|| {
+                let border_input = ImageBuffer::<Rgb<u16>, Vec<u16>>::from_fn(
+                    decoded.image.width(),
+                    decoded.image.height(),
+                    |x, y| {
+                        let p = decoded.image.get_pixel(x, y).0;
+                        Rgb([
+                            (p[0].clamp(0.0, 1.0) * 65535.0) as u16,
+                            (p[1].clamp(0.0, 1.0) * 65535.0) as u16,
+                            (p[2].clamp(0.0, 1.0) * 65535.0) as u16,
+                        ])
+                    },
+                );
+                crate::film_border::detect_film_border(&image::DynamicImage::ImageRgb16(
+                    border_input,
+                ))
+            });
+        let mut geom = GeometryState::default();
+        if border.confidence == DetectionConfidence::High {
+            geom.calibration_points = Some(border.points);
+        }
+        let border_confidence = format!("{:?}", border.confidence);
+
+        let mut state = PipelineState::smart_auto();
+        state.contract = ProcessingContract::RollBaseProPhotoV11;
+        state.processing_report.input_domain = decoded.input_domain.clone();
+        state.processing_report.analysis_data_domain =
+            if decoded.working_basis == WorkingBasis::CameraNative {
+                "camera_native_rgb".to_string()
+            } else {
+                "linear_prophoto_estimate".to_string()
+            };
+        state.processing_report.camera_to_display = decoded.camera_to_display;
+        state.processing_report.working_to_display = decoded.working_to_display;
+        let working_basis_str = format!("{:?}", decoded.working_basis);
+
+        let mut params = TuningParams::default();
+        let mut base_color = BaseColor {
+            base_r: u16::MAX,
+            base_g: u16::MAX,
+            base_b: u16::MAX,
+        };
+        let mut has_unmix = false;
+
+        match sample.mode.as_str() {
+            "positive" => {
+                params.film_polarity = FilmPolarity::Positive;
+                params.film_mode = FilmMode::Color;
+                params.inversion_enabled = false;
+                if let Ok((limits, positive_preprocess, _, _)) =
+                    compute_positive_preprocess_analysis(&decoded.image, None, &geom, &state)
+                {
+                    update_positive_preprocess_params(&mut params, &limits, positive_preprocess);
+                }
+            }
+            "negative-bw" => {
+                params.film_polarity = FilmPolarity::Negative;
+                params.film_mode = FilmMode::BW;
+                params.inversion_enabled = true;
+                let base_est = estimate_film_base_f32_with_unmix(
+                    &decoded.image,
+                    &geom,
+                    false,
+                    decoded.working_basis == WorkingBasis::CameraNative,
+                );
+                let base_density = if base_est.is_trusted() {
+                    base_est.density
+                } else {
+                    [0.0; 3]
+                };
+                base_color = base_color_from_density(base_density);
+                let mut limits = compute_content_limits_f32_with_bounds_for_source(
+                    &decoded.image,
+                    None,
+                    &geom,
+                    base_density,
+                    None,
+                    decoded.working_basis == WorkingBasis::SourceNative,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("{}: limits failed: {e}", sample.id));
+                let (offsets, short_content) = prepare_content_render_limits_with_unmix(
+                    &mut limits,
+                    &DensityAnchors::default(),
+                    base_density,
+                    false,
+                );
+                params.density.d_min = limits.d_min;
+                params.density.d_max = limits.d_max;
+                state.processing_report.base_source = base_est.source.to_string();
+                state.processing_report.tone_mapping_mode = if short_content {
+                    "preserve_tone_adaptive_midpoint".to_string()
+                } else {
+                    "preserve_tone_content_range".to_string()
+                };
+                state.render_mapping.mode = RenderMode::PreserveTone;
+                state.render_mapping.density_low = limits.d_min;
+                state.render_mapping.density_high = limits.d_max;
+                state.render_mapping.channel_offsets = offsets;
+            }
+            _ => {
+                params.film_polarity = FilmPolarity::Negative;
+                params.film_mode = FilmMode::Color;
+                params.inversion_enabled = true;
+                let unmix = if decoded.working_basis == WorkingBasis::SourceNative {
+                    estimate_negative_unmix_for_analysis(
+                        &decoded.image,
+                        None,
+                        &geom,
+                        &state,
+                        path_text,
+                        params.film_polarity,
+                        &params.film_mode,
+                    )
+                } else {
+                    None
+                };
+                has_unmix = unmix.is_some();
+                let base_est = estimate_film_base_f32_with_unmix(
+                    &decoded.image,
+                    &geom,
+                    has_unmix,
+                    decoded.working_basis == WorkingBasis::CameraNative,
+                );
+                let base_density = if has_unmix || !base_est.is_trusted() {
+                    [0.0; 3]
+                } else {
+                    base_est.density
+                };
+                base_color = base_color_from_density(base_density);
+                let prefer_achromatic =
+                    has_unmix || decoded.working_basis == WorkingBasis::SourceNative;
+                let mut limits = compute_content_limits_f32_with_bounds_for_source(
+                    &decoded.image,
+                    None,
+                    &geom,
+                    base_density,
+                    None,
+                    prefer_achromatic,
+                    unmix,
+                )
+                .unwrap_or_else(|e| panic!("{}: limits failed: {e}", sample.id));
+                let spans = [
+                    limits.d_max[0] - limits.d_min[0],
+                    limits.d_max[1] - limits.d_min[1],
+                    limits.d_max[2] - limits.d_min[2],
+                ];
+                let finite_spans: Vec<f32> = spans
+                    .into_iter()
+                    .filter(|span| span.is_finite() && *span > 0.0)
+                    .collect();
+                let nonuniform_spans = !finite_spans.is_empty()
+                    && finite_spans.iter().copied().fold(0.0f32, f32::max)
+                        > finite_spans.iter().copied().fold(f32::INFINITY, f32::min) * 1.6;
+                let (offsets, short_content) = prepare_content_render_limits_with_unmix(
+                    &mut limits,
+                    &DensityAnchors::default(),
+                    base_density,
+                    has_unmix
+                        || (decoded.working_basis == WorkingBasis::SourceNative
+                            && nonuniform_spans),
+                );
+                if let Some(matrix) = unmix {
+                    state.processing_report.negative_unmix_matrix = Some(matrix);
+                    state.processing_report.negative_unmix_gamma =
+                        estimate_negative_unmix_gamma_for_limits(
+                            &decoded.image,
+                            None,
+                            &geom,
+                            base_density,
+                            None,
+                            matrix,
+                            &limits,
+                        );
+                }
+                params.density.d_min = limits.d_min;
+                params.density.d_max = limits.d_max;
+                state.processing_report.base_source = base_est.source.to_string();
+                state.processing_report.tone_mapping_mode = if short_content {
+                    "preserve_tone_adaptive_midpoint".to_string()
+                } else {
+                    "preserve_tone_content_range".to_string()
+                };
+                state.render_mapping.mode = RenderMode::PreserveTone;
+                state.render_mapping.density_low = limits.d_min;
+                state.render_mapping.density_high = limits.d_max;
+                state.render_mapping.channel_offsets = offsets;
+            }
+        }
+
+        let rendered = render_f32_shader_equivalent_with_camera_rolloff(
+            &decoded.image,
+            None,
+            &params,
+            &geom,
+            &base_color,
+            &state,
+            None,
+            true,
+        );
+
+        let (mean, p05, p95, shadow_clip_pct, highlight_clip_pct, dark_chroma, has_nan) =
+            compute_metrics(&rendered);
+        assert!(!has_nan, "{}: rendered buffer contains NaN/Inf", sample.id);
+        let avg_luma = 0.2126 * mean[0] + 0.7152 * mean[1] + 0.0722 * mean[2];
+        assert!(
+            avg_luma > 1.0 && avg_luma < 254.0,
+            "{}: extreme blank/whiteout render (mean RGB={mean:?})",
+            sample.id
+        );
+
+        let render_path = out_dir.join("renders").join(format!("{}.jpg", sample.id));
+        save_render_jpeg(&rendered, &render_path);
+
+        VisualSampleMetrics {
+            id: sample.id.clone(),
+            category: sample.category.clone(),
+            mode: sample.mode.clone(),
+            expected_polarity: sample.expected_polarity.clone(),
+            assert_auto_polarity: sample.assert_auto_polarity,
+            detected_polarity,
+            polarity_confidence,
+            working_basis: working_basis_str,
+            has_unmix,
+            border_confidence,
+            mean_rgb_255: mean,
+            p05_rgb_255: p05,
+            p95_rgb_255: p95,
+            shadow_clip_pct,
+            highlight_clip_pct,
+            dark_chroma,
+            has_nan,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        }
+    }
+
+    #[test]
+    #[ignore = "Local-only visual regression over read-only test_picture/; never run in cloud CI"]
+    fn run_visual_regression_manifest() {
+        let test_picture_root = std::env::var("NEXFILM_TEST_PICTURE_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("test_picture"));
+        if !test_picture_root.is_dir() {
+            eprintln!(
+                "[visual-regression] skipping: test_picture/ not found at {}",
+                test_picture_root.display()
+            );
+            return;
+        }
+
+        let manifest_path = std::env::var("NEXFILM_VISUAL_MANIFEST")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join(".visual-baselines")
+                    .join("manifest.json")
+            });
+        let manifest_text = std::fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("cannot read manifest {}: {e}", manifest_path.display()));
+        let manifest: VisualManifest = serde_json::from_str(&manifest_text)
+            .unwrap_or_else(|e| panic!("invalid manifest JSON: {e}"));
+
+        let out_dir = std::env::var("NEXFILM_VISUAL_OUT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("target")
+                    .join("visual-regression")
+                    .join("latest")
+            });
+        let abs_out = if out_dir.is_absolute() {
+            out_dir.clone()
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(&out_dir)
+        };
+        assert!(
+            !is_inside_dir(&abs_out, &test_picture_root),
+            "SAFETY ABORT: NEXFILM_VISUAL_OUT must never point inside test_picture/: {}",
+            abs_out.display()
+        );
+        std::fs::create_dir_all(abs_out.join("renders")).unwrap();
+
+        let mut samples = Vec::with_capacity(manifest.samples.len());
+        for entry in &manifest.samples {
+            let full_path = test_picture_root.join(&entry.relative_path);
+            assert!(
+                full_path.is_file(),
+                "missing manifest fixture (read-only): {}",
+                full_path.display()
+            );
+            let path_text = full_path.to_string_lossy().to_string();
+            let metrics = render_sample_via_production_pipeline(&path_text, entry, &abs_out);
+            println!(
+                "[visual] {} ({}) basis={} border={} unmix={} pol={}({}) mean=({:.1},{:.1},{:.1}) {}ms",
+                metrics.id,
+                metrics.mode,
+                metrics.working_basis,
+                metrics.border_confidence,
+                metrics.has_unmix,
+                metrics.detected_polarity,
+                metrics.polarity_confidence,
+                metrics.mean_rgb_255[0],
+                metrics.mean_rgb_255[1],
+                metrics.mean_rgb_255[2],
+                metrics.elapsed_ms,
+            );
+            samples.push(metrics);
+        }
+
+        let report = VisualRunReport {
+            git_head: current_git_head(),
+            timestamp_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            samples,
+        };
+        let metrics_path = abs_out.join("metrics.json");
+        std::fs::write(&metrics_path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+        println!(
+            "[visual-regression] Completed {} samples -> {}",
+            report.samples.len(),
+            metrics_path.display()
+        );
+    }
+}

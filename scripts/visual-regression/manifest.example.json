@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "description": "Template manifest for local-only color visual regression. Copy to .visual-baselines/manifest.json (gitignored) and populate with real paths relative to test_picture/. NEVER commit real private sample filenames.",
+  "samples": [
+    {
+      "id": "example_normal_negative",
+      "category": "normal_scan",
+      "relative_path": "category/sample_01.tif",
+      "mode": "negative-color",
+      "expected_polarity": "negative",
+      "assert_auto_polarity": false
+    },
+    {
+      "id": "example_positive_slide",
+      "category": "positive_slide",
+      "relative_path": "slides/sample_02.rw2",
+      "mode": "positive",
+      "expected_polarity": "positive",
+      "assert_auto_polarity": true
+    },
+    {
+      "id": "example_bw_negative",
+      "category": "bw_negative",
+      "relative_path": "bw/sample_03.dng",
+      "mode": "negative-bw",
+      "expected_polarity": "negative",
+      "assert_auto_polarity": false
+    }
+  ]
+}
